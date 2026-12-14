@@ -24,10 +24,19 @@ import {
   type ThemeSummary,
 } from "../lib/ipc";
 import { configureMediaServer } from "../lib/mediaUrl";
+import {
+  clearLocalSessionMetaHibernate,
+  getLocalSessionMetaOverride,
+  resolveSessionMeta,
+  restoreLocalSessionMetaOverride,
+  setLocalSessionMetaOverride,
+  type GatoSessionWithMeta,
+} from "../lib/ipcHub";
 import { applyThemeToDocument, DEFAULT_THEME } from "../lib/theme";
 import type { NotifyFn, ToastMessage, ToastTone } from "../lib/uiTypes";
 import {
   flushWorkspaceState,
+  isSessionMuted,
   loadWorkspaceState,
   markSessionLeft,
   markSessionTransition,
@@ -205,6 +214,8 @@ export function decideNativeNotification(
 /** Allocation-free structural equality check so unchanged 2.5s polls reuse object identity. */
 export function sessionEqual(a: GatoSession, b: GatoSession): boolean {
   if (a === b) return true;
+  const ma = a as GatoSessionWithMeta;
+  const mb = b as GatoSessionWithMeta;
   if (
     a.id !== b.id ||
     a.title !== b.title ||
@@ -253,7 +264,10 @@ export function sessionEqual(a: GatoSession, b: GatoSession): boolean {
     a.chat_active !== b.chat_active ||
     Boolean(a.swarm_active) !== Boolean(b.swarm_active) ||
     (a.remote_machine_host ?? null) !== (b.remote_machine_host ?? null) ||
-    (a.remote_session_id ?? null) !== (b.remote_session_id ?? null)
+    (a.remote_session_id ?? null) !== (b.remote_session_id ?? null) ||
+    (ma.comment ?? null) !== (mb.comment ?? null) ||
+    (ma.workspace_status ?? null) !== (mb.workspace_status ?? null) ||
+    Boolean(ma.hibernated) !== Boolean(mb.hibernated)
   ) {
     return false;
   }
@@ -545,6 +559,7 @@ export function useGatoStore(): GatoStore {
   const fetchInFlightRef = useRef(false);
   const creationMetadataLoadedRef = useRef(false);
   const creationMetadataInFlightRef = useRef<Promise<void> | null>(null);
+  const wakingSessionIdsRef = useRef<Set<string>>(new Set());
 
   // Apply theme to document whenever it changes
   useEffect(() => {
@@ -608,18 +623,76 @@ export function useGatoStore(): GatoStore {
     persistSelectedProfile(profile);
   }, []);
 
-  const selectSession = useCallback((id: string | null) => {
-    const prevId = selectedSessionIdRef.current;
-    selectedSessionIdRef.current = id;
-    setSelectedSessionIdState(id);
-    if (id) {
-      persistedSessionIdRef.current = id;
-      if (prevId !== id || !hasStampedInitialVisitRef.current) {
-        hasStampedInitialVisitRef.current = true;
-        markSessionTransition(prevId, id);
+  // Helper to update a single returned session optimistically in local list
+  const upsertSession = useCallback((updated: GatoSession) => {
+    setSessions((prev) => {
+      const idx = prev.findIndex((s) => s.id === updated.id);
+      let next: GatoSession[];
+      if (idx === -1) {
+        next = [updated, ...prev];
+      } else if (sessionEqual(prev[idx], updated)) {
+        return prev;
+      } else {
+        next = [...prev];
+        next[idx] = updated;
       }
-    }
+      prevSessionsRef.current = next;
+      prevSessionNotifyStateRef.current.set(updated.id, {
+        status: updated.status,
+        swarmActive: Boolean(updated.swarm_active),
+      });
+      return next;
+    });
   }, []);
+
+  const selectSession = useCallback(
+    (id: string | null) => {
+      const prevId = selectedSessionIdRef.current;
+      selectedSessionIdRef.current = id;
+      setSelectedSessionIdState(id);
+      if (id) {
+        persistedSessionIdRef.current = id;
+        if (prevId !== id || !hasStampedInitialVisitRef.current) {
+          hasStampedInitialVisitRef.current = true;
+          markSessionTransition(prevId, id);
+        }
+
+        // Automatically wake a hibernated session when the user selects it.
+        if (tauri && !wakingSessionIdsRef.current.has(id)) {
+          const target = prevSessionsRef.current.find((s) => s.id === id);
+          if (
+            target &&
+            !target.trashed_at &&
+            !target.archived_at &&
+            resolveSessionMeta(target).hibernated
+          ) {
+            wakingSessionIdsRef.current.add(id);
+            const prevOverride = getLocalSessionMetaOverride(id);
+            setLocalSessionMetaOverride(id, { hibernated: false });
+            void gatoIpc
+              .startSession(id)
+              .then((updated) => {
+                clearLocalSessionMetaHibernate(id);
+                upsertSession(updated);
+                notify(`Woke "${updated.title}"`, "success", updated.tool);
+              })
+              .catch((err) => {
+                restoreLocalSessionMetaOverride(id, prevOverride);
+                notify(
+                  `Failed to wake session: ${formatError(err)}`,
+                  "error",
+                  target.tool
+                );
+              })
+              .finally(() => {
+                wakingSessionIdsRef.current.delete(id);
+              });
+          }
+        }
+      }
+    },
+    [notify, tauri, upsertSession]
+  );
 
   const recordDetectedPort = useCallback((sessionId: string, port: number) => {
     if (!Number.isInteger(port) || port < 1 || port > 65535) return;
@@ -702,8 +775,23 @@ export function useGatoStore(): GatoStore {
         return changed ? next : prev;
       });
 
+      // Clear stale local hibernated override when daemon reports an active woken session.
+      for (const s of reconciled) {
+        const meta = s as GatoSessionWithMeta;
+        if (
+          !meta.hibernated &&
+          (s.status === "Running" ||
+            s.status === "Starting" ||
+            s.status === "Creating" ||
+            s.status === "Waiting")
+        ) {
+          clearLocalSessionMetaHibernate(s.id);
+        }
+      }
+
       // Detect Running -> Waiting | Idle | Error and swarm completion transitions
-      // while window is unfocused (suppressing Idle while an Antigravity swarm is active).
+      // while window is unfocused (suppressing Idle while an Antigravity swarm is active,
+      // and honoring per-session notification mute).
       if (
         !opts?.silent &&
         hydrated &&
@@ -712,6 +800,7 @@ export function useGatoStore(): GatoStore {
         !document.hasFocus()
       ) {
         for (const s of reconciled) {
+          if (isSessionMuted(s.id)) continue;
           const notif = decideNativeNotification(prevMap.get(s.id), s);
           if (notif) {
             void gatoIpc
@@ -1246,28 +1335,6 @@ export function useGatoStore(): GatoStore {
     return target;
   }, [notify, selectSession]);
 
-  // Helper to update a single returned session optimistically in local list
-  const upsertSession = useCallback((updated: GatoSession) => {
-    setSessions((prev) => {
-      const idx = prev.findIndex((s) => s.id === updated.id);
-      let next: GatoSession[];
-      if (idx === -1) {
-        next = [updated, ...prev];
-      } else if (sessionEqual(prev[idx], updated)) {
-        return prev;
-      } else {
-        next = [...prev];
-        next[idx] = updated;
-      }
-      prevSessionsRef.current = next;
-      prevSessionNotifyStateRef.current.set(updated.id, {
-        status: updated.status,
-        swarmActive: Boolean(updated.swarm_active),
-      });
-      return next;
-    });
-  }, []);
-
   // ==========================================================================
   // Session & Workspace Actions (all referentially stable)
   // ==========================================================================
@@ -1298,11 +1365,15 @@ export function useGatoStore(): GatoStore {
 
   const startSession = useCallback(
     async (id: string) => {
+      const prevOverride = getLocalSessionMetaOverride(id);
+      setLocalSessionMetaOverride(id, { hibernated: false });
       try {
         const updated = await gatoIpc.startSession(id);
+        clearLocalSessionMetaHibernate(id);
         upsertSession(updated);
         notify(`Started "${updated.title}"`, "success", updated.tool);
       } catch (err) {
+        restoreLocalSessionMetaOverride(id, prevOverride);
         notify(
           `Failed to start session: ${formatError(err)}`,
           "error",
@@ -1559,6 +1630,9 @@ export function useGatoStore(): GatoStore {
     async (id: string, message: string, revive = true) => {
       try {
         await gatoIpc.sendSessionInput(id, message, revive);
+        if (revive) {
+          clearLocalSessionMetaHibernate(id);
+        }
       } catch (err) {
         notify(
           `Failed to send input: ${formatError(err)}`,

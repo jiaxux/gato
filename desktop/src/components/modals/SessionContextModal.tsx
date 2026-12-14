@@ -151,6 +151,15 @@ function SessionContextModalInner({
   }, [output?.content, filter]);
 
   const iconPath = getToolIconPath(session.tool);
+  const copyablePath = session.ssh_host
+    ? `${session.ssh_host}:${session.project_path || "~"}`
+    : session.project_path;
+  const isNotRunningError = Boolean(
+    error &&
+      /session_not_running|session is not running|not running|409\b|no active tmux|can't find session/i.test(
+        error,
+      ),
+  );
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     event.stopPropagation();
@@ -191,13 +200,16 @@ function SessionContextModalInner({
               </div>
             )}
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2
                   id="session-context-title"
-                  className="truncate font-mono text-sm font-semibold text-[var(--gato-text)]"
+                  className="truncate text-sm font-semibold text-[var(--gato-text)]"
                 >
-                  {session.title}
+                  Session Info &amp; Output
                 </h2>
+                <span className="truncate font-mono text-xs font-medium text-[var(--gato-dimmed)]">
+                  · {session.title}
+                </span>
                 <span className="liquid-glass-pill rounded-full px-2 py-0.5 font-mono text-[10px] text-[var(--gato-dimmed)]">
                   {session.status}
                 </span>
@@ -218,7 +230,8 @@ function SessionContextModalInner({
                 )}
               </div>
               <p className="truncate font-mono text-[11px] text-[var(--gato-hint)]">
-                ID: {session.id} · {session.tool} · {session.view}
+                Session Details &amp; Terminal Output · ID: {session.id} ·{" "}
+                {session.tool} · {session.view}
               </p>
             </div>
           </div>
@@ -279,8 +292,8 @@ function SessionContextModalInner({
                 onClick={() =>
                   void copyText(
                     "path",
-                    session.project_path,
-                    "workspace path",
+                    copyablePath,
+                    session.ssh_host ? "remote workspace path" : "workspace path",
                   )
                 }
                 title="Copy path"
@@ -338,27 +351,30 @@ function SessionContextModalInner({
               )}
             </div>
 
-            {!session.ssh_host && session.project_path && (
-              <div className="flex flex-wrap items-center gap-1">
-                {(
-                  [
-                    ["cursor", "Cursor"],
-                    ["vscode", "VS Code"],
-                    ["finder", "Finder"],
-                    ["terminal", "Terminal"],
-                  ] as const
-                ).map(([target, label]) => (
-                  <button
-                    key={target}
-                    type="button"
-                    onClick={() => onOpenExternal(session.project_path, target)}
-                    className="liquid-glass-pill rounded-lg px-2 py-0.5 font-mono text-[10px] text-[var(--gato-dimmed)] hover:text-[var(--gato-text)] cursor-pointer"
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            )}
+            {!session.ssh_host &&
+              !session.remote_machine_host &&
+              session.project_path && (
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      ["cursor", "Cursor"],
+                      ["vscode", "VS Code"],
+                      ["zed", "Zed"],
+                      ["finder", "Finder"],
+                      ["terminal", "Terminal"],
+                    ] as const
+                  ).map(([target, label]) => (
+                    <button
+                      key={target}
+                      type="button"
+                      onClick={() => onOpenExternal(session.project_path, target)}
+                      className="liquid-glass-pill rounded-lg px-2 py-0.5 font-mono text-[10px] text-[var(--gato-dimmed)] hover:text-[var(--gato-text)] cursor-pointer"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
           </div>
 
           {session.last_error && (
@@ -455,7 +471,17 @@ function SessionContextModalInner({
         <div className="min-h-0 flex-1 overflow-hidden bg-[var(--gato-bg)]">
           {loading && !output ? (
             <div className="flex h-52 items-center justify-center font-mono text-xs text-[var(--gato-dimmed)]">
-              Capturing terminal context…
+              Capturing terminal output…
+            </div>
+          ) : isNotRunningError ? (
+            <div
+              data-testid="session-output-stopped-empty"
+              className="flex h-48 flex-col items-center justify-center gap-1.5 px-6 text-center font-mono text-xs text-[var(--gato-dimmed)]"
+            >
+              <Terminal className="h-4 w-4 text-[var(--gato-hint)] opacity-70" />
+              <span>
+                Session is stopped — start it to capture live terminal output.
+              </span>
             </div>
           ) : error ? (
             <div className="p-4 text-xs text-[var(--gato-error)]">{error}</div>

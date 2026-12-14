@@ -29,17 +29,18 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
   FileCode2,
-  FileText,
   FolderOpen,
   GitBranch,
   GitCompare,
   GitFork,
   Globe,
   GripVertical,
+  Info,
   Layers,
   Loader2,
   MessageSquare,
@@ -51,6 +52,7 @@ import {
   PinOff,
   Play,
   Plus,
+  Power,
   RotateCcw,
   Search,
   Server,
@@ -70,9 +72,12 @@ import type {
   RemoteMachineStatus,
 } from "../lib/ipc";
 import {
+  clearLocalSessionMetaHibernate,
+  getLocalSessionMetaOverride,
   getSessionMetaOverrideVersion,
   hubIpc,
   resolveSessionMeta,
+  restoreLocalSessionMetaOverride,
   setLocalSessionMetaOverride,
   subscribeSessionMetaOverrides,
   WORKSPACE_STATUS_PRESETS,
@@ -252,6 +257,8 @@ export interface WorkspaceSidebarProps {
   isTauri: boolean;
   defaultSnoozeMinutes: number;
   deleteToTrash: boolean;
+  /** Whether the unread indicator feature is enabled in config (defaults to true). */
+  unreadIndicatorEnabled?: boolean;
   configLoaded: boolean;
   initialInactiveCollapsed: boolean;
   initialArchivedCollapsed: boolean;
@@ -266,6 +273,8 @@ export interface WorkspaceSidebarProps {
   onOpenChatDrawer: () => void;
   onOpenContext: (session: GatoSession) => void;
   onOpenLazygit: (session: GatoSession) => void;
+  /** Optional split-view Lazygit opener by session ID (Wave 2). */
+  onOpenLazygitSession?: (sessionId: string) => void;
   onStartSession: (id: string) => void;
   onStopSession: (id: string) => void;
   onArchiveSession: (id: string, archived: boolean) => void;
@@ -702,6 +711,8 @@ interface SessionCardProps {
   onShelfQuickAction: (session: GatoSession, variant: ShelfVariant) => void;
   onToggleMute?: (id: string) => void;
   onOpenMetaEditor?: (e: React.MouseEvent, session: GatoSession) => void;
+  onUnpin?: (id: string) => void;
+  pinActionDisabled?: boolean;
 }
 
 /**
@@ -733,6 +744,8 @@ const SessionCard = memo(function SessionCard({
   onShelfQuickAction,
   onToggleMute,
   onOpenMetaEditor,
+  onUnpin,
+  pinActionDisabled = false,
 }: SessionCardProps) {
   const colorDot =
     session.color && session.color in COLOR_SWATCH_MAP
@@ -846,6 +859,17 @@ const SessionCard = memo(function SessionCard({
           }}
         />
       )}
+      {/* Subtle left accent edge on pinned (unselected) cards */}
+      {!selected && Boolean(session.pinned_at) && !isDragging && (
+        <span
+          aria-hidden
+          data-testid={isGhost ? undefined : `session-pin-edge-${session.id}`}
+          className="pointer-events-none absolute top-[8px] bottom-[8px] left-[3px] w-[2px] rounded-full"
+          style={{
+            backgroundColor: "rgb(var(--gato-accent-rgb) / 0.65)",
+          }}
+        />
+      )}
 
       {/* Left Column: 26x26 tinted glass squircle icon well */}
       <div
@@ -890,12 +914,42 @@ const SessionCard = memo(function SessionCard({
             {session.title}
           </span>
 
-          {session.pinned_at && (
-            <Pin
-              className="h-2.5 w-2.5 shrink-0 opacity-60"
-              style={{ color: "var(--gato-accent)" }}
-            />
-          )}
+          {session.pinned_at &&
+            (!isGhost && onUnpin && !pinActionDisabled ? (
+              <button
+                type="button"
+                data-testid={`session-pin-badge-${session.id}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onUnpin(session.id);
+                }}
+                aria-label="Pinned — click to unpin"
+                title="Pinned — click to unpin"
+                className="inline-flex h-[18px] shrink-0 items-center justify-center rounded-full border border-[rgb(var(--gato-accent-rgb)/0.45)] bg-[rgb(var(--gato-accent-rgb)/0.16)] px-1 text-[var(--gato-accent)] transition-colors hover:bg-[rgb(var(--gato-accent-rgb)/0.26)] cursor-pointer"
+              >
+                <Pin
+                  className="h-3 w-3 shrink-0"
+                  fill="currentColor"
+                  strokeWidth={2.2}
+                />
+              </button>
+            ) : (
+              <span
+                data-testid={isGhost ? undefined : `session-pin-badge-${session.id}`}
+                title={
+                  pinActionDisabled
+                    ? "Pinned — requires remote gato serve daemon to unpin"
+                    : "Pinned"
+                }
+                className="inline-flex h-[18px] shrink-0 items-center justify-center rounded-full border border-[rgb(var(--gato-accent-rgb)/0.45)] bg-[rgb(var(--gato-accent-rgb)/0.16)] px-1 text-[var(--gato-accent)]"
+              >
+                <Pin
+                  className="h-3 w-3 shrink-0"
+                  fill="currentColor"
+                  strokeWidth={2.2}
+                />
+              </span>
+            ))}
 
           {session.unread && (
             <span
@@ -1138,8 +1192,10 @@ const SessionCard = memo(function SessionCard({
   );
 });
 
+type ContextSubmenuId = "organize" | "open" | "session";
+
 interface ContextMenuState {
-  session: GatoSession;
+  sessionId: string;
   x: number;
   y: number;
 }
@@ -1150,6 +1206,22 @@ interface MetaEditorState {
   y: number;
   workspaceStatus: string;
   comment: string;
+}
+
+interface ConfirmDeleteState {
+  session: GatoSession;
+  permanent: boolean;
+}
+
+const SUBMENU_CLOSE_DELAY_MS = 120;
+
+function getFocusableMenuItems(container: HTMLElement | null): HTMLElement[] {
+  if (!container) return [];
+  return Array.from(
+    container.querySelectorAll<HTMLElement>(
+      '[role="menuitem"]:not([disabled]), [role="menuitemradio"]:not([disabled])'
+    )
+  );
 }
 
 export const WorkspaceSidebar = memo(function WorkspaceSidebar({
@@ -1167,6 +1239,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   isTauri,
   defaultSnoozeMinutes,
   deleteToTrash,
+  unreadIndicatorEnabled = true,
   configLoaded,
   initialInactiveCollapsed,
   initialArchivedCollapsed,
@@ -1180,6 +1253,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onOpenChatDrawer,
   onOpenContext,
   onOpenLazygit,
+  onOpenLazygitSession,
   onStartSession,
   onStopSession,
   onArchiveSession,
@@ -1367,6 +1441,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const [collapsedGroups, setCollapsedGroups] = useState<
     Record<string, boolean>
   >({});
+  const [pinnedCollapsed, setPinnedCollapsed] = useState(false);
   const [inactiveCollapsed, setInactiveCollapsed] = useState(
     initialInactiveCollapsed
   );
@@ -1376,15 +1451,46 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const [trashCollapsed, setTrashCollapsed] = useState(true);
 
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
-  const [openInExpanded, setOpenInExpanded] = useState(false);
+  const [activeSubmenu, setActiveSubmenu] = useState<ContextSubmenuId | null>(null);
   const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({
     left: 0,
     top: 0,
   });
+  const [submenuPos, setSubmenuPos] = useState<{ left: number; top: number }>({
+    left: 0,
+    top: 0,
+  });
+  const [metaEditorPos, setMetaEditorPos] = useState<{ left: number; top: number }>({
+    left: 10,
+    top: 10,
+  });
+  const [confirmDelete, setConfirmDelete] = useState<ConfirmDeleteState | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const submenuRef = useRef<HTMLDivElement | null>(null);
+  const submenuAnchorRef = useRef<HTMLButtonElement | null>(null);
+  const submenuCloseTimerRef = useRef<number | null>(null);
   const viewMenuRef = useRef<HTMLDivElement | null>(null);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const cliOnlyRemoteHosts = useMemo(() => {
+    const hosts = new Set<string>();
+    for (const m of remoteMachines ?? []) {
+      if (m.mode === "cli") {
+        hosts.add(m.host);
+      }
+    }
+    return hosts;
+  }, [remoteMachines]);
+
+  const isCliOnlyRemoteSession = useCallback(
+    (session: GatoSession): boolean =>
+      Boolean(
+        session.remote_machine_host &&
+          cliOnlyRemoteHosts.has(session.remote_machine_host)
+      ),
+    [cliOnlyRemoteHosts]
+  );
 
   // Sync initial collapsed preferences once bootstrap config loads
   const syncedInitRef = useRef(false);
@@ -1438,6 +1544,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
   // Filter sessions by search query (including worktree status & checkpoint note)
   const filteredSessions = useMemo(() => {
+    void metaVersion;
     const q = search.trim().toLowerCase();
     if (!q) return sessions;
     return sessions.filter((s) => {
@@ -1453,10 +1560,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         (meta.comment && meta.comment.toLowerCase().includes(q))
       );
     });
-  }, [search, sessions]);
+  }, [metaVersion, search, sessions]);
 
-  // Bucket into Active, Inactive, Archived (+ snoozed), Trash
-  const { activeList, inactiveList, archivedList, trashList } = useMemo(() => {
+  // Bucket into Pinned (always top), Active, Inactive, Archived (+ snoozed), Trash
+  const { pinnedList, activeList, inactiveList, archivedList, trashList } = useMemo(() => {
+    void metaVersion;
+    const pinned: GatoSession[] = [];
     const active: GatoSession[] = [];
     const inactive: GatoSession[] = [];
     const archived: GatoSession[] = [];
@@ -1468,7 +1577,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         trash.push(s);
       } else if (s.archived_at || isSessionSnoozed(s, now)) {
         archived.push(s);
-      } else if (s.status === "Stopped" || s.dormant) {
+      } else if (Boolean(s.pinned_at)) {
+        // Pinned sessions always stay surfaced at the very top (even if Stopped/dormant).
+        pinned.push(s);
+      } else if (
+        (s.status === "Stopped" || s.dormant) &&
+        !resolveSessionMeta(s).hibernated
+      ) {
         inactive.push(s);
       } else {
         active.push(s);
@@ -1483,6 +1598,28 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
     const sortSessions = (arr: GatoSession[]) => {
       arr.sort((a, b) => {
+        // Pinned sessions ALWAYS rank above unpinned sessions in EVERY sort mode.
+        if (Boolean(a.pinned_at) !== Boolean(b.pinned_at)) {
+          return a.pinned_at ? -1 : 1;
+        }
+
+        if (a.pinned_at && b.pinned_at) {
+          const sa = savedSessionIndex.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+          const sb = savedSessionIndex.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+          if (sa !== sb) return sa - sb;
+          if (sortMode === "manual") {
+            const pa = Date.parse(a.pinned_at);
+            const pb = Date.parse(b.pinned_at);
+            if (Number.isFinite(pa) && Number.isFinite(pb) && pa !== pb) {
+              return pb - pa;
+            }
+            const ca = createdTimestamp(a);
+            const cb = createdTimestamp(b);
+            if (ca !== cb) return ca - cb;
+            return a.id.localeCompare(b.id);
+          }
+        }
+
         if (sortMode === "manual") {
           // Strict user-controlled order: NEVER reorders on status changes, clicks, or activity.
           const sa = savedSessionIndex.get(a.id) ?? Number.MAX_SAFE_INTEGER;
@@ -1508,9 +1645,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           return a.id.localeCompare(b.id);
         }
 
-        if (Boolean(a.pinned_at) !== Boolean(b.pinned_at)) {
-          return a.pinned_at ? -1 : 1;
-        }
         if (groupMode === "manual" && orderIndex.size > 0) {
           const oa =
             orderIndex.get(a.id) ??
@@ -1534,6 +1668,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       });
     };
 
+    sortSessions(pinned);
     sortSessions(active);
     sortSessions(inactive);
     archived.sort((a, b) => activityTimestamp(b) - activityTimestamp(a));
@@ -1544,6 +1679,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     });
 
     return {
+      pinnedList: pinned,
       activeList: active,
       inactiveList: inactive,
       archivedList: archived,
@@ -1552,6 +1688,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   }, [
     filteredSessions,
     groupMode,
+    metaVersion,
     sidebarOrder.sessionOrder,
     sortMode,
     workspaceOrdering,
@@ -1664,20 +1801,74 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     [onArchiveSession, onRestoreSession, onSnoozeSession, onStartSession]
   );
 
+  // Resolve live session by ID so open menus never act on stale snapshots
+  const ctxSession = useMemo(
+    () =>
+      ctxMenu ? (sessions.find((s) => s.id === ctxMenu.sessionId) ?? null) : null,
+    [ctxMenu, sessions]
+  );
+
+  const cancelSubmenuClose = useCallback(() => {
+    if (submenuCloseTimerRef.current !== null) {
+      window.clearTimeout(submenuCloseTimerRef.current);
+      submenuCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleSubmenuClose = useCallback(() => {
+    cancelSubmenuClose();
+    submenuCloseTimerRef.current = window.setTimeout(() => {
+      submenuCloseTimerRef.current = null;
+      setActiveSubmenu(null);
+    }, SUBMENU_CLOSE_DELAY_MS);
+  }, [cancelSubmenuClose]);
+
+  const closeMenu = useCallback(() => {
+    cancelSubmenuClose();
+    setActiveSubmenu(null);
+    setCtxMenu(null);
+  }, [cancelSubmenuClose]);
+
+  useEffect(() => {
+    return () => {
+      cancelSubmenuClose();
+    };
+  }, [cancelSubmenuClose]);
+
+  // Dismiss context menu if the target session was removed externally
+  useEffect(() => {
+    if (ctxMenu && !ctxSession) {
+      closeMenu();
+    }
+  }, [closeMenu, ctxMenu, ctxSession]);
+
   // Right-click context menu positioning + viewport clamping
   const openContextMenu = useCallback(
     (e: React.MouseEvent, session: GatoSession) => {
       e.preventDefault();
       e.stopPropagation();
-      setOpenInExpanded(false);
+      cancelSubmenuClose();
+      setActiveSubmenu(null);
+      submenuAnchorRef.current = null;
       setMenuPos({ left: e.clientX, top: e.clientY });
-      setCtxMenu({ session, x: e.clientX, y: e.clientY });
+      setCtxMenu({ sessionId: session.id, x: e.clientX, y: e.clientY });
     },
-    []
+    [cancelSubmenuClose]
+  );
+
+  const openSubmenu = useCallback(
+    (id: ContextSubmenuId, anchor: HTMLButtonElement | null) => {
+      cancelSubmenuClose();
+      if (anchor) {
+        submenuAnchorRef.current = anchor;
+      }
+      setActiveSubmenu(id);
+    },
+    [cancelSubmenuClose]
   );
 
   useLayoutEffect(() => {
-    if (!ctxMenu || !menuRef.current) return;
+    if (!ctxMenu || !ctxSession || !menuRef.current) return;
     const rect = menuRef.current.getBoundingClientRect();
     const pad = 10;
     const maxLeft = Math.max(pad, window.innerWidth - rect.width - pad);
@@ -1685,33 +1876,179 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     const nextLeft = Math.min(Math.max(ctxMenu.x, pad), maxLeft);
     const nextTop = Math.min(Math.max(ctxMenu.y, pad), maxTop);
     setMenuPos({ left: nextLeft, top: nextTop });
-  }, [ctxMenu, openInExpanded]);
+  }, [ctxMenu, ctxSession]);
 
+  // Smart right/left flip + vertical clamping for active flyout submenu
+  useLayoutEffect(() => {
+    if (!ctxMenu || !activeSubmenu || !menuRef.current || !submenuRef.current) {
+      return;
+    }
+    const menuRect = menuRef.current.getBoundingClientRect();
+    const anchorRect =
+      submenuAnchorRef.current?.getBoundingClientRect() ?? menuRect;
+    const subRect = submenuRef.current.getBoundingClientRect();
+    const pad = 10;
+    const gap = 4;
+    let left = menuRect.right + gap;
+    if (left + subRect.width > window.innerWidth - pad) {
+      const flippedLeft = menuRect.left - subRect.width - gap;
+      left =
+        flippedLeft >= pad
+          ? flippedLeft
+          : Math.max(pad, window.innerWidth - subRect.width - pad);
+    }
+    const desiredTop = anchorRect.top - 6;
+    const maxTop = Math.max(pad, window.innerHeight - subRect.height - pad);
+    const top = Math.min(Math.max(desiredTop, pad), maxTop);
+    setSubmenuPos({ left, top });
+  }, [activeSubmenu, ctxMenu, menuPos]);
+
+  // Move keyboard focus into context menu on open
+  useEffect(() => {
+    if (!ctxMenu || !ctxSession) return;
+    menuRef.current?.focus({ preventScroll: true });
+  }, [ctxMenu, ctxSession?.id]);
+
+  // Close context menu on outside click, Escape, scroll, resize, or window blur
   useEffect(() => {
     if (!ctxMenu) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setCtxMenu(null);
+      const target = e.target as Node;
+      const inMenu = menuRef.current?.contains(target) ?? false;
+      const inSubmenu = submenuRef.current?.contains(target) ?? false;
+      if (!inMenu && !inSubmenu) {
+        closeMenu();
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setCtxMenu(null);
+        e.preventDefault();
+        closeMenu();
       }
     };
-    const onBlur = () => setCtxMenu(null);
+    const onDismiss = () => closeMenu();
+    const listEl = scrollListRef.current;
+    const shelfEl = shelfScrollRef.current;
 
     window.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("blur", onBlur);
+    window.addEventListener("resize", onDismiss);
+    window.addEventListener("blur", onDismiss);
+    listEl?.addEventListener("scroll", onDismiss, { passive: true });
+    shelfEl?.addEventListener("scroll", onDismiss, { passive: true });
     return () => {
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("resize", onDismiss);
+      window.removeEventListener("blur", onDismiss);
+      listEl?.removeEventListener("scroll", onDismiss);
+      shelfEl?.removeEventListener("scroll", onDismiss);
     };
-  }, [ctxMenu]);
+  }, [closeMenu, ctxMenu]);
 
-  const closeMenu = useCallback(() => setCtxMenu(null), []);
+  const handleMainMenuKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const items = getFocusableMenuItems(menuRef.current);
+      if (items.length === 0) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const currentIdx = activeEl ? items.indexOf(activeEl) : -1;
+
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        e.stopPropagation();
+        const nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+        items[nextIdx]?.focus();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        e.stopPropagation();
+        const nextIdx =
+          currentIdx <= 0 ? items.length - 1 : (currentIdx - 1) % items.length;
+        items[nextIdx]?.focus();
+        return;
+      }
+      if (e.key === "Home") {
+        e.preventDefault();
+        e.stopPropagation();
+        items[0]?.focus();
+        return;
+      }
+      if (e.key === "End") {
+        e.preventDefault();
+        e.stopPropagation();
+        items[items.length - 1]?.focus();
+        return;
+      }
+      if (e.key === "ArrowRight") {
+        const subId = activeEl?.getAttribute(
+          "data-submenu-trigger"
+        ) as ContextSubmenuId | null;
+        if (subId) {
+          e.preventDefault();
+          e.stopPropagation();
+          openSubmenu(subId, activeEl as HTMLButtonElement);
+          window.requestAnimationFrame(() => {
+            getFocusableMenuItems(submenuRef.current)[0]?.focus();
+          });
+        }
+        return;
+      }
+      if (e.key === "ArrowLeft" && activeSubmenu) {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelSubmenuClose();
+        setActiveSubmenu(null);
+        submenuAnchorRef.current?.focus();
+      }
+    },
+    [activeSubmenu, cancelSubmenuClose, openSubmenu]
+  );
+
+  const handleSubmenuKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const items = getFocusableMenuItems(submenuRef.current);
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelSubmenuClose();
+        setActiveSubmenu(null);
+        submenuAnchorRef.current?.focus();
+        return;
+      }
+      if (items.length === 0) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const currentIdx = activeEl ? items.indexOf(activeEl) : -1;
+
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        e.stopPropagation();
+        const nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+        items[nextIdx]?.focus();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        e.stopPropagation();
+        const nextIdx =
+          currentIdx <= 0 ? items.length - 1 : (currentIdx - 1) % items.length;
+        items[nextIdx]?.focus();
+        return;
+      }
+      if (e.key === "Home") {
+        e.preventDefault();
+        e.stopPropagation();
+        items[0]?.focus();
+        return;
+      }
+      if (e.key === "End") {
+        e.preventDefault();
+        e.stopPropagation();
+        items[items.length - 1]?.focus();
+      }
+    },
+    [cancelSubmenuClose]
+  );
 
   const handleToggleMute = useCallback(
     (sessionId: string) => {
@@ -1724,9 +2061,17 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     [onToggleMuteSession]
   );
 
+  const handleQuickUnpin = useCallback(
+    (sessionId: string) => {
+      onPinSession(sessionId, false);
+    },
+    [onPinSession]
+  );
+
   const openMetaEditor = useCallback(
     (pos: { x: number; y: number }, session: GatoSession) => {
       const meta = resolveSessionMeta(session);
+      setMetaEditorPos({ left: pos.x, top: pos.y });
       setMetaEditor({
         session,
         x: pos.x,
@@ -1737,6 +2082,20 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     },
     []
   );
+
+  useLayoutEffect(() => {
+    if (!metaEditor || !metaEditorRef.current) return;
+    const rect = metaEditorRef.current.getBoundingClientRect();
+    const pad = 10;
+    const width = rect.width || 272;
+    const height = rect.height || 260;
+    const maxLeft = Math.max(pad, window.innerWidth - width - pad);
+    const maxTop = Math.max(pad, window.innerHeight - height - pad);
+    setMetaEditorPos({
+      left: Math.min(Math.max(metaEditor.x, pad), maxLeft),
+      top: Math.min(Math.max(metaEditor.y, pad), maxTop),
+    });
+  }, [metaEditor]);
 
   const handleOpenMetaEditorFromCard = useCallback(
     (e: React.MouseEvent, session: GatoSession) => {
@@ -1751,11 +2110,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     const sid = metaEditor.session.id;
     const nextComment = metaEditor.comment.trim() || null;
     const nextStatus = metaEditor.workspaceStatus.trim() || null;
+    const prevOverride = getLocalSessionMetaOverride(sid);
     setSavingMeta(true);
-    setLocalSessionMetaOverride(sid, {
-      comment: nextComment,
-      workspace_status: nextStatus,
-    });
     try {
       if (onSetCheckpointMeta) {
         await onSetCheckpointMeta(sid, {
@@ -1763,12 +2119,18 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           workspaceStatus: nextStatus,
         });
       } else {
-        await hubIpc
-          .setSessionCheckpointMeta(sid, {
+        setLocalSessionMetaOverride(sid, {
+          comment: nextComment,
+          workspace_status: nextStatus,
+        });
+        try {
+          await hubIpc.setSessionCheckpointMeta(sid, {
             comment: nextComment,
             workspaceStatus: nextStatus,
-          })
-          .catch(() => {});
+          });
+        } catch {
+          restoreLocalSessionMetaOverride(sid, prevOverride);
+        }
       }
     } finally {
       setSavingMeta(false);
@@ -1778,15 +2140,37 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
   const handleHibernateAction = useCallback(
     async (session: GatoSession) => {
-      setLocalSessionMetaOverride(session.id, { hibernated: true });
+      const prevOverride = getLocalSessionMetaOverride(session.id);
       if (onHibernateSession) {
-        await onHibernateSession(session.id);
+        try {
+          await onHibernateSession(session.id);
+        } catch {
+          restoreLocalSessionMetaOverride(session.id, prevOverride);
+        }
       } else {
-        await hubIpc.hibernateSession(session.id).catch(() => {});
+        setLocalSessionMetaOverride(session.id, { hibernated: true });
+        try {
+          await hubIpc.hibernateSession(session.id);
+        } catch {
+          restoreLocalSessionMetaOverride(session.id, prevOverride);
+        }
       }
     },
     [onHibernateSession]
   );
+
+  // Escape closes delete confirmation modal
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setConfirmDelete(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmDelete]);
 
   // Outside click & Escape closes checkpoint metadata popover
   useEffect(() => {
@@ -1834,6 +2218,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
   // Keep latest rendered lists in a ref so pointer drag listeners never attach stale closures
   const dragContextRef = useRef({
+    pinnedList,
     activeGroups,
     inactiveList,
     groupMode,
@@ -1842,6 +2227,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     handleSortModeChange,
   });
   dragContextRef.current = {
+    pinnedList,
     activeGroups,
     inactiveList,
     groupMode,
@@ -1882,7 +2268,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         promotedSingleSession = false;
         // If dragging a lone session inside a 1-item active group (with >=2 groups),
         // seamlessly reorder its workspace group so single-session projects drag naturally too!
-        if (kind === "session" && groupKey !== "__inactive__") {
+        if (kind === "session" && groupKey === "__pinned__") {
+          if (ctx.pinnedList.length < 2) return false;
+        } else if (kind === "session" && groupKey === "__inactive__") {
+          if (ctx.inactiveList.length < 2) return false;
+        } else if (kind === "session") {
           const grp = ctx.activeGroups.find((g) => g.key === groupKey);
           if (!grp) return false;
           if (grp.items.length < 2) {
@@ -1892,8 +2282,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             effectiveGroupKey = "__groups__";
             promotedSingleSession = true;
           }
-        } else if (kind === "session" && groupKey === "__inactive__") {
-          if (ctx.inactiveList.length < 2) return false;
         } else if (kind === "group") {
           if (ctx.activeGroups.length < 2) return false;
         }
@@ -2096,6 +2484,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           setSidebarGroupOrder(latest.groupMode, nextGroupOrder);
           if (latest.sortMode !== "manual") {
             const allVisibleSessions = [
+              ...latest.pinnedList.map((s) => s.id),
               ...latest.activeGroups.flatMap((g) => g.items.map((s) => s.id)),
               ...latest.inactiveList.map((s) => s.id),
             ];
@@ -2109,16 +2498,19 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           }
         } else {
           const visibleSessionIds =
-            effectiveGroupKey === "__inactive__"
-              ? latest.inactiveList.map((s) => s.id)
-              : (latest.activeGroups
-                  .find((g) => g.key === effectiveGroupKey)
-                  ?.items.map((s) => s.id) ?? []);
+            effectiveGroupKey === "__pinned__"
+              ? latest.pinnedList.map((s) => s.id)
+              : effectiveGroupKey === "__inactive__"
+                ? latest.inactiveList.map((s) => s.id)
+                : (latest.activeGroups
+                    .find((g) => g.key === effectiveGroupKey)
+                    ?.items.map((s) => s.id) ?? []);
           if (visibleSessionIds.length >= 2) {
             const baseOrder =
               latest.sidebarOrder.sessionOrder.length > 0
                 ? latest.sidebarOrder.sessionOrder
                 : [
+                    ...latest.pinnedList.map((s) => s.id),
                     ...latest.activeGroups.flatMap((g) => g.items.map((s) => s.id)),
                     ...latest.inactiveList.map((s) => s.id),
                   ];
@@ -2397,12 +2789,15 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
   const draggedSession = useMemo(() => {
     if (!activeDrag || activeDrag.kind !== "session") return null;
+    if (activeDrag.groupKey === "__pinned__") {
+      return pinnedList.find((s) => s.id === activeDrag.id) ?? null;
+    }
     if (activeDrag.groupKey === "__inactive__") {
       return inactiveList.find((s) => s.id === activeDrag.id) ?? null;
     }
     const grp = activeGroups.find((g) => g.key === activeDrag.groupKey);
     return grp?.items.find((s) => s.id === activeDrag.id) ?? null;
-  }, [activeDrag, activeGroups, inactiveList]);
+  }, [activeDrag, activeGroups, inactiveList, pinnedList]);
 
   const draggedGroup = useMemo(() => {
     if (!activeDrag || activeDrag.kind !== "group") return null;
@@ -2448,10 +2843,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   );
 
   const hasMultipleProfiles = profiles.length > 1;
-  const hasCustomView =
-    groupMode !== "project" ||
-    sortMode !== "manual" ||
-    (hasMultipleProfiles && selectedProfile !== "all");
 
   const handleActivateSession = useCallback(
     (id: string) => {
@@ -2588,6 +2979,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         onShelfQuickAction={handleShelfQuickAction}
         onToggleMute={handleToggleMute}
         onOpenMetaEditor={handleOpenMetaEditorFromCard}
+        onUnpin={handleQuickUnpin}
+        pinActionDisabled={isCliOnlyRemoteSession(s)}
       />
     );
   };
@@ -2756,13 +3149,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               }`}
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              {hasCustomView && (
-                <span
-                  aria-hidden
-                  className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full"
-                  style={{ backgroundColor: "var(--gato-accent)" }}
-                />
-              )}
             </button>
 
             {viewMenuOpen && (
@@ -2892,7 +3278,47 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
       {/* Scrollable Active Sessions List */}
       <div ref={scrollListRef} className="min-h-0 flex-1 overflow-y-auto pb-2">
-        {activeGroups.length === 0 ? (
+        {pinnedList.length > 0 && (
+          <div
+            data-testid="sidebar-pinned-section"
+            className="mb-1.5 border-b border-[var(--glass-edge)] pb-1.5"
+          >
+            <button
+              type="button"
+              data-testid="sidebar-pinned-header"
+              onClick={() => setPinnedCollapsed((v) => !v)}
+              className="flex w-full items-center gap-1.5 px-3 py-1 text-left text-[10.5px] font-semibold tracking-[0.04em] uppercase text-[var(--gato-accent)] transition-colors hover:opacity-90 cursor-pointer"
+              title={
+                pinnedList.length >= 2
+                  ? "Pinned sessions — always at top (drag cards to reorder)"
+                  : "Pinned sessions — always at top"
+              }
+            >
+              {pinnedCollapsed ? (
+                <ChevronRight className="h-3 w-3 shrink-0 opacity-75" />
+              ) : (
+                <ChevronDown className="h-3 w-3 shrink-0 opacity-75" />
+              )}
+              <Pin
+                className="h-3 w-3 shrink-0"
+                fill="currentColor"
+                strokeWidth={2.2}
+                style={{ color: "var(--gato-accent)" }}
+              />
+              <span className="truncate">Pinned</span>
+              <span className="ml-auto rounded-full bg-[rgb(var(--gato-accent-rgb)/0.16)] px-1.5 py-[1px] font-mono text-[10px] font-medium text-[var(--gato-accent)]">
+                {pinnedList.length}
+              </span>
+            </button>
+            {!pinnedCollapsed && (
+              <div>
+                {pinnedList.map((s) => renderCard(s, undefined, "__pinned__"))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {pinnedList.length === 0 && activeGroups.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 px-5 py-10 text-center">
             <Layers className="h-5 w-5 text-[var(--gato-hint)] opacity-55" />
             <p className="text-[12px] text-[var(--gato-dimmed)]">
@@ -3037,261 +3463,85 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         </ShelfSection>
       </div>
 
-      {/* Apple Liquid Glass Right-Click Context Menu */}
+      {/* Smart-Grouped macOS-Native Right-Click Context Menu */}
       {ctxMenu &&
-        createPortal(
-          <div
-            ref={menuRef}
-            role="menu"
-            className="liquid-glass-menu fixed z-50 w-56 rounded-2xl p-1.5 text-[12px] text-[var(--gato-text)]"
-            style={{ left: menuPos.left, top: menuPos.top }}
-            onContextMenu={(e) => e.preventDefault()}
-          >
-            {/* Header badge */}
-            <div className="mb-1 flex items-center gap-2 border-b border-[var(--glass-edge)] px-2.5 py-1.5">
-              <ToolBadge tool={ctxMenu.session.tool} size={15} />
-              <span
-                className="truncate text-[11.5px] font-semibold"
-                style={{
-                  color: getSessionTitleColor(ctxMenu.session, { selected: true }),
-                }}
-              >
-                {ctxMenu.session.title}
-              </span>
-            </div>
+        ctxSession &&
+        (() => {
+          const isTrashed = Boolean(ctxSession.trashed_at);
+          const isSnoozed = isSessionSnoozed(ctxSession);
+          const isArchivedOrSnoozed =
+            !isTrashed && (Boolean(ctxSession.archived_at) || isSnoozed);
+          const isStoppedOrDormant =
+            ctxSession.status === "Stopped" || ctxSession.dormant;
+          const ctxMeta = resolveSessionMeta(ctxSession);
+          const isMuted = mutedSessions.has(ctxSession.id);
+          const isCliOnlyRemote = isCliOnlyRemoteSession(ctxSession);
+          const cliDisabledTitle = isCliOnlyRemote
+            ? "Requires remote gato serve daemon"
+            : undefined;
+          const subtitleLoc = ctxSession.ssh_host
+            ? `ssh:${ctxSession.ssh_host}`
+            : ctxSession.branch || basename(ctxSession.project_path);
+          const subtitleStatus = ctxMeta.hibernated
+            ? "Hibernated"
+            : isTrashed
+              ? "Trashed"
+              : isSnoozed
+                ? "Snoozed"
+                : ctxSession.archived_at
+                  ? "Archived"
+                  : ctxSession.status;
+          const canOpenLocal =
+            !ctxSession.ssh_host &&
+            !ctxSession.remote_machine_host &&
+            Boolean(ctxSession.project_path);
+          const canOpenLazygit =
+            !ctxSession.ssh_host || Boolean(ctxSession.remote_machine_host);
+          const canAskAnotherAgent =
+            sessions.length > 1 && !ctxSession.remote_machine_host;
+          const ctxColorDot =
+            ctxSession.color && ctxSession.color in COLOR_SWATCH_MAP
+              ? COLOR_SWATCH_MAP[ctxSession.color as SessionColor].dot
+              : null;
+          const copyablePath = ctxSession.ssh_host
+            ? `${ctxSession.ssh_host}:${ctxSession.project_path || "~"}`
+            : ctxSession.project_path;
+          const lazygitHint = isMac ? "⌃G" : "Ctrl+G";
 
-            <MenuItem
-              icon={<Plus className="h-3.5 w-3.5" />}
-              label="New Session"
-              onClick={() => {
-                closeMenu();
-                onOpenNewSession(Boolean(ctxMenu.session.ssh_host));
-              }}
-            />
-
-            {!ctxMenu.session.trashed_at &&
-              (ctxMenu.session.status === "Stopped" ||
-              ctxMenu.session.dormant ? (
-                <MenuItem
-                  icon={<Play className="h-3.5 w-3.5" />}
-                  label="Start Session"
-                  onClick={() => {
-                    closeMenu();
-                    onStartSession(ctxMenu.session.id);
-                  }}
-                />
-              ) : (
+          const openInspectSubmenuBody = (
+            <>
+              {canOpenLocal && (
                 <>
-                  <MenuItem
-                    icon={<Moon className="h-3.5 w-3.5" />}
-                    label="Sleep / Hibernate session"
-                    onClick={() => {
-                      const target = ctxMenu.session;
-                      closeMenu();
-                      void handleHibernateAction(target);
-                    }}
-                  />
-                  <MenuItem
-                    icon={<Square className="h-3.5 w-3.5" />}
-                    label="Stop Session"
-                    onClick={() => {
-                      closeMenu();
-                      onStopSession(ctxMenu.session.id);
-                    }}
-                  />
-                </>
-              ))}
-
-            <MenuItem
-              icon={<Pencil className="h-3.5 w-3.5" />}
-              label="Rename"
-              onClick={() => {
-                closeMenu();
-                onOpenRename(ctxMenu.session);
-              }}
-            />
-
-            {!ctxMenu.session.trashed_at && (
-              <>
-                <MenuItem
-                  icon={<Tag className="h-3.5 w-3.5" />}
-                  label="Set status / note…"
-                  onClick={() => {
-                    const target = ctxMenu.session;
-                    const pos = { x: menuPos.left, y: menuPos.top };
-                    closeMenu();
-                    openMetaEditor(pos, target);
-                  }}
-                />
-                <MenuItem
-                  icon={
-                    mutedSessions.has(ctxMenu.session.id) ? (
-                      <Bell className="h-3.5 w-3.5" />
-                    ) : (
-                      <BellOff className="h-3.5 w-3.5" />
-                    )
-                  }
-                  label={
-                    mutedSessions.has(ctxMenu.session.id)
-                      ? "Unmute notifications"
-                      : "Mute notifications"
-                  }
-                  onClick={() => {
-                    const targetId = ctxMenu.session.id;
-                    closeMenu();
-                    handleToggleMute(targetId);
-                  }}
-                />
-              </>
-            )}
-
-            <MenuDivider />
-
-            {!ctxMenu.session.trashed_at && (
-              <>
-                <MenuItem
-                  icon={
-                    ctxMenu.session.archived_at ? (
-                      <ArchiveRestore className="h-3.5 w-3.5" />
-                    ) : (
-                      <Archive className="h-3.5 w-3.5" />
-                    )
-                  }
-                  label={ctxMenu.session.archived_at ? "Unarchive" : "Archive"}
-                  onClick={() => {
-                    closeMenu();
-                    onArchiveSession(
-                      ctxMenu.session.id,
-                      !ctxMenu.session.archived_at
-                    );
-                  }}
-                />
-
-                <MenuItem
-                  icon={<BellOff className="h-3.5 w-3.5" />}
-                  label={
-                    isSessionSnoozed(ctxMenu.session)
-                      ? "Unsnooze"
-                      : `Snooze (${defaultSnoozeMinutes}m)`
-                  }
-                  onClick={() => {
-                    closeMenu();
-                    onSnoozeSession(
-                      ctxMenu.session.id,
-                      isSessionSnoozed(ctxMenu.session)
-                        ? null
-                        : defaultSnoozeMinutes
-                    );
-                  }}
-                />
-
-                <MenuItem
-                  icon={
-                    ctxMenu.session.unread ? (
-                      <Eye className="h-3.5 w-3.5" />
-                    ) : (
-                      <EyeOff className="h-3.5 w-3.5" />
-                    )
-                  }
-                  label={
-                    ctxMenu.session.unread ? "Mark read" : "Mark unread"
-                  }
-                  onClick={() => {
-                    closeMenu();
-                    onToggleUnread(ctxMenu.session.id, !ctxMenu.session.unread);
-                  }}
-                />
-
-                <MenuItem
-                  icon={
-                    ctxMenu.session.pinned_at ? (
-                      <PinOff className="h-3.5 w-3.5" />
-                    ) : (
-                      <Pin className="h-3.5 w-3.5" />
-                    )
-                  }
-                  label={ctxMenu.session.pinned_at ? "Unpin" : "Pin"}
-                  onClick={() => {
-                    closeMenu();
-                    onPinSession(
-                      ctxMenu.session.id,
-                      !ctxMenu.session.pinned_at
-                    );
-                  }}
-                />
-
-                {/* Inline Color Label Picker */}
-                <div className="flex items-center justify-between px-2.5 py-1.5">
-                  <span className="text-[11.5px] text-[var(--gato-dimmed)]">
-                    Color label
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
+                  {OPEN_IN_TARGETS.map((item) => (
+                    <MenuItem
+                      key={item.target}
+                      icon={<ExternalLink className="h-3.5 w-3.5" />}
+                      label={item.label}
                       onClick={() => {
                         closeMenu();
-                        onSetSessionColor(ctxMenu.session.id, null);
+                        onOpenExternal(ctxSession.project_path, item.target);
                       }}
-                      className={`flex h-4 w-4 items-center justify-center rounded-full border text-[9px] transition-transform hover:scale-110 cursor-pointer ${
-                        !ctxMenu.session.color
-                          ? "border-[var(--gato-accent)] text-[var(--gato-text)]"
-                          : "border-[var(--glass-edge)] text-[var(--gato-hint)]"
-                      }`}
-                      title="No color"
-                    >
-                      ×
-                    </button>
-                    {SESSION_COLORS.map((c) => {
-                      const active = ctxMenu.session.color === c;
-                      return (
-                        <button
-                          key={c}
-                          type="button"
-                          onClick={() => {
-                            closeMenu();
-                            onSetSessionColor(
-                              ctxMenu.session.id,
-                              active ? null : c
-                            );
-                          }}
-                          className={`h-4 w-4 rounded-full transition-transform hover:scale-110 cursor-pointer ${
-                            active
-                              ? "ring-2 ring-[var(--gato-text)] ring-offset-1 ring-offset-transparent"
-                              : ""
-                          }`}
-                          style={{ backgroundColor: COLOR_SWATCH_MAP[c].dot }}
-                          title={COLOR_SWATCH_MAP[c].label}
-                        />
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {canForkSession(ctxMenu.session) && (
-                  <MenuItem
-                    icon={
-                      forkingSessionId === ctxMenu.session.id ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <GitFork className="h-3.5 w-3.5" />
-                      )
+                    />
+                  ))}
+                  <MenuDivider />
+                </>
+              )}
+              {canOpenLazygit && (
+                <MenuItem
+                  icon={<GitBranch className="h-3.5 w-3.5" />}
+                  label="Open Lazygit"
+                  hint={lazygitHint}
+                  onClick={() => {
+                    closeMenu();
+                    if (onOpenLazygitSession) {
+                      onOpenLazygitSession(ctxSession.id);
+                    } else {
+                      onOpenLazygit(ctxSession);
                     }
-                    label={
-                      forkingSessionId === ctxMenu.session.id
-                        ? "Forking…"
-                        : "Fork"
-                    }
-                    disabled={forkingSessionId !== null}
-                    onClick={() => {
-                      if (forkingSessionId !== null) return;
-                      closeMenu();
-                      onForkSession(ctxMenu.session.id);
-                    }}
-                  />
-                )}
-
-                <MenuDivider />
-
+                  }}
+                />
+              )}
+              {canAskAnotherAgent && (
                 <MenuItem
                   icon={
                     <Sparkles
@@ -3299,151 +3549,660 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                       style={{ color: "var(--gato-accent)" }}
                     />
                   }
-                  label="Chat with agent…"
+                  label="Ask Another Agent…"
                   accent
                   onClick={() => {
                     closeMenu();
-                    onOpenAskAgent(ctxMenu.session);
+                    onOpenAskAgent(ctxSession);
                   }}
                 />
-
-                {(!ctxMenu.session.ssh_host ||
-                  Boolean(ctxMenu.session.remote_machine_host)) && (
-                  <MenuItem
-                    icon={<Terminal className="h-3.5 w-3.5" />}
-                    label="Lazygit"
-                    onClick={() => {
-                      closeMenu();
-                      onOpenLazygit(ctxMenu.session);
-                    }}
-                  />
-                )}
-
-                <MenuItem
-                  icon={<FileText className="h-3.5 w-3.5" />}
-                  label="Open context"
-                  onClick={() => {
-                    closeMenu();
-                    onOpenContext(ctxMenu.session);
-                  }}
-                />
-
-                {/* Open in… collapsible submenu (local sessions) */}
-                {!ctxMenu.session.ssh_host && (
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => setOpenInExpanded((v) => !v)}
-                      className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5 text-[var(--gato-dimmed)]" />
-                      <span className="flex-1">Open in…</span>
-                      <ChevronRight
-                        className={`h-3.5 w-3.5 text-[var(--gato-hint)] transition-transform ${
-                          openInExpanded ? "rotate-90" : ""
-                        }`}
-                      />
-                    </button>
-                    {openInExpanded && (
-                      <div className="mt-0.5 ml-4 flex flex-col gap-0.5 border-l border-[var(--glass-edge)] pl-2">
-                        {OPEN_IN_TARGETS.map((item) => (
-                          <button
-                            key={item.target}
-                            type="button"
-                            onClick={() => {
-                              closeMenu();
-                              onOpenExternal(
-                                ctxMenu.session.project_path,
-                                item.target
-                              );
-                            }}
-                            className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-left text-[11.5px] text-[var(--gato-text)]/90 transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
-                          >
-                            <span>{item.label}</span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                <MenuDivider />
-              </>
-            )}
-
-            {ctxMenu.session.trashed_at ? (
-              <>
-                <MenuItem
-                  icon={<RotateCcw className="h-3.5 w-3.5" />}
-                  label="Restore from Trash"
-                  onClick={() => {
-                    closeMenu();
-                    onRestoreSession(ctxMenu.session.id);
-                  }}
-                />
-                <MenuItem
-                  icon={<Trash2 className="h-3.5 w-3.5" />}
-                  label="Delete Permanently"
-                  danger
-                  onClick={() => {
-                    closeMenu();
-                    onDeleteSession(ctxMenu.session.id, true);
-                  }}
-                />
-              </>
-            ) : (
+              )}
               <MenuItem
-                icon={<Trash2 className="h-3.5 w-3.5" />}
-                label={deleteToTrash ? "Move to Trash" : "Delete"}
-                danger
+                icon={<Info className="h-3.5 w-3.5" />}
+                label="Session Info & Output…"
                 onClick={() => {
                   closeMenu();
-                  if (deleteToTrash) {
-                    onTrashSession(ctxMenu.session.id);
-                  } else {
-                    onDeleteSession(ctxMenu.session.id, false);
-                  }
+                  onOpenContext(ctxSession);
                 }}
               />
-            )}
+              {copyablePath && (
+                <MenuItem
+                  icon={<Copy className="h-3.5 w-3.5" />}
+                  label="Copy Workspace Path"
+                  onClick={() => {
+                    closeMenu();
+                    void navigator.clipboard?.writeText?.(copyablePath).catch(() => {});
+                  }}
+                />
+              )}
+            </>
+          );
 
-            {/* Quick jump to Agent Chat log */}
-            <MenuDivider />
-            <MenuItem
-              icon={<MessageSquare className="h-3.5 w-3.5" />}
-              label="Open Agent Chat"
-              onClick={() => {
-                closeMenu();
-                onOpenChatDrawer();
-              }}
-            />
+          return createPortal(
+            <>
+              <div
+                ref={menuRef}
+                role="menu"
+                aria-label="Session actions"
+                data-testid="session-context-menu"
+                tabIndex={-1}
+                onKeyDown={handleMainMenuKeyDown}
+                className="liquid-glass-menu fixed z-50 max-h-[calc(100vh-20px)] w-60 overflow-y-auto rounded-2xl p-1.5 text-[12px] text-[var(--gato-text)] outline-none"
+                style={{ left: menuPos.left, top: menuPos.top }}
+                onContextMenu={(e) => e.preventDefault()}
+              >
+                {/* Compact Header: Tool icon + Title + muted location/status subtitle */}
+                <div className="mb-1 flex items-center gap-2 border-b border-[var(--glass-edge)] px-2.5 py-1.5">
+                  <ToolBadge tool={ctxSession.tool} size={16} />
+                  <div className="min-w-0 flex-1">
+                    <div
+                      className="truncate text-[11.5px] font-semibold leading-tight"
+                      style={{
+                        color: getSessionTitleColor(ctxSession, { selected: true }),
+                      }}
+                    >
+                      {ctxSession.title}
+                    </div>
+                    <div
+                      data-testid="ctx-menu-subtitle"
+                      className="truncate font-mono text-[10px] leading-tight text-[var(--gato-hint)]"
+                    >
+                      {subtitleLoc} · {subtitleStatus}
+                    </div>
+                  </div>
+                </div>
+
+                {isTrashed ? (
+                  /* Slim 2-row menu for Trashed cards */
+                  <>
+                    <MenuItem
+                      icon={<RotateCcw className="h-3.5 w-3.5" />}
+                      label="Restore from Trash"
+                      disabled={isCliOnlyRemote}
+                      title={cliDisabledTitle}
+                      onMouseEnter={scheduleSubmenuClose}
+                      onClick={() => {
+                        if (isCliOnlyRemote) return;
+                        closeMenu();
+                        onRestoreSession(ctxSession.id);
+                      }}
+                    />
+                    <MenuDivider />
+                    <MenuItem
+                      icon={<Trash2 className="h-3.5 w-3.5" />}
+                      label="Delete Permanently…"
+                      danger
+                      disabled={isCliOnlyRemote}
+                      title={cliDisabledTitle}
+                      onMouseEnter={scheduleSubmenuClose}
+                      onClick={() => {
+                        if (isCliOnlyRemote) return;
+                        const target = ctxSession;
+                        closeMenu();
+                        setConfirmDelete({ session: target, permanent: true });
+                      }}
+                    />
+                  </>
+                ) : isArchivedOrSnoozed ? (
+                  /* Slim 5-row menu for Archived / Snoozed cards */
+                  <>
+                    {ctxSession.archived_at ? (
+                      <MenuItem
+                        icon={<ArchiveRestore className="h-3.5 w-3.5" />}
+                        label="Unarchive"
+                        disabled={isCliOnlyRemote}
+                        title={cliDisabledTitle}
+                        onMouseEnter={scheduleSubmenuClose}
+                        onClick={() => {
+                          if (isCliOnlyRemote) return;
+                          closeMenu();
+                          onArchiveSession(ctxSession.id, false);
+                        }}
+                      />
+                    ) : (
+                      <MenuItem
+                        icon={<Clock className="h-3.5 w-3.5" />}
+                        label="Unsnooze"
+                        disabled={isCliOnlyRemote}
+                        title={cliDisabledTitle}
+                        onMouseEnter={scheduleSubmenuClose}
+                        onClick={() => {
+                          if (isCliOnlyRemote) return;
+                          closeMenu();
+                          onSnoozeSession(ctxSession.id, null);
+                        }}
+                      />
+                    )}
+                    <MenuItem
+                      icon={
+                        ctxSession.pinned_at ? (
+                          <PinOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Pin className="h-3.5 w-3.5" />
+                        )
+                      }
+                      label={ctxSession.pinned_at ? "Unpin" : "Pin to Top"}
+                      disabled={isCliOnlyRemote}
+                      title={cliDisabledTitle}
+                      onMouseEnter={scheduleSubmenuClose}
+                      onClick={() => {
+                        if (isCliOnlyRemote) return;
+                        closeMenu();
+                        onPinSession(ctxSession.id, !ctxSession.pinned_at);
+                      }}
+                    />
+                    <MenuItem
+                      icon={<Pencil className="h-3.5 w-3.5" />}
+                      label="Rename…"
+                      disabled={isCliOnlyRemote}
+                      title={cliDisabledTitle}
+                      onMouseEnter={scheduleSubmenuClose}
+                      onClick={() => {
+                        if (isCliOnlyRemote) return;
+                        closeMenu();
+                        onOpenRename(ctxSession);
+                      }}
+                    />
+                    <SubmenuTrigger
+                      submenuId="open"
+                      icon={<ExternalLink className="h-3.5 w-3.5" />}
+                      label="Open & Inspect"
+                      expanded={activeSubmenu === "open"}
+                      onMouseEnter={(el) => openSubmenu("open", el)}
+                      onMouseLeave={scheduleSubmenuClose}
+                      onClick={(el) => openSubmenu("open", el)}
+                    />
+                    <MenuDivider />
+                    <MenuItem
+                      icon={<Trash2 className="h-3.5 w-3.5" />}
+                      label={deleteToTrash ? "Move to Trash" : "Delete Session…"}
+                      danger
+                      disabled={isCliOnlyRemote}
+                      title={cliDisabledTitle}
+                      onMouseEnter={scheduleSubmenuClose}
+                      onClick={() => {
+                        if (isCliOnlyRemote) return;
+                        const target = ctxSession;
+                        closeMenu();
+                        if (deleteToTrash) {
+                          onTrashSession(target.id);
+                        } else {
+                          setConfirmDelete({ session: target, permanent: false });
+                        }
+                      }}
+                    />
+                  </>
+                ) : (
+                  /* Crisp 7-row menu for Active / Inactive cards */
+                  <>
+                    <MenuItem
+                      icon={
+                        ctxSession.pinned_at ? (
+                          <PinOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Pin className="h-3.5 w-3.5" />
+                        )
+                      }
+                      label={ctxSession.pinned_at ? "Unpin" : "Pin to Top"}
+                      disabled={isCliOnlyRemote}
+                      title={cliDisabledTitle}
+                      onMouseEnter={scheduleSubmenuClose}
+                      onClick={() => {
+                        if (isCliOnlyRemote) return;
+                        closeMenu();
+                        onPinSession(ctxSession.id, !ctxSession.pinned_at);
+                      }}
+                    />
+
+                    <MenuItem
+                      icon={<Pencil className="h-3.5 w-3.5" />}
+                      label="Rename…"
+                      disabled={isCliOnlyRemote}
+                      title={cliDisabledTitle}
+                      onMouseEnter={scheduleSubmenuClose}
+                      onClick={() => {
+                        if (isCliOnlyRemote) return;
+                        closeMenu();
+                        onOpenRename(ctxSession);
+                      }}
+                    />
+
+                    {canForkSession(ctxSession) && (
+                      <MenuItem
+                        icon={
+                          forkingSessionId === ctxSession.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <GitFork className="h-3.5 w-3.5" />
+                          )
+                        }
+                        label={
+                          forkingSessionId === ctxSession.id
+                            ? "Forking…"
+                            : "Fork Session"
+                        }
+                        disabled={forkingSessionId !== null}
+                        onMouseEnter={scheduleSubmenuClose}
+                        onClick={() => {
+                          if (forkingSessionId !== null) return;
+                          closeMenu();
+                          onForkSession(ctxSession.id);
+                        }}
+                      />
+                    )}
+
+                    <MenuDivider />
+
+                    <SubmenuTrigger
+                      submenuId="organize"
+                      icon={<Tag className="h-3.5 w-3.5" />}
+                      label="Organize"
+                      expanded={activeSubmenu === "organize"}
+                      trailing={
+                        (ctxColorDot || isMuted || ctxMeta.workspaceStatus) && (
+                          <span
+                            aria-hidden
+                            className="inline-flex items-center gap-1"
+                          >
+                            {ctxColorDot && (
+                              <span
+                                className="h-2 w-2 rounded-full"
+                                style={{ backgroundColor: ctxColorDot }}
+                              />
+                            )}
+                            {ctxMeta.workspaceStatus && (
+                              <span
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{
+                                  backgroundColor: workspaceStatusStyle(
+                                    ctxMeta.workspaceStatus
+                                  ).color,
+                                }}
+                              />
+                            )}
+                            {isMuted && (
+                              <BellOff className="h-2.5 w-2.5 text-[var(--gato-waiting)]" />
+                            )}
+                          </span>
+                        )
+                      }
+                      onMouseEnter={(el) => openSubmenu("organize", el)}
+                      onMouseLeave={scheduleSubmenuClose}
+                      onClick={(el) => openSubmenu("organize", el)}
+                    />
+
+                    <SubmenuTrigger
+                      submenuId="open"
+                      icon={<ExternalLink className="h-3.5 w-3.5" />}
+                      label="Open & Inspect"
+                      expanded={activeSubmenu === "open"}
+                      onMouseEnter={(el) => openSubmenu("open", el)}
+                      onMouseLeave={scheduleSubmenuClose}
+                      onClick={(el) => openSubmenu("open", el)}
+                    />
+
+                    <SubmenuTrigger
+                      submenuId="session"
+                      icon={<Power className="h-3.5 w-3.5" />}
+                      label="Session"
+                      expanded={activeSubmenu === "session"}
+                      onMouseEnter={(el) => openSubmenu("session", el)}
+                      onMouseLeave={scheduleSubmenuClose}
+                      onClick={(el) => openSubmenu("session", el)}
+                    />
+
+                    <MenuDivider />
+
+                    <MenuItem
+                      icon={<Trash2 className="h-3.5 w-3.5" />}
+                      label={deleteToTrash ? "Move to Trash" : "Delete Session…"}
+                      danger
+                      disabled={isCliOnlyRemote}
+                      title={cliDisabledTitle}
+                      onMouseEnter={scheduleSubmenuClose}
+                      onClick={() => {
+                        if (isCliOnlyRemote) return;
+                        const target = ctxSession;
+                        closeMenu();
+                        if (deleteToTrash) {
+                          onTrashSession(target.id);
+                        } else {
+                          setConfirmDelete({ session: target, permanent: false });
+                        }
+                      }}
+                    />
+                  </>
+                )}
+              </div>
+
+              {/* Portaled Flyout Submenu (never clipped by parent scroll; flips left/right cleanly) */}
+              {activeSubmenu && (
+                <div
+                  ref={submenuRef}
+                  role="menu"
+                  aria-label={
+                    activeSubmenu === "organize"
+                      ? "Organize session"
+                      : activeSubmenu === "open"
+                        ? "Open and inspect session"
+                        : "Session lifecycle"
+                  }
+                  data-testid={`ctx-submenu-${activeSubmenu}`}
+                  tabIndex={-1}
+                  onMouseEnter={cancelSubmenuClose}
+                  onMouseLeave={scheduleSubmenuClose}
+                  onKeyDown={handleSubmenuKeyDown}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className="liquid-glass-menu fixed z-[55] max-h-[calc(100vh-20px)] w-56 overflow-y-auto rounded-2xl p-1.5 text-[12px] text-[var(--gato-text)] outline-none"
+                  style={{ left: submenuPos.left, top: submenuPos.top }}
+                >
+                  {activeSubmenu === "organize" && (
+                    <>
+                      {/* Inline Color Label Picker */}
+                      <div
+                        className={`flex items-center justify-between px-2.5 py-1.5 ${
+                          isCliOnlyRemote ? "opacity-50" : ""
+                        }`}
+                        title={cliDisabledTitle}
+                      >
+                        <span className="text-[11.5px] text-[var(--gato-dimmed)]">
+                          Color Label
+                        </span>
+                        <div
+                          role="radiogroup"
+                          aria-label="Color label"
+                          className="flex items-center gap-1.5"
+                        >
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={!ctxSession.color}
+                            aria-label="No color"
+                            disabled={isCliOnlyRemote}
+                            title={cliDisabledTitle ?? "No color"}
+                            onClick={() => {
+                              if (isCliOnlyRemote) return;
+                              closeMenu();
+                              onSetSessionColor(ctxSession.id, null);
+                            }}
+                            className={`flex h-4 w-4 items-center justify-center rounded-full border text-[9px] transition-transform ${
+                              isCliOnlyRemote
+                                ? "cursor-not-allowed"
+                                : "hover:scale-110 cursor-pointer"
+                            } ${
+                              !ctxSession.color
+                                ? "border-[var(--gato-accent)] text-[var(--gato-text)]"
+                                : "border-[var(--glass-edge)] text-[var(--gato-hint)]"
+                            }`}
+                          >
+                            ×
+                          </button>
+                          {SESSION_COLORS.map((c) => {
+                            const active = ctxSession.color === c;
+                            return (
+                              <button
+                                key={c}
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={active}
+                                aria-label={COLOR_SWATCH_MAP[c].label}
+                                disabled={isCliOnlyRemote}
+                                title={
+                                  cliDisabledTitle ?? COLOR_SWATCH_MAP[c].label
+                                }
+                                onClick={() => {
+                                  if (isCliOnlyRemote) return;
+                                  closeMenu();
+                                  onSetSessionColor(
+                                    ctxSession.id,
+                                    active ? null : c
+                                  );
+                                }}
+                                className={`h-4 w-4 rounded-full transition-transform ${
+                                  isCliOnlyRemote
+                                    ? "cursor-not-allowed"
+                                    : "hover:scale-110 cursor-pointer"
+                                } ${
+                                  active
+                                    ? "ring-2 ring-[var(--gato-text)] ring-offset-1 ring-offset-transparent"
+                                    : ""
+                                }`}
+                                style={{ backgroundColor: COLOR_SWATCH_MAP[c].dot }}
+                              />
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <MenuItem
+                        icon={<Tag className="h-3.5 w-3.5" />}
+                        label="Set Status & Note…"
+                        disabled={isCliOnlyRemote}
+                        title={cliDisabledTitle}
+                        onClick={() => {
+                          if (isCliOnlyRemote) return;
+                          const target = ctxSession;
+                          const pos = { x: menuPos.left, y: menuPos.top };
+                          closeMenu();
+                          openMetaEditor(pos, target);
+                        }}
+                      />
+
+                      <MenuDivider />
+
+                      {unreadIndicatorEnabled && (
+                        <MenuItem
+                          icon={
+                            ctxSession.unread ? (
+                              <Eye className="h-3.5 w-3.5" />
+                            ) : (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            )
+                          }
+                          label={ctxSession.unread ? "Mark Read" : "Mark Unread"}
+                          disabled={isCliOnlyRemote}
+                          title={cliDisabledTitle}
+                          onClick={() => {
+                            if (isCliOnlyRemote) return;
+                            closeMenu();
+                            onToggleUnread(ctxSession.id, !ctxSession.unread);
+                          }}
+                        />
+                      )}
+
+                      <MenuItem
+                        icon={
+                          isMuted ? (
+                            <Bell className="h-3.5 w-3.5" />
+                          ) : (
+                            <BellOff className="h-3.5 w-3.5" />
+                          )
+                        }
+                        label={
+                          isMuted
+                            ? "Unmute Notifications"
+                            : "Mute Notifications"
+                        }
+                        onClick={() => {
+                          const targetId = ctxSession.id;
+                          closeMenu();
+                          handleToggleMute(targetId);
+                        }}
+                      />
+
+                      <MenuItem
+                        icon={<Clock className="h-3.5 w-3.5" />}
+                        label={
+                          isSnoozed
+                            ? "Unsnooze"
+                            : `Snooze (${defaultSnoozeMinutes}m)`
+                        }
+                        disabled={isCliOnlyRemote}
+                        title={cliDisabledTitle}
+                        onClick={() => {
+                          if (isCliOnlyRemote) return;
+                          closeMenu();
+                          onSnoozeSession(
+                            ctxSession.id,
+                            isSnoozed ? null : defaultSnoozeMinutes
+                          );
+                        }}
+                      />
+                    </>
+                  )}
+
+                  {activeSubmenu === "open" && openInspectSubmenuBody}
+
+                  {activeSubmenu === "session" && (
+                    <>
+                      {isStoppedOrDormant || ctxMeta.hibernated ? (
+                        <MenuItem
+                          icon={<Play className="h-3.5 w-3.5" />}
+                          label="Start Session"
+                          onClick={() => {
+                            const targetId = ctxSession.id;
+                            closeMenu();
+                            clearLocalSessionMetaHibernate(targetId);
+                            onStartSession(targetId);
+                          }}
+                        />
+                      ) : (
+                        <>
+                          <MenuItem
+                            icon={<Moon className="h-3.5 w-3.5" />}
+                            label="Hibernate (Free RAM)"
+                            onClick={() => {
+                              const target = ctxSession;
+                              closeMenu();
+                              void handleHibernateAction(target);
+                            }}
+                          />
+                          <MenuItem
+                            icon={<Square className="h-3.5 w-3.5" />}
+                            label="Stop Session"
+                            onClick={() => {
+                              const targetId = ctxSession.id;
+                              closeMenu();
+                              onStopSession(targetId);
+                            }}
+                          />
+                        </>
+                      )}
+
+                      <MenuDivider />
+
+                      <MenuItem
+                        icon={
+                          ctxSession.archived_at ? (
+                            <ArchiveRestore className="h-3.5 w-3.5" />
+                          ) : (
+                            <Archive className="h-3.5 w-3.5" />
+                          )
+                        }
+                        label={ctxSession.archived_at ? "Unarchive" : "Archive"}
+                        disabled={isCliOnlyRemote}
+                        title={cliDisabledTitle}
+                        onClick={() => {
+                          if (isCliOnlyRemote) return;
+                          closeMenu();
+                          onArchiveSession(
+                            ctxSession.id,
+                            !ctxSession.archived_at
+                          );
+                        }}
+                      />
+                    </>
+                  )}
+                </div>
+              )}
+            </>,
+            document.body
+          );
+        })()}
+
+      {/* Confirmation Dialog for Irreversible Session Deletion */}
+      {confirmDelete &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[95] flex items-center justify-center bg-[var(--glass-backdrop)] p-4"
+            onMouseDown={() => setConfirmDelete(null)}
+            data-testid="confirm-delete-session-backdrop"
+          >
+            <div
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="confirm-delete-session-title"
+              data-testid="confirm-delete-session-dialog"
+              onMouseDown={(e) => e.stopPropagation()}
+              className="liquid-glass-menu w-[380px] max-w-[92vw] rounded-2xl p-4 text-xs text-[var(--gato-text)] space-y-3"
+            >
+              <div className="flex items-start gap-2.5">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[rgb(var(--gato-error-rgb)/0.16)] text-[var(--gato-error)]">
+                  <Trash2 className="h-4 w-4" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <h3
+                    id="confirm-delete-session-title"
+                    className="text-sm font-semibold text-[var(--gato-text)]"
+                  >
+                    {confirmDelete.permanent
+                      ? "Delete Session Permanently?"
+                      : "Delete Session?"}
+                  </h3>
+                  <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--gato-dimmed)]">
+                    This will permanently delete{" "}
+                    <span className="font-mono font-medium text-[var(--gato-text)]">
+                      {confirmDelete.session.title}
+                    </span>{" "}
+                    and its local session state. This action cannot be undone.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(null)}
+                  className="rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-3 py-1.5 text-[11.5px] text-[var(--gato-dimmed)] hover:text-[var(--gato-text)] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  data-testid="confirm-delete-session-btn"
+                  onClick={() => {
+                    const target = confirmDelete;
+                    setConfirmDelete(null);
+                    onDeleteSession(target.session.id, target.permanent);
+                  }}
+                  className="rounded-lg border border-[rgb(var(--gato-error-rgb)/0.5)] bg-[rgb(var(--gato-error-rgb)/0.2)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--gato-error)] hover:bg-[rgb(var(--gato-error-rgb)/0.3)] cursor-pointer"
+                >
+                  {confirmDelete.permanent
+                    ? "Delete Permanently"
+                    : "Delete Session"}
+                </button>
+              </div>
+            </div>
           </div>,
           document.body
         )}
 
-      {/* Quick Inline Worktree Checkpoint Status & Note Editor Popover */}
+      {/* Quick Inline Session Status & Note Editor Popover */}
       {metaEditor &&
         createPortal(
           <div
             ref={metaEditorRef}
             role="dialog"
-            aria-label="Edit worktree checkpoint status and note"
+            aria-label="Edit session status and note"
             data-testid="checkpoint-meta-popover"
-            className="liquid-glass-menu fixed z-[60] w-68 rounded-2xl p-3 text-xs text-[var(--gato-text)] space-y-2.5"
+            className="liquid-glass-menu fixed z-[60] max-h-[calc(100vh-20px)] w-68 overflow-y-auto rounded-2xl p-3 text-xs text-[var(--gato-text)] space-y-2.5"
             style={{
-              left: Math.min(
-                Math.max(10, metaEditor.x),
-                Math.max(10, (typeof window !== "undefined" ? window.innerWidth : 1024) - 290)
-              ),
-              top: Math.min(
-                Math.max(10, metaEditor.y),
-                Math.max(10, (typeof window !== "undefined" ? window.innerHeight : 768) - 240)
-              ),
+              left: metaEditorPos.left,
+              top: metaEditorPos.top,
             }}
           >
             <div className="flex items-center justify-between gap-2">
               <span className="truncate font-semibold text-[11.5px] text-[var(--gato-text)]">
-                Worktree Checkpoint · {metaEditor.session.title}
+                Session Status &amp; Note · {metaEditor.session.title}
               </span>
               <button
                 type="button"
@@ -3683,14 +4442,20 @@ function ShelfSection({
 function MenuItem({
   icon,
   label,
+  hint,
+  title,
   onClick,
+  onMouseEnter,
   danger = false,
   accent = false,
   disabled = false,
 }: {
   icon: React.ReactNode;
   label: string;
+  hint?: string;
+  title?: string;
   onClick: () => void;
+  onMouseEnter?: () => void;
   danger?: boolean;
   accent?: boolean;
   disabled?: boolean;
@@ -3700,8 +4465,10 @@ function MenuItem({
       type="button"
       role="menuitem"
       disabled={disabled}
+      title={title}
+      onMouseEnter={onMouseEnter}
       onClick={onClick}
-      className={`flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors ${
+      className={`flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors outline-none focus-visible:ring-1 focus-visible:ring-[var(--gato-accent)] ${
         disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
       } ${
         danger
@@ -3722,7 +4489,69 @@ function MenuItem({
       >
         {icon}
       </span>
-      <span className="truncate">{label}</span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {hint && (
+        <span
+          aria-hidden
+          className="ml-auto shrink-0 font-mono text-[10px] text-[var(--gato-hint)]"
+        >
+          {hint}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function SubmenuTrigger({
+  submenuId,
+  icon,
+  label,
+  expanded,
+  trailing,
+  onMouseEnter,
+  onMouseLeave,
+  onClick,
+}: {
+  submenuId: ContextSubmenuId;
+  icon: React.ReactNode;
+  label: string;
+  expanded: boolean;
+  trailing?: React.ReactNode;
+  onMouseEnter: (el: HTMLButtonElement) => void;
+  onMouseLeave: () => void;
+  onClick: (el: HTMLButtonElement) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      aria-haspopup="menu"
+      aria-expanded={expanded}
+      data-submenu-trigger={submenuId}
+      onMouseEnter={(e) => onMouseEnter(e.currentTarget)}
+      onMouseLeave={onMouseLeave}
+      onClick={(e) => {
+        onClick(e.currentTarget);
+        if (e.detail === 0) {
+          window.requestAnimationFrame(() => {
+            const sub = document.querySelector<HTMLElement>(
+              `[data-testid="ctx-submenu-${submenuId}"]`
+            );
+            getFocusableMenuItems(sub)[0]?.focus();
+          });
+        }
+      }}
+      className={`flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left text-[var(--gato-text)] transition-colors outline-none focus-visible:ring-1 focus-visible:ring-[var(--gato-accent)] cursor-pointer ${
+        expanded ? "bg-[var(--glass-hover)]" : "hover:bg-[var(--glass-hover)]"
+      }`}
+    >
+      <span className="text-[var(--gato-dimmed)]">{icon}</span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {trailing}
+      <ChevronRight
+        aria-hidden
+        className="h-3.5 w-3.5 shrink-0 text-[var(--gato-hint)]"
+      />
     </button>
   );
 }

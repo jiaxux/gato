@@ -481,8 +481,8 @@ describe("ShortcutsModal & ControlCenterModal", () => {
     );
 
     const search = view.getByLabelText("Search keyboard shortcuts");
-    fireEvent.change(search, { target: { value: "Bottom Dock" } });
-    expect(view.getByText("Toggle Bottom Dock")).toBeTruthy();
+    fireEvent.change(search, { target: { value: "Folder Browser" } });
+    expect(view.getByText("Toggle Workspace Folder Browser")).toBeTruthy();
     expect(view.queryByText("Peer Agent Chat")).toBeNull();
 
     fireEvent.keyDown(window, { key: "Escape" });
@@ -753,12 +753,13 @@ describe("WorkspaceSidebar checkpoints, hibernation badge & per-session mute", (
       "All checks green"
     );
 
-    // Right-click menu -> "Sleep / Hibernate session" calls `hibernate_session`
+    // Right-click menu -> Session ▸ "Hibernate (Free RAM)" calls `hibernate_session`
     const card1 = view.container.querySelector('[data-session-id="s-check-1"]')!;
     fireEvent.contextMenu(card1);
+    fireEvent.click(view.getByRole("menuitem", { name: "Session" }));
     await act(async () => {
       fireEvent.click(
-        view.getByRole("menuitem", { name: "Sleep / Hibernate session" })
+        view.getByRole("menuitem", { name: "Hibernate (Free RAM)" })
       );
     });
     expect(mockInvoke).toHaveBeenCalledWith("hibernate_session", {

@@ -250,8 +250,10 @@ export interface GlobalLayoutState {
   sidebarSessionOrder?: string[];
   /** User-defined drag order of workspace group headers keyed by SidebarGroupMode. */
   sidebarGroupOrder?: Record<string, string[]>;
-  /** Session IDs muted from AoE completion/waiting notification sounds. */
+  /** Session IDs muted from AoE completion/waiting notification sounds & native alerts. */
   mutedSessions?: string[];
+  /** Highest peer-chat message seq read by the human per channel (`"all"`, `"dm:<id>"`, `"group:<name>"`). */
+  peerChatReadSeqByChannel?: Record<string, number>;
 }
 
 export interface SidebarOrderSnapshot {
@@ -943,7 +945,35 @@ export function pruneSessionViews(
 
 const MAX_SIDEBAR_SESSION_ORDER = 500;
 const MAX_SIDEBAR_GROUP_ORDER_PER_MODE = 200;
+const MAX_PEER_CHAT_READ_CHANNELS = 256;
 const ALLOWED_GROUP_ORDER_MODES = new Set(["project", "manual", "org"]);
+
+function sanitizePeerChatChannelKey(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256 || trimmed.includes("\0")) return null;
+  return trimmed;
+}
+
+function sanitizePeerChatReadSeqMap(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, number> = {};
+  let count = 0;
+  for (const [rawKey, rawVal] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= MAX_PEER_CHAT_READ_CHANNELS) break;
+    const key = sanitizePeerChatChannelKey(rawKey);
+    if (!key) continue;
+    const seq =
+      typeof rawVal === "number" && Number.isFinite(rawVal)
+        ? Math.floor(rawVal)
+        : 0;
+    if (seq > 0) {
+      out[key] = seq;
+      count += 1;
+    }
+  }
+  return out;
+}
 
 function sanitizeOrderList(raw: unknown, maxLen: number): string[] {
   if (!Array.isArray(raw)) return [];
@@ -999,6 +1029,9 @@ export function normalizeWorkspaceState(raw: unknown): WorkspaceState {
     rawLayout.mutedSessions,
     MAX_SIDEBAR_SESSION_ORDER
   );
+  const cleanPeerChatReadSeq = sanitizePeerChatReadSeqMap(
+    rawLayout.peerChatReadSeqByChannel
+  );
 
   const layout: GlobalLayoutState = {
     sidebarWidth: clampSidebarWidth(rawLayout.sidebarWidth),
@@ -1015,6 +1048,9 @@ export function normalizeWorkspaceState(raw: unknown): WorkspaceState {
       ? { sidebarGroupOrder: cleanGroupOrder }
       : {}),
     ...(cleanMutedSessions.length > 0 ? { mutedSessions: cleanMutedSessions } : {}),
+    ...(Object.keys(cleanPeerChatReadSeq).length > 0
+      ? { peerChatReadSeqByChannel: cleanPeerChatReadSeq }
+      : {}),
   };
 
   const sessions: Record<string, SessionViewState> = {};
@@ -1094,6 +1130,32 @@ const sidebarOrderListeners = new Set<() => void>();
 const EMPTY_MUTED_SESSIONS: ReadonlySet<string> = new Set();
 let mutedSessionsSnapshotCache: ReadonlySet<string> = EMPTY_MUTED_SESSIONS;
 const mutedSessionsListeners = new Set<() => void>();
+
+const EMPTY_PEER_CHAT_READ_SEQ: Readonly<Record<string, number>> = Object.freeze({});
+let peerChatReadSeqSnapshotCache: Readonly<Record<string, number>> =
+  EMPTY_PEER_CHAT_READ_SEQ;
+const peerChatReadSeqListeners = new Set<() => void>();
+
+function syncPeerChatReadSeqCache(state: WorkspaceState): void {
+  const next = state.layout.peerChatReadSeqByChannel ?? {};
+  const nextKeys = Object.keys(next);
+  const prevKeys = Object.keys(peerChatReadSeqSnapshotCache);
+  if (
+    nextKeys.length === prevKeys.length &&
+    nextKeys.every((k) => peerChatReadSeqSnapshotCache[k] === next[k])
+  ) {
+    return;
+  }
+  peerChatReadSeqSnapshotCache =
+    nextKeys.length > 0 ? { ...next } : EMPTY_PEER_CHAT_READ_SEQ;
+  for (const cb of peerChatReadSeqListeners) {
+    try {
+      cb();
+    } catch {
+      // isolate subscriber errors
+    }
+  }
+}
 
 function syncMutedSessionsCache(state: WorkspaceState): void {
   const list = state.layout.mutedSessions ?? [];
@@ -1251,6 +1313,7 @@ function syncAllBookmarkCaches(state: WorkspaceState): void {
   }
   syncSidebarOrderCache(state);
   syncMutedSessionsCache(state);
+  syncPeerChatReadSeqCache(state);
 }
 
 function resetCacheIfStorageSwapped(store: Storage | null): void {
@@ -1273,6 +1336,7 @@ function resetCacheIfStorageSwapped(store: Storage | null): void {
     bookmarkSnapshotCache.clear();
     sidebarOrderSnapshotCache = EMPTY_SIDEBAR_ORDER;
     mutedSessionsSnapshotCache = EMPTY_MUTED_SESSIONS;
+    peerChatReadSeqSnapshotCache = EMPTY_PEER_CHAT_READ_SEQ;
   }
 }
 
@@ -1304,6 +1368,8 @@ export function resetWorkspaceStateCacheForTests(): void {
   sidebarOrderListeners.clear();
   mutedSessionsSnapshotCache = EMPTY_MUTED_SESSIONS;
   mutedSessionsListeners.clear();
+  peerChatReadSeqSnapshotCache = EMPTY_PEER_CHAT_READ_SEQ;
+  peerChatReadSeqListeners.clear();
 }
 
 function serializeCappedForDisk(state: WorkspaceState): string {
@@ -2156,6 +2222,14 @@ export function reconcileWorkspaceStateWithDisk(
       ...(local.layout.mutedSessions ?? []),
     ])
   );
+  const mergedPeerChatReadSeq: Record<string, number> = {
+    ...(disk.layout.peerChatReadSeqByChannel ?? {}),
+  };
+  for (const [ch, seq] of Object.entries(
+    local.layout.peerChatReadSeqByChannel ?? {}
+  )) {
+    mergedPeerChatReadSeq[ch] = Math.max(mergedPeerChatReadSeq[ch] ?? 0, seq);
+  }
   const layout: GlobalLayoutState = localIsFreshEmpty
     ? { ...disk.layout }
     : {
@@ -2165,6 +2239,9 @@ export function reconcileWorkspaceStateWithDisk(
         sidebarGroupOrder: mergedGroupOrder,
         ...(mergedMutedSessions.length > 0
           ? { mutedSessions: mergedMutedSessions }
+          : {}),
+        ...(Object.keys(mergedPeerChatReadSeq).length > 0
+          ? { peerChatReadSeqByChannel: mergedPeerChatReadSeq }
           : {}),
       };
 
@@ -2259,7 +2336,27 @@ export function pruneStaleSessionViews(
   );
   const prunedMuted = nextMuted.length !== prevMuted.length;
 
-  if (!removedAny && !prunedOrder && !prunedMuted) {
+  const prevReadSeq = current.layout.peerChatReadSeqByChannel ?? {};
+  let prunedReadSeq = false;
+  const nextReadSeq: Record<string, number> = {};
+  for (const [channelKey, seq] of Object.entries(prevReadSeq)) {
+    if (channelKey.startsWith("dm:")) {
+      const peerId = channelKey.slice(3);
+      if (
+        liveSessionIds.has(peerId) ||
+        peerId === protectedActive ||
+        peerId === current.selectedSessionId
+      ) {
+        nextReadSeq[channelKey] = seq;
+      } else {
+        prunedReadSeq = true;
+      }
+    } else {
+      nextReadSeq[channelKey] = seq;
+    }
+  }
+
+  if (!removedAny && !prunedOrder && !prunedMuted && !prunedReadSeq) {
     return current;
   }
 
@@ -2272,10 +2369,18 @@ export function pruneStaleSessionViews(
     if (nextMuted.length > 0) nextLayout.mutedSessions = nextMuted;
     else delete nextLayout.mutedSessions;
   }
+  if (prunedReadSeq) {
+    if (Object.keys(nextReadSeq).length > 0) {
+      nextLayout.peerChatReadSeqByChannel = nextReadSeq;
+    } else {
+      delete nextLayout.peerChatReadSeqByChannel;
+    }
+  }
 
   const next: WorkspaceState = {
     ...current,
-    layout: prunedOrder || prunedMuted ? nextLayout : current.layout,
+    layout:
+      prunedOrder || prunedMuted || prunedReadSeq ? nextLayout : current.layout,
     sessions: nextSessions,
   };
 
@@ -2408,6 +2513,62 @@ export function toggleSessionMuted(
   return next;
 }
 
+/** Read referentially stable peer-chat read cursors map for `useSyncExternalStore`. */
+export function getPeerChatReadSeqMap(): Readonly<Record<string, number>> {
+  ensureCachedState();
+  return peerChatReadSeqSnapshotCache;
+}
+
+/** Subscribe to peer-chat human read cursor updates. */
+export function subscribePeerChatReadSeq(listener: () => void): () => void {
+  peerChatReadSeqListeners.add(listener);
+  return () => {
+    peerChatReadSeqListeners.delete(listener);
+  };
+}
+
+/** Return the highest peer-chat message seq read by the human for `channelKey` (0 if unread). */
+export function getPeerChatReadSeq(
+  channelKey: string,
+  storage?: Storage | null
+): number {
+  const key = sanitizePeerChatChannelKey(channelKey);
+  if (!key) return 0;
+  const defaultStore = getDefaultStorage();
+  const useSingleton = storage === undefined || storage === defaultStore;
+  const state = useSingleton ? ensureCachedState() : loadWorkspaceState(storage);
+  return state.layout.peerChatReadSeqByChannel?.[key] ?? 0;
+}
+
+/**
+ * Monotonically advance the human read cursor for a peer-chat channel (`"all"`,
+ * `"dm:<peerId>"`, `"group:<name>"`) and persist immediately.
+ */
+export function markPeerChatChannelRead(
+  channelKey: string,
+  seq: number,
+  storage?: Storage | null
+): WorkspaceState {
+  const key = sanitizePeerChatChannelKey(channelKey);
+  const cleanSeq = Number.isFinite(seq) ? Math.floor(seq) : 0;
+  const defaultStore = getDefaultStorage();
+  const useSingleton = storage === undefined || storage === defaultStore;
+  const current = useSingleton ? ensureCachedState() : loadWorkspaceState(storage);
+  if (!key || cleanSeq <= 0) return current;
+  const prevMap = current.layout.peerChatReadSeqByChannel ?? {};
+  const prevSeq = prevMap[key] ?? 0;
+  if (cleanSeq <= prevSeq) return current;
+  return patchGlobalLayout(
+    {
+      peerChatReadSeqByChannel: {
+        ...prevMap,
+        [key]: cleanSeq,
+      },
+    },
+    storage
+  );
+}
+
 /**
  * Pure helper: reorder `draggedId` relative to `targetId` (`"before"` / `"after"`)
  * inside `visibleIds`, while preserving relative positions of any off-screen /
@@ -2517,6 +2678,10 @@ export function updateGlobalLayout(
     patch.mutedSessions !== undefined
       ? sanitizeOrderList(patch.mutedSessions, MAX_SIDEBAR_SESSION_ORDER)
       : (state.layout.mutedSessions ?? []);
+  const nextPeerChatReadSeq =
+    patch.peerChatReadSeqByChannel !== undefined
+      ? sanitizePeerChatReadSeqMap(patch.peerChatReadSeqByChannel)
+      : (state.layout.peerChatReadSeqByChannel ?? {});
 
   return {
     ...state,
@@ -2542,6 +2707,9 @@ export function updateGlobalLayout(
         ? { sidebarGroupOrder: nextGroupOrder }
         : {}),
       ...(nextMutedSessions.length > 0 ? { mutedSessions: nextMutedSessions } : {}),
+      ...(Object.keys(nextPeerChatReadSeq).length > 0
+        ? { peerChatReadSeqByChannel: nextPeerChatReadSeq }
+        : {}),
     },
   };
 }
@@ -2631,7 +2799,10 @@ export function removeSessionViewState(
   const inOrder = prevOrder.includes(id);
   const prevMuted = current.layout.mutedSessions ?? [];
   const inMuted = prevMuted.includes(id);
-  if (!hadEntry && !wasSelected && !inOrder && !inMuted) {
+  const dmKey = `dm:${id}`;
+  const prevReadSeq = current.layout.peerChatReadSeqByChannel ?? {};
+  const inReadSeq = dmKey in prevReadSeq;
+  if (!hadEntry && !wasSelected && !inOrder && !inMuted && !inReadSeq) {
     return current;
   }
 
@@ -2649,12 +2820,21 @@ export function removeSessionViewState(
     if (nextMuted.length > 0) nextLayout.mutedSessions = nextMuted;
     else delete nextLayout.mutedSessions;
   }
+  if (inReadSeq) {
+    const nextReadSeq = { ...prevReadSeq };
+    delete nextReadSeq[dmKey];
+    if (Object.keys(nextReadSeq).length > 0) {
+      nextLayout.peerChatReadSeqByChannel = nextReadSeq;
+    } else {
+      delete nextLayout.peerChatReadSeqByChannel;
+    }
+  }
 
   return saveWorkspaceState(
     {
       ...current,
       selectedSessionId: wasSelected ? null : current.selectedSessionId,
-      layout: inOrder || inMuted ? nextLayout : current.layout,
+      layout: inOrder || inMuted || inReadSeq ? nextLayout : current.layout,
       sessions: nextSessions,
     },
     storage

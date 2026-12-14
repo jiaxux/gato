@@ -80,13 +80,24 @@ const THEMES: ThemeSummary[] = [
 ];
 
 describe("canForkSession eligibility gating", () => {
-  it("allows forkable terminal agents (claude, codex, opencode, antigravity)", () => {
+  it("allows forkable terminal agents (local and synced remote_machine_host)", () => {
     for (const tool of ["claude", "codex", "opencode", "antigravity", "Claude"]) {
       expect(canForkSession(makeSession({ tool, view: "terminal" }))).toBe(true);
     }
+    expect(
+      canForkSession(
+        makeSession({
+          tool: "claude",
+          view: "terminal",
+          ssh_host: "dev-vm",
+          remote_machine_host: "dev-vm",
+          remote_session_id: "r1",
+        })
+      )
+    ).toBe(true);
   });
 
-  it("rejects non-forkable terminal tools, SSH sessions, trashed sessions, and null", () => {
+  it("rejects non-forkable terminal tools, unmanaged SSH sessions, trashed sessions, and null", () => {
     expect(canForkSession(null)).toBe(false);
     expect(canForkSession(undefined)).toBe(false);
     for (const tool of ["gemini", "cursor", "shell", "aider", "kimi"]) {
@@ -264,17 +275,30 @@ describe("WorkspaceSidebar context menu Fork gating", () => {
     return { onForkSession };
   }
 
-  it("shows Fork on right-click of a forkable session and dispatches onForkSession", () => {
-    const session = makeSession({ id: "sess-1", title: "aoe-app", tool: "antigravity" });
-    const { onForkSession } = renderSidebar([session]);
+  it("shows Fork Session on right-click of forkable local and synced remote sessions and dispatches onForkSession", () => {
+    const local = makeSession({ id: "sess-1", title: "aoe-app", tool: "antigravity" });
+    const syncedRemote = makeSession({
+      id: "remote::dev-vm::r1",
+      title: "synced-claude",
+      tool: "claude",
+      ssh_host: "dev-vm",
+      remote_machine_host: "dev-vm",
+      remote_session_id: "r1",
+    });
+    const { onForkSession } = renderSidebar([local, syncedRemote]);
 
     fireEvent.contextMenu(screen.getByText("aoe-app"));
-    const forkBtn = screen.getByRole("menuitem", { name: "Fork" });
+    const forkBtn = screen.getByRole("menuitem", { name: "Fork Session" });
     fireEvent.click(forkBtn);
     expect(onForkSession).toHaveBeenCalledWith("sess-1");
+
+    fireEvent.contextMenu(screen.getByText("synced-claude"));
+    const remoteForkBtn = screen.getByRole("menuitem", { name: "Fork Session" });
+    fireEvent.click(remoteForkBtn);
+    expect(onForkSession).toHaveBeenCalledWith("remote::dev-vm::r1");
   });
 
-  it("omits Fork from right-click menu on gemini and Remote SSH sessions", () => {
+  it("omits Fork Session from right-click menu on gemini and unmanaged Remote SSH sessions", () => {
     const gemini = makeSession({ id: "sess-g", title: "gemini-run", tool: "gemini" });
     const ssh = makeSession({
       id: "sess-s",
@@ -285,9 +309,9 @@ describe("WorkspaceSidebar context menu Fork gating", () => {
     renderSidebar([gemini, ssh]);
 
     fireEvent.contextMenu(screen.getByText("gemini-run"));
-    expect(screen.queryByRole("menuitem", { name: "Fork" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Fork Session" })).toBeNull();
 
     fireEvent.contextMenu(screen.getByText("remote-claude"));
-    expect(screen.queryByRole("menuitem", { name: "Fork" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Fork Session" })).toBeNull();
   });
 });

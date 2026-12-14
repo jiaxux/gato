@@ -1,6 +1,15 @@
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { GatoSession } from "../../lib/ipc";
+import { gatoIpc, type GatoSession, type RemoteMachineStatus } from "../../lib/ipc";
+import {
+  clearLocalSessionMetaHibernate,
+  clearLocalSessionMetaOverridesForTests,
+  getLocalSessionMetaOverride,
+  resolveSessionMeta,
+  restoreLocalSessionMetaOverride,
+  setLocalSessionMetaOverride,
+  type GatoSessionWithMeta,
+} from "../../lib/ipcHub";
 import {
   computeDraggedDestinationTop,
   computeDraggedSlotStride,
@@ -12,16 +21,22 @@ import {
   type DragSlotMetric,
 } from "../../lib/sidebarDragPhysics";
 import {
+  getPeerChatReadSeq,
+  getPeerChatReadSeqMap,
   getSidebarOrderSnapshot,
+  markPeerChatChannelRead,
   pruneStaleSessionViews,
   reconcileWorkspaceStateWithDisk,
   removeSessionViewState,
   reorderStringList,
   resetWorkspaceStateCacheForTests,
+  setSessionMuted,
   setSidebarGroupOrder,
   setSidebarSessionOrder,
 } from "../../lib/workspaceState";
-import { WorkspaceSidebar } from "../WorkspaceSidebar";
+import { sessionEqual, useGatoStore } from "../../state/useGatoStore";
+import { SessionContextModal } from "../modals/SessionContextModal";
+import { WorkspaceSidebar, type WorkspaceSidebarProps } from "../WorkspaceSidebar";
 
 function makeSession(
   id: string,
@@ -89,7 +104,8 @@ function makeSession(
 
 function renderSidebar(
   sessions: GatoSession[],
-  onSelectSession = vi.fn()
+  onSelectSession = vi.fn(),
+  extraProps: Partial<WorkspaceSidebarProps> = {}
 ) {
   return render(
     <WorkspaceSidebar
@@ -129,6 +145,7 @@ function renderSidebar(
       onRestoreSession={vi.fn()}
       onDeleteSession={vi.fn()}
       onOpenExternal={vi.fn()}
+      {...extraProps}
     />
   );
 }
@@ -264,7 +281,6 @@ describe("WorkspaceSidebar draggable, non-jumping order", () => {
         last_accessed_at: "2026-11-29T12:30:00Z",
         status: "Waiting",
         unread: true,
-        pinned_at: "2026-11-29T12:30:00Z",
       }),
       makeSession("s3", "Third Chat", {
         project_path: "/workspace/beta",
@@ -927,5 +943,607 @@ describe("sidebarDragPhysics pure geometry & spring layout helpers", () => {
     expect(large).toBeGreaterThan(medium);
     expect(large).toBeLessThan(10);
     expect(computeRubberBandX(-50, 10)).toBeCloseTo(-medium, 6);
+  });
+});
+
+describe("Sidebar Pinning, Group By dot removal, Smart Context Menu & Session Info", () => {
+  let memStorage: Storage;
+
+  beforeEach(() => {
+    memStorage = createMemoryStorage();
+    vi.stubGlobal("localStorage", memStorage);
+    if (typeof window.PointerEvent === "undefined") {
+      vi.stubGlobal("PointerEvent", window.MouseEvent);
+    }
+    resetWorkspaceStateCacheForTests();
+    clearLocalSessionMetaOverridesForTests();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    resetWorkspaceStateCacheForTests();
+    clearLocalSessionMetaOverridesForTests();
+  });
+
+  it("omits the noisy always-on accent dot on the Group/Sort/Profile button across view modes", () => {
+    const sessions = [makeSession("s1", "Alpha", { project_path: "/workspace/alpha" })];
+    const view = renderSidebar(sessions, vi.fn(), {
+      profiles: [
+        { name: "main", is_default: true, description: null },
+        { name: "work", is_default: false, description: null },
+      ],
+      selectedProfile: "work",
+    });
+
+    const viewBtn = view.getByRole("button", { name: "View and filter options" });
+    expect(viewBtn.querySelector("span")).toBeNull();
+
+    fireEvent.click(viewBtn);
+    fireEvent.click(view.getByRole("button", { name: "Manual" }));
+    fireEvent.click(view.getByRole("button", { name: "A–Z" }));
+    expect(viewBtn.querySelector("span")).toBeNull();
+  });
+
+  it("anchors Pinned sessions (including pinned Stopped sessions) at the very top across ALL Group By & Sort By modes with prominent unpin badge", () => {
+    const onSelect = vi.fn();
+    const onPinSession = vi.fn();
+    const sessions = [
+      makeSession("a1", "Alpha Active", {
+        project_path: "/org1/alpha",
+        group_path: "Group A",
+        created_at: "2026-11-29T09:00:00Z",
+        last_accessed_at: "2026-11-29T12:00:00Z",
+        status: "Running",
+      }),
+      makeSession("z1", "Zeta Pinned Active", {
+        project_path: "/org2/zeta",
+        group_path: "Group Z",
+        created_at: "2026-11-29T09:10:00Z",
+        last_accessed_at: "2026-11-29T09:15:00Z",
+        status: "Idle",
+        pinned_at: "2026-11-29T13:00:00Z",
+      }),
+      makeSession("z2", "Zeta Pinned Stopped", {
+        project_path: "/org2/zeta",
+        group_path: "Group Z",
+        created_at: "2026-11-29T09:20:00Z",
+        last_accessed_at: "2026-11-29T09:20:00Z",
+        status: "Stopped",
+        pinned_at: "2026-11-29T12:00:00Z",
+      }),
+    ];
+
+    const view = renderSidebar(sessions, onSelect, {
+      selectedSessionId: "a1",
+      onPinSession,
+    });
+
+    const getOrder = () =>
+      Array.from(
+        view.container.querySelectorAll<HTMLElement>("[data-session-id]")
+      ).map((el) => el.getAttribute("data-session-id"));
+
+    // Pinned section exists at the top and surfaces BOTH pinned sessions (including Stopped z2!)
+    const pinnedSection = view.getByTestId("sidebar-pinned-section");
+    expect(pinnedSection).toBeTruthy();
+    expect(getOrder()).toEqual(["z1", "z2", "a1"]);
+
+    // Prominent 100%-opacity pin pill badge + left accent edge on unselected pinned card
+    const pinBadge = view.getByTestId("session-pin-badge-z1");
+    expect(pinBadge.getAttribute("title")).toBe("Pinned — click to unpin");
+    expect(pinBadge.className).not.toContain("opacity-60");
+    expect(view.getByTestId("session-pin-edge-z1")).toBeTruthy();
+
+    // Clicking the pin pill unpins without selecting the card
+    fireEvent.click(pinBadge);
+    expect(onPinSession).toHaveBeenCalledWith("z1", false);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // Verify Pinned stays permanently at top across EVERY Group By and Sort By mode
+    fireEvent.click(view.getByRole("button", { name: "View and filter options" }));
+    for (const groupLabel of ["Project", "Manual", "Org"]) {
+      fireEvent.click(view.getByRole("button", { name: groupLabel }));
+      for (const sortLabel of ["Custom", "Attn", "New", "A–Z"]) {
+        fireEvent.click(view.getByRole("button", { name: sortLabel }));
+        const order = getOrder();
+        expect(order.slice(0, 2).sort()).toEqual(["z1", "z2"]);
+        expect(order[2]).toBe("a1");
+      }
+    }
+  });
+
+  it("supports drag-reordering among pinned cards while keeping Pinned anchored above workspace groups", () => {
+    vi.useFakeTimers();
+    const sessions = [
+      makeSession("p1", "Pin One", {
+        project_path: "/workspace/alpha",
+        pinned_at: "2026-11-29T12:00:00Z",
+        created_at: "2026-11-29T09:00:00Z",
+      }),
+      makeSession("p2", "Pin Two", {
+        project_path: "/workspace/beta",
+        pinned_at: "2026-11-29T11:00:00Z",
+        created_at: "2026-11-29T09:05:00Z",
+      }),
+      makeSession("u1", "Unpinned Alpha", {
+        project_path: "/workspace/alpha",
+        created_at: "2026-11-29T09:10:00Z",
+      }),
+      makeSession("u2", "Unpinned Beta", {
+        project_path: "/workspace/beta",
+        created_at: "2026-11-29T09:15:00Z",
+      }),
+    ];
+
+    const view = renderSidebar(sessions);
+    // Pinned section is NOT a draggable workspace group target
+    expect(
+      view.getByTestId("sidebar-pinned-section").getAttribute("data-sidebar-group")
+    ).toBeNull();
+
+    const pinnedCards = view.container.querySelectorAll<HTMLElement>(
+      '[data-drag-group="__pinned__"]'
+    );
+    expect(Array.from(pinnedCards).map((el) => el.getAttribute("data-session-id"))).toEqual([
+      "p1",
+      "p2",
+    ]);
+    mockVerticalRects(pinnedCards, 50);
+
+    // Drag p2 above p1 inside Pinned
+    fireEvent.pointerDown(pinnedCards[1]!, { button: 0, clientX: 60, clientY: 75 });
+    fireEvent.pointerMove(window, { clientX: 60, clientY: 10 });
+    fireEvent.pointerUp(window, { clientX: 60, clientY: 10 });
+    act(() => {
+      vi.advanceTimersByTime(180);
+    });
+
+    const afterOrder = Array.from(
+      view.container.querySelectorAll<HTMLElement>("[data-session-id]")
+    ).map((el) => el.getAttribute("data-session-id"));
+    expect(afterOrder).toEqual(["p2", "p1", "u1", "u2"]);
+
+    // Survives remount
+    view.unmount();
+    resetWorkspaceStateCacheForTests();
+    const view2 = renderSidebar(sessions);
+    const remountOrder = Array.from(
+      view2.container.querySelectorAll<HTMLElement>("[data-session-id]")
+    ).map((el) => el.getAttribute("data-session-id"));
+    expect(remountOrder).toEqual(["p2", "p1", "u1", "u2"]);
+  });
+
+  it("renders smart-grouped 7-row active menu with flyout submenus, keyboard nav, slim shelf menus, delete confirmation, and CLI-only remote guards", () => {
+    const onPinSession = vi.fn();
+    const onOpenLazygitSession = vi.fn();
+    const onOpenContext = vi.fn();
+    const onOpenExternal = vi.fn();
+    const onDeleteSession = vi.fn();
+    const onStartSession = vi.fn();
+    const onRestoreSession = vi.fn();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const cliMachines: RemoteMachineStatus[] = [
+      {
+        host: "cli-box",
+        label: "CLI Box",
+        auto_connect: true,
+        status: "connected",
+        mode: "cli",
+        session_count: 1,
+      },
+    ];
+
+    const sessions = [
+      makeSession("s-active", "Active Session", {
+        branch: "feat/polish",
+        status: "Idle",
+        project_path: "/workspace/gato",
+      }),
+      makeSession("s-archived", "Archived Session", {
+        status: "Stopped",
+        archived_at: "2026-11-29T10:00:00Z",
+      }),
+      makeSession("s-trashed", "Trashed Session", {
+        status: "Stopped",
+        trashed_at: "2026-11-29T10:00:00Z",
+      }),
+      makeSession("remote::cli-box::r1", "Remote CLI Session", {
+        status: "Stopped",
+        ssh_host: "cli-box",
+        remote_machine_host: "cli-box",
+        remote_session_id: "r1",
+        project_path: "/srv/app",
+      }),
+    ];
+
+    const view = renderSidebar(sessions, vi.fn(), {
+      remoteMachines: cliMachines,
+      unreadIndicatorEnabled: false,
+      deleteToTrash: false,
+      initialArchivedCollapsed: false,
+      initialInactiveCollapsed: false,
+      onPinSession,
+      onOpenLazygitSession,
+      onOpenContext,
+      onOpenExternal,
+      onDeleteSession,
+      onStartSession,
+      onRestoreSession,
+    });
+
+    // 1. Active card -> 7-row menu with subtitle, NO "New Session" or "Open Agent Chat"
+    fireEvent.contextMenu(view.getByText("Active Session"));
+    expect(view.getByTestId("ctx-menu-subtitle").textContent).toContain("feat/polish");
+    expect(view.getByTestId("ctx-menu-subtitle").textContent).toContain("Idle");
+    expect(view.queryByRole("menuitem", { name: "New Session" })).toBeNull();
+    expect(view.queryByRole("menuitem", { name: "Open Agent Chat" })).toBeNull();
+    expect(view.getByRole("menuitem", { name: "Pin to Top" })).toBeTruthy();
+    expect(view.getByRole("menuitem", { name: "Rename…" })).toBeTruthy();
+    expect(view.getByRole("menuitem", { name: "Fork Session" })).toBeTruthy();
+
+    // Organize ▸ submenu: Mark Unread gated off when unreadIndicatorEnabled=false
+    const organizeTrigger = view.getByRole("menuitem", { name: "Organize" });
+    organizeTrigger.focus();
+    fireEvent.keyDown(view.getByTestId("session-context-menu"), { key: "ArrowRight" });
+    expect(view.getByTestId("ctx-submenu-organize")).toBeTruthy();
+    expect(view.queryByRole("menuitem", { name: "Mark Unread" })).toBeNull();
+    expect(view.getByRole("menuitem", { name: "Mute Notifications" })).toBeTruthy();
+    expect(view.getByRole("menuitem", { name: "Snooze (60m)" })).toBeTruthy();
+
+    // ArrowLeft closes submenu back to main menu
+    fireEvent.keyDown(view.getByTestId("ctx-submenu-organize"), { key: "ArrowLeft" });
+    expect(view.queryByTestId("ctx-submenu-organize")).toBeNull();
+
+    // Open & Inspect ▸ submenu: Lazygit delegates to onOpenLazygitSession, Zed & Session Info & Output present
+    fireEvent.click(view.getByRole("menuitem", { name: "Open & Inspect" }));
+    expect(view.getByRole("menuitem", { name: "Zed" })).toBeTruthy();
+    expect(view.getByRole("menuitem", { name: "Session Info & Output…" })).toBeTruthy();
+    fireEvent.click(view.getByRole("menuitem", { name: "Open Lazygit" }));
+    expect(onOpenLazygitSession).toHaveBeenCalledWith("s-active");
+
+    // Copy Workspace Path copies local path
+    fireEvent.contextMenu(view.getByText("Active Session"));
+    fireEvent.click(view.getByRole("menuitem", { name: "Open & Inspect" }));
+    fireEvent.click(view.getByRole("menuitem", { name: "Copy Workspace Path" }));
+    expect(writeText).toHaveBeenCalledWith("/workspace/gato");
+
+    // Set Status & Note… opens popover with fixed title "Session Status & Note"
+    fireEvent.contextMenu(view.getByText("Active Session"));
+    fireEvent.click(view.getByRole("menuitem", { name: "Organize" }));
+    fireEvent.click(view.getByRole("menuitem", { name: "Set Status & Note…" }));
+    expect(view.getByTestId("checkpoint-meta-popover").textContent).toContain(
+      "Session Status & Note · Active Session"
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Delete Session… (deleteToTrash=false) requires confirmation before calling onDeleteSession
+    fireEvent.contextMenu(view.getByText("Active Session"));
+    fireEvent.click(view.getByRole("menuitem", { name: "Delete Session…" }));
+    expect(onDeleteSession).not.toHaveBeenCalled();
+    expect(view.getByTestId("confirm-delete-session-dialog")).toBeTruthy();
+    fireEvent.click(view.getByTestId("confirm-delete-session-btn"));
+    expect(onDeleteSession).toHaveBeenCalledWith("s-active", false);
+
+    // 2. Archived card -> slim 5-row menu (no Organize / Session lifecycle submenus)
+    fireEvent.contextMenu(view.getByText("Archived Session"));
+    expect(view.getByRole("menuitem", { name: "Unarchive" })).toBeTruthy();
+    expect(view.getByRole("menuitem", { name: "Pin to Top" })).toBeTruthy();
+    expect(view.getByRole("menuitem", { name: "Open & Inspect" })).toBeTruthy();
+    expect(view.queryByRole("menuitem", { name: "Organize" })).toBeNull();
+    expect(view.queryByRole("menuitem", { name: "Session" })).toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 3. Trashed card -> slim 2-row menu (expand Trash shelf first)
+    fireEvent.click(view.getByText("Trash"));
+    fireEvent.contextMenu(view.getByText("Trashed Session"));
+    expect(view.getByRole("menuitem", { name: "Restore from Trash" })).toBeTruthy();
+    expect(view.getByRole("menuitem", { name: "Delete Permanently…" })).toBeTruthy();
+    expect(view.queryByRole("menuitem", { name: "Rename…" })).toBeNull();
+    fireEvent.click(view.getByRole("menuitem", { name: "Delete Permanently…" }));
+    expect(view.getByTestId("confirm-delete-session-dialog")).toBeTruthy();
+    fireEvent.click(view.getByTestId("confirm-delete-session-btn"));
+    expect(onDeleteSession).toHaveBeenCalledWith("s-trashed", true);
+
+    // 4. CLI-only remote machine disables daemon-only mutations with tooltip while keeping Start/Fork/Info enabled
+    fireEvent.contextMenu(view.getByText("Remote CLI Session"));
+    const pinBtn = view.getByRole("menuitem", { name: "Pin to Top" }) as HTMLButtonElement;
+    expect(pinBtn.disabled).toBe(true);
+    expect(pinBtn.title).toBe("Requires remote gato serve daemon");
+    const forkBtn = view.getByRole("menuitem", { name: "Fork Session" }) as HTMLButtonElement;
+    expect(forkBtn.disabled).toBe(false);
+    fireEvent.click(view.getByRole("menuitem", { name: "Session" }));
+    const startBtn = view.getByRole("menuitem", { name: "Start Session" }) as HTMLButtonElement;
+    expect(startBtn.disabled).toBe(false);
+    fireEvent.click(startBtn);
+    expect(onStartSession).toHaveBeenCalledWith("remote::cli-box::r1");
+
+    // 5. Window resize dismisses open menu
+    fireEvent.contextMenu(view.getByText("Active Session"));
+    expect(view.getByTestId("session-context-menu")).toBeTruthy();
+    fireEvent(window, new Event("resize"));
+    expect(view.queryByTestId("session-context-menu")).toBeNull();
+  });
+
+  it("SessionContextModal displays Session Info & Output, Zed chip, SSH host:path copy, and clean stopped empty state", async () => {
+    const getOutputSpy = vi
+      .spyOn(gatoIpc, "getSessionOutput")
+      .mockRejectedValue(new Error("409 Conflict: session_not_running"));
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const onOpenExternal = vi.fn();
+    const onNotify = vi.fn();
+
+    // Local session: header, subtitle, Zed launcher chip, friendly stopped empty state
+    const localSession = makeSession("s-local", "my-feature", {
+      status: "Stopped",
+      project_path: "/workspace/gato",
+    });
+    const view = render(
+      <SessionContextModal
+        open={true}
+        session={localSession}
+        onClose={vi.fn()}
+        onOpenExternal={onOpenExternal}
+        onNotify={onNotify}
+      />
+    );
+
+    expect(view.getByText("Session Info & Output")).toBeTruthy();
+    expect(view.getByText(/Session Details & Terminal Output/)).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Zed" }));
+    expect(onOpenExternal).toHaveBeenCalledWith("/workspace/gato", "zed");
+
+    await waitFor(() => {
+      expect(view.getByTestId("session-output-stopped-empty")).toBeTruthy();
+    });
+    expect(view.queryByText(/session_not_running/)).toBeNull();
+    view.unmount();
+
+    // SSH session: copies ssh_host:project_path and omits local editor chips
+    const sshSession = makeSession("s-ssh", "prod-debug", {
+      status: "Stopped",
+      ssh_host: "prod-vm",
+      project_path: "/srv/gato",
+    });
+    const view2 = render(
+      <SessionContextModal
+        open={true}
+        session={sshSession}
+        onClose={vi.fn()}
+        onOpenExternal={onOpenExternal}
+        onNotify={onNotify}
+      />
+    );
+    expect(view2.queryByRole("button", { name: "Zed" })).toBeNull();
+    fireEvent.click(view2.getByTitle("Copy path"));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("prod-vm:/srv/gato");
+    });
+    getOutputSpy.mockRestore();
+  });
+
+  it("persists monotonic peerChatReadSeqByChannel in workspaceState, merges disk max-seq, and tracks meta in sessionEqual & ipcHub", () => {
+    // 1. workspaceState peer-chat human read cursors
+    expect(getPeerChatReadSeq("all")).toBe(0);
+    markPeerChatChannelRead("all", 12);
+    markPeerChatChannelRead("dm:s1", 7);
+    markPeerChatChannelRead("all", 5); // monotonic: never goes backwards
+    expect(getPeerChatReadSeq("all")).toBe(12);
+    expect(getPeerChatReadSeq("dm:s1")).toBe(7);
+    expect(getPeerChatReadSeqMap()).toEqual({ all: 12, "dm:s1": 7 });
+
+    // Survives reload & max-merges with disk mirror
+    resetWorkspaceStateCacheForTests();
+    expect(getPeerChatReadSeq("all")).toBe(12);
+    reconcileWorkspaceStateWithDisk(
+      JSON.stringify({
+        version: 1,
+        chatDefaultMigrated: true,
+        selectedSessionId: null,
+        selectedProfile: "all",
+        layout: {
+          sidebarWidth: 276,
+          sidebarCollapsed: false,
+          chatDrawerOpen: false,
+          peerChatReadSeqByChannel: { all: 20, "dm:s1": 3, "dm:s2": 9 },
+        },
+        defaultSplitOpen: false,
+        defaultSplitRatio: 0.56,
+        sessions: {},
+      })
+    );
+    expect(getPeerChatReadSeq("all")).toBe(20);
+    expect(getPeerChatReadSeq("dm:s1")).toBe(7);
+    expect(getPeerChatReadSeq("dm:s2")).toBe(9);
+
+    // Pruning stale sessions drops deleted dm:<id> while keeping "all" and live DMs
+    pruneStaleSessionViews(new Set(["s1"]), null);
+    expect(getPeerChatReadSeq("all")).toBe(20);
+    expect(getPeerChatReadSeq("dm:s1")).toBe(7);
+    expect(getPeerChatReadSeq("dm:s2")).toBe(0);
+
+    // 2. sessionEqual detects comment, workspace_status, and hibernated changes
+    const base = makeSession("s-meta", "Meta") as GatoSessionWithMeta;
+    const withComment: GatoSessionWithMeta = { ...base, comment: "Ready for review" };
+    const withStatus: GatoSessionWithMeta = { ...base, workspace_status: "ready" };
+    const withHibernated: GatoSessionWithMeta = { ...base, hibernated: true };
+    expect(sessionEqual(base, { ...base })).toBe(true);
+    expect(sessionEqual(base, withComment)).toBe(false);
+    expect(sessionEqual(base, withStatus)).toBe(false);
+    expect(sessionEqual(base, withHibernated)).toBe(false);
+
+    // 3. ipcHub clearLocalSessionMetaHibernate & rollback
+    setLocalSessionMetaOverride("s-meta", { comment: "Note", hibernated: true });
+    const snap = getLocalSessionMetaOverride("s-meta");
+    expect(resolveSessionMeta(base)).toEqual({
+      comment: "Note",
+      workspaceStatus: null,
+      hibernated: true,
+    });
+    clearLocalSessionMetaHibernate("s-meta");
+    expect(resolveSessionMeta(base)).toEqual({
+      comment: "Note",
+      workspaceStatus: null,
+      hibernated: false,
+    });
+    restoreLocalSessionMetaOverride("s-meta", snap);
+    expect(resolveSessionMeta(base).hibernated).toBe(true);
+  });
+
+  it("useGatoStore suppresses native notifications for muted sessions and wakes hibernated sessions on select", async () => {
+    const tauriWindow = window as unknown as Record<string, unknown>;
+    const hadTauri = "__TAURI_INTERNALS__" in tauriWindow;
+    const prevTauri = tauriWindow.__TAURI_INTERNALS__;
+    tauriWindow.__TAURI_INTERNALS__ = {};
+
+    const sMuted = makeSession("s-muted", "Muted Worker", {
+      status: "Running",
+    });
+    const sUnmuted = makeSession("s-unmuted", "Loud Worker", {
+      status: "Running",
+    });
+    const sHibernated = {
+      ...makeSession("s-hib", "Hibernated Worker", { status: "Stopped" }),
+      hibernated: true,
+    } as GatoSession;
+
+    setSessionMuted("s-muted", true);
+
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    vi.spyOn(gatoIpc, "bootstrap").mockResolvedValue({
+      platform: "macos",
+      app_dir: "/tmp/gato",
+      daemon_url: "http://127.0.0.1:8787",
+      gato_binary: "/usr/local/bin/gato",
+      default_profile: "main",
+      tmux_socket: null,
+      daemon_running: true,
+      daemon_error: null,
+      active_theme: {
+        name: "kanagawa-wave",
+        appearance: "dark",
+        background: "#1f1f28",
+        border: "#54546d",
+        text: "#dcd7ba",
+        dimmed: "#727169",
+        accent: "#7e9cd8",
+        title: "#dcd7ba",
+        running: "#98bb6c",
+        waiting: "#e6c384",
+        idle: "#727169",
+        error: "#e46876",
+        branch: "#957fb8",
+        group: "#7aa89f",
+        sandbox: "#7fb4ca",
+        selection: "#2d4f67",
+        session_selection: "#2d4f67",
+        search: "#ffa066",
+        hint: "#727169",
+        diff_add: "#98bb6c",
+        diff_delete: "#e46876",
+        diff_header: "#7e9cd8",
+        terminal_active: "#98bb6c",
+        terminal_inactive: "#727169",
+        fresh_idle: "#7aa89f",
+        unread: "#e6c384",
+      },
+      available_themes: [],
+      remote_ssh_tools: [],
+      initial_profiles: [],
+      initial_sessions: [sMuted, sUnmuted, sHibernated],
+      initial_workspace_ordering: [],
+      initial_resume_state: null,
+      media_server_url: null,
+      media_server_token: null,
+      config: {
+        snooze_duration_minutes: 60,
+        delete_to_trash: true,
+        inactive_section_collapsed: true,
+        archived_section_collapsed: true,
+        unread_indicator: true,
+      },
+    } as unknown as Awaited<ReturnType<typeof gatoIpc.bootstrap>>);
+    vi.spyOn(gatoIpc, "listProfiles").mockResolvedValue([]);
+    vi.spyOn(gatoIpc, "listRemoteMachines").mockResolvedValue([]);
+    vi.spyOn(gatoIpc, "saveDesktopResumeState").mockResolvedValue(undefined);
+    vi.spyOn(gatoIpc, "onSessionsChanged").mockResolvedValue(() => {});
+    vi.spyOn(gatoIpc, "onChatChanged").mockResolvedValue(() => {});
+    vi.spyOn(gatoIpc, "onConfigChanged").mockResolvedValue(() => {});
+    vi.spyOn(gatoIpc, "onRemoteMachinesChanged").mockResolvedValue(() => {});
+
+    const listSessionsSpy = vi
+      .spyOn(gatoIpc, "listSessions")
+      .mockResolvedValueOnce({
+        sessions: [sMuted, sUnmuted, sHibernated],
+        workspace_ordering: [],
+      })
+      .mockResolvedValueOnce({
+        sessions: [
+          { ...sMuted, status: "Waiting" },
+          { ...sUnmuted, status: "Waiting" },
+          sHibernated,
+        ],
+        workspace_ordering: [],
+      });
+
+    const notifySpy = vi
+      .spyOn(gatoIpc, "sendNativeNotification")
+      .mockResolvedValue(undefined);
+    const startSpy = vi.spyOn(gatoIpc, "startSession").mockResolvedValue({
+      ...sHibernated,
+      status: "Idle",
+      hibernated: false,
+    } as GatoSession);
+
+    try {
+      const { result, unmount } = renderHook(() => useGatoStore());
+      await waitFor(() => {
+        expect(listSessionsSpy).toHaveBeenCalledTimes(1);
+      });
+
+      // Trigger next poll where BOTH s-muted and s-unmuted move Running -> Waiting
+      await act(async () => {
+        await result.current.refreshSessions();
+      });
+
+      expect(notifySpy).toHaveBeenCalledTimes(1);
+      expect(notifySpy).toHaveBeenCalledWith(
+        "Loud Worker is waiting for input",
+        expect.any(String),
+        "claude"
+      );
+
+      // Selecting hibernated session automatically wakes it via startSession and clears hibernated override
+      act(() => {
+        result.current.selectSession("s-hib");
+      });
+      await waitFor(() => {
+        expect(startSpy).toHaveBeenCalledWith("s-hib");
+      });
+      await waitFor(() => {
+        const updated = result.current.sessions.find((s) => s.id === "s-hib");
+        expect(updated?.status).toBe("Idle");
+        expect(resolveSessionMeta(updated!).hibernated).toBe(false);
+      });
+
+      unmount();
+    } finally {
+      if (hadTauri) {
+        tauriWindow.__TAURI_INTERNALS__ = prevTauri;
+      } else {
+        delete tauriWindow.__TAURI_INTERNALS__;
+      }
+    }
   });
 });

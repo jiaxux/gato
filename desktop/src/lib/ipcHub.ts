@@ -382,13 +382,56 @@ function emitSessionMetaChange(): void {
   }
 }
 
+export function getLocalSessionMetaOverride(
+  sessionId: string
+): SessionMetaOverride | undefined {
+  if (!sessionId) return undefined;
+  const existing = sessionMetaOverrides.get(sessionId);
+  return existing ? { ...existing } : undefined;
+}
+
 export function setLocalSessionMetaOverride(
   sessionId: string,
   patch: SessionMetaOverride
 ): void {
   if (!sessionId) return;
   const prev = sessionMetaOverrides.get(sessionId) ?? {};
-  sessionMetaOverrides.set(sessionId, { ...prev, ...patch });
+  const next: SessionMetaOverride = { ...prev, ...patch };
+  if (next.hibernated === undefined) {
+    delete next.hibernated;
+  }
+  if (Object.keys(next).length === 0) {
+    sessionMetaOverrides.delete(sessionId);
+  } else {
+    sessionMetaOverrides.set(sessionId, next);
+  }
+  emitSessionMetaChange();
+}
+
+export function clearLocalSessionMetaHibernate(sessionId: string): void {
+  if (!sessionId) return;
+  const prev = sessionMetaOverrides.get(sessionId);
+  if (!prev || !("hibernated" in prev)) return;
+  const next: SessionMetaOverride = { ...prev };
+  delete next.hibernated;
+  if (Object.keys(next).length === 0) {
+    sessionMetaOverrides.delete(sessionId);
+  } else {
+    sessionMetaOverrides.set(sessionId, next);
+  }
+  emitSessionMetaChange();
+}
+
+export function restoreLocalSessionMetaOverride(
+  sessionId: string,
+  prev: SessionMetaOverride | undefined
+): void {
+  if (!sessionId) return;
+  if (!prev || Object.keys(prev).length === 0) {
+    if (!sessionMetaOverrides.delete(sessionId)) return;
+  } else {
+    sessionMetaOverrides.set(sessionId, { ...prev });
+  }
   emitSessionMetaChange();
 }
 

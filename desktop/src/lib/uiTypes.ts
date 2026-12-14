@@ -145,7 +145,8 @@ export const FORKABLE_TERMINAL_TOOLS: ReadonlySet<string> = new Set([
 
 /**
  * Whether a session can be forked in Gato Desktop (mirrors TUI `can_fork`):
- * - Trashed and Remote SSH sessions cannot be forked.
+ * - Trashed and unmanaged Remote SSH sessions cannot be forked.
+ * - Synced remote-machine sessions (`remote_machine_host`) CAN be forked.
  * - Structured (ACP) sessions require `acp_can_fork && acp_session_id`.
  * - Terminal sessions require a fork-capable agent (`claude`, `codex`, `opencode`, `antigravity`).
  */
@@ -156,6 +157,7 @@ export function canForkSession(
         | "tool"
         | "view"
         | "ssh_host"
+        | "remote_machine_host"
         | "trashed_at"
         | "acp_can_fork"
         | "acp_session_id"
@@ -163,7 +165,8 @@ export function canForkSession(
     | null
     | undefined
 ): boolean {
-  if (!session || session.trashed_at || session.ssh_host) return false;
+  if (!session || session.trashed_at) return false;
+  if (session.ssh_host && !session.remote_machine_host) return false;
   if (session.view === "structured") {
     return Boolean(session.acp_can_fork && session.acp_session_id);
   }

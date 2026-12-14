@@ -103,13 +103,14 @@ export const KEYBOARD_SHORTCUTS: readonly ShortcutItem[] = [
     keywords: "split pane right horizontal",
   },
   {
-    id: "toggle-bottom-dock",
+    id: "workspace-folder-browser",
     category: "Stage & Splits",
-    label: "Toggle Bottom Dock",
-    description: "Open or close the resizable bottom dock (Shell, Preview, Diff…)",
-    macKeys: ["⌘", "⇧", "\\"],
-    otherKeys: ["Ctrl", "Shift", "\\"],
-    keywords: "bottom dock split vertical multi-pane",
+    label: "Toggle Workspace Folder Browser",
+    description:
+      "Browse the active workspace folders and subfolders alongside chat",
+    macKeys: ["⌘", "⇧", "E"],
+    otherKeys: ["Ctrl", "Shift", "E"],
+    keywords: "files folder explorer tree browser workspace sidebar",
   },
   {
     id: "agent-chat-view",
@@ -329,7 +330,7 @@ export function ShortcutsModal({
                 Keyboard Shortcuts
               </h2>
               <p className="truncate text-[11px] text-[var(--gato-dimmed)]">
-                Quick reference for navigation, multi-pane layouts, terminals, and tools
+                Quick reference for navigation, split panes, workspace browser, terminals, and tools
               </p>
             </div>
           </div>
