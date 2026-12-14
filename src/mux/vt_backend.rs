@@ -6,6 +6,8 @@
 //! `libghostty-vt` dynamically when available and enabled.
 
 use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::RwLock;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -16,9 +18,188 @@ use crate::mux::ghostty_vt;
 /// Prevents unbounded memory growth on malformed streams.
 const OSC52_MAX_PAYLOAD: usize = 2 * 1024 * 1024;
 
+/// Maximum payload accepted by [`VtProtocolScanner`] for OSC 7501 / 133 / 7 / 9;4
+/// or DCS `+q` (`XTGETTCAP`) sequences.
+const PROTO_MAX_PAYLOAD: usize = 64 * 1024;
+
 /// Maximum scrollback lines replayed during non-alt-screen fullscreen
 /// rehydration so reconnect stays instantaneous even with large scrollback.
 const REHYDRATE_MAX_SCROLLBACK: usize = 500;
+
+/// Escape sequence that clears wedged TUI input/screen modes without killing
+/// the underlying shell or agent process:
+/// - disables mouse tracking (`?1000l`, `?1002l`, `?1003l`, `?1006l`)
+/// - disables bracketed paste (`?2004l`)
+/// - exits alternate screen buffer (`?1049l`)
+/// - pops Kitty keyboard protocol (`>0u`)
+pub const RESET_TERMINAL_SEQ: &str =
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[>0u";
+
+/// Additional safe restore trailer applied alongside [`RESET_TERMINAL_SEQ`]
+/// when resetting a wedged pane (disables focus events, DECCKM, DEC 2026 sync
+/// update, shows cursor, and resets SGR).
+const RESET_TERMINAL_RESTORE_EXTRA: &str = "\x1b[?1004l\x1b[?1l\x1b[?2026l\x1b[?25h\x1b[0m";
+
+/// Default Kanagawa Wave foreground RGB (`#dcd7ba`, fujiWhite).
+pub const KANAGAWA_WAVE_FG: (u8, u8, u8) = (0xdc, 0xd7, 0xba);
+/// Default Kanagawa Wave background RGB (`#1f1f28`, sumiInk1).
+pub const KANAGAWA_WAVE_BG: (u8, u8, u8) = (0x1f, 0x1f, 0x28);
+/// Default Kanagawa Wave cursor RGB (`#c8c093`, oldWhite).
+pub const KANAGAWA_WAVE_CURSOR: (u8, u8, u8) = (0xc8, 0xc0, 0x93);
+
+/// Environment variable overriding the OSC 10 foreground color reply.
+pub const GATO_VT_FG_ENV: &str = "GATO_VT_FG";
+/// Environment variable overriding the OSC 11 background color reply.
+pub const GATO_VT_BG_ENV: &str = "GATO_VT_BG";
+/// Environment variable overriding the OSC 12 cursor color reply.
+pub const GATO_VT_CURSOR_ENV: &str = "GATO_VT_CURSOR";
+
+/// OSC 7501 capability probe reply advertising supported states and blocked kinds.
+pub const OSC_7501_CAPABILITY_REPLY: &[u8] =
+    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+
+/// Theme RGB colors used when answering `OSC 10/11/12;?` terminal color queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VtThemeColors {
+    pub fg: (u8, u8, u8),
+    pub bg: (u8, u8, u8),
+    pub cursor: (u8, u8, u8),
+}
+
+impl Default for VtThemeColors {
+    fn default() -> Self {
+        Self {
+            fg: KANAGAWA_WAVE_FG,
+            bg: KANAGAWA_WAVE_BG,
+            cursor: KANAGAWA_WAVE_CURSOR,
+        }
+    }
+}
+
+static CONFIGURED_THEME_COLORS: RwLock<Option<VtThemeColors>> = RwLock::new(None);
+
+/// Configure the default theme RGB colors returned for `OSC 10/11/12;?` queries.
+/// Environment variables (`GATO_VT_FG`, `GATO_VT_BG`, `GATO_VT_CURSOR`) still
+/// take precedence when set.
+pub fn set_configured_theme_colors(colors: VtThemeColors) {
+    if let Ok(mut guard) = CONFIGURED_THEME_COLORS.write() {
+        *guard = Some(colors);
+    }
+}
+
+/// Clear any configured theme color override, reverting to Kanagawa Wave defaults.
+pub fn clear_configured_theme_colors() {
+    if let Ok(mut guard) = CONFIGURED_THEME_COLORS.write() {
+        *guard = None;
+    }
+}
+
+/// Parse an RGB color specification (`#rrggbb`, `rrggbb`, `#rgb`, `rgb:rrrr/gggg/bbbb`,
+/// or `r,g,b`) into 8-bit `(r, g, b)` channels.
+pub fn parse_rgb_color(raw: &str) -> Option<(u8, u8, u8)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    if let Some(rest) = s.strip_prefix("rgb:").or_else(|| s.strip_prefix("RGB:")) {
+        let mut parts = rest.split('/');
+        let r = parse_x11_hex_channel(parts.next()?)?;
+        let g = parse_x11_hex_channel(parts.next()?)?;
+        let b = parse_x11_hex_channel(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some((r, g, b));
+    }
+
+    if s.contains(',') {
+        let mut parts = s.split(',');
+        let r = parts.next()?.trim().parse::<u8>().ok()?;
+        let g = parts.next()?.trim().parse::<u8>().ok()?;
+        let b = parts.next()?.trim().parse::<u8>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some((r, g, b));
+    }
+
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some((r, g, b));
+    }
+    if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 0x11;
+        let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 0x11;
+        let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 0x11;
+        return Some((r, g, b));
+    }
+    None
+}
+
+fn parse_x11_hex_channel(raw: &str) -> Option<u8> {
+    if raw.is_empty() || raw.len() > 4 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u16::from_str_radix(raw, 16).ok()?;
+    let scaled = match raw.len() {
+        1 => (val as u8) * 0x11,
+        2 => val as u8,
+        3 => (val >> 4) as u8,
+        4 => (val >> 8) as u8,
+        _ => return None,
+    };
+    Some(scaled)
+}
+
+/// Resolve the active theme colors (`GATO_VT_{FG,BG,CURSOR}` env >
+/// configured colors > Kanagawa Wave defaults).
+pub fn active_theme_colors() -> VtThemeColors {
+    let mut colors = CONFIGURED_THEME_COLORS
+        .read()
+        .ok()
+        .and_then(|g| *g)
+        .unwrap_or_default();
+
+    if let Some(rgb) = env_rgb(GATO_VT_FG_ENV).or_else(|| env_rgb("GATO_THEME_FG")) {
+        colors.fg = rgb;
+    }
+    if let Some(rgb) = env_rgb(GATO_VT_BG_ENV).or_else(|| env_rgb("GATO_THEME_BG")) {
+        colors.bg = rgb;
+    }
+    if let Some(rgb) = env_rgb(GATO_VT_CURSOR_ENV).or_else(|| env_rgb("GATO_THEME_CURSOR")) {
+        colors.cursor = rgb;
+    }
+    colors
+}
+
+fn env_rgb(key: &str) -> Option<(u8, u8, u8)> {
+    std::env::var(key).ok().and_then(|v| parse_rgb_color(&v))
+}
+
+/// Format an XTerm 16-bit RGB OSC reply (`ESC ] <code> ; rgb:rrrr/gggg/bbbb ST`).
+pub fn format_osc_color_reply(osc_code: u8, rgb: (u8, u8, u8)) -> Vec<u8> {
+    let (r, g, b) = rgb;
+    format!("\x1b]{osc_code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\").into_bytes()
+}
+
+/// Return the raw byte slice for [`RESET_TERMINAL_SEQ`].
+pub fn reset_terminal_bytes() -> &'static [u8] {
+    RESET_TERMINAL_SEQ.as_bytes()
+}
+
+/// Reset wedged TUI modes on a [`VtBackend`] in place and return the full
+/// reset byte stream suitable for writing to attached host terminals.
+pub fn reset_wedged_terminal(vt: &mut dyn VtBackend) -> Vec<u8> {
+    let mut seq = Vec::with_capacity(RESET_TERMINAL_SEQ.len() + RESET_TERMINAL_RESTORE_EXTRA.len());
+    seq.extend_from_slice(RESET_TERMINAL_SEQ.as_bytes());
+    seq.extend_from_slice(RESET_TERMINAL_RESTORE_EXTRA.as_bytes());
+    let _ = vt.process(&seq);
+    seq
+}
 
 /// Configured virtual terminal emulation engine preference.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,11 +291,193 @@ pub struct VtModes {
     pub cursor_visible: bool,
 }
 
+/// Structured program status state reported via OSC 7501 (Program Status Protocol).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramStatusState {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+    Clear,
+}
+
+/// Reason why a program reported [`ProgramStatusState::Blocked`] via OSC 7501.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramBlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+/// Structured status update emitted by an application via OSC 7501.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStatus {
+    pub state: ProgramStatusState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_kind: Option<ProgramBlockedKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
+}
+
+/// Shell prompt / command boundary event parsed from OSC 133 (`A`/`B`/`C`/`D`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Osc133Event {
+    /// `OSC 133;A` — prompt start.
+    PromptStart,
+    /// `OSC 133;B` — command input start (end of prompt).
+    CommandStart,
+    /// `OSC 133;C` — command execution start (output begins).
+    CommandExecuted,
+    /// `OSC 133;D[;exit_code]` — command finished with optional exit code.
+    CommandFinished {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+}
+
+/// Current shell prompt/command lifecycle phase tracked from OSC 133.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellPromptPhase {
+    #[default]
+    Unknown,
+    Prompt,
+    Input,
+    Executing,
+    Finished,
+}
+
+/// Progress indicator state reported via OSC 9;4 (ConEmu / Windows Terminal / Ghostty).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressState {
+    Hidden,
+    Normal,
+    Error,
+    Indeterminate,
+    Paused,
+}
+
+/// Structured progress bar update parsed from OSC 9;4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalProgress {
+    pub state: ProgressState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+}
+
+/// Decision produced by [`CommandFinishArbiter`] when evaluating an `OSC 133;D`
+/// command-finished marker against the pane's foreground process and screen mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandFinishDecision {
+    /// Genuine outer-shell command completion.
+    Accepted {
+        exit_code: Option<i32>,
+        /// `true` when stale active program status (`Working`/`Blocked`) should
+        /// be retired because control returned to an interactive shell.
+        retire_program_status: bool,
+    },
+    /// Suppressed because the pane is currently in alternate screen (a nested
+    /// full-screen TUI emitted `133;D`).
+    SuppressedAltScreen,
+    /// Suppressed because a non-shell (or unverified while agent active)
+    /// foreground process owns the PTY foreground process group.
+    SuppressedNonShellForeground,
+}
+
+/// Check whether a process name corresponds to an interactive shell (stripping
+/// any leading login-shell `-` or path prefix).
+pub fn is_shell_process(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let no_login = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    let base = Path::new(no_login)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(no_login);
+    let base = base.strip_prefix('-').unwrap_or(base);
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "mksh"
+            | "tcsh"
+            | "csh"
+            | "nu"
+            | "nushell"
+            | "elvish"
+            | "pwsh"
+            | "xonsh"
+    )
+}
+
+/// Arbitrates `OSC 133;D` command-finished markers against foreground-process
+/// ownership and alternate-screen mode so nested TUIs / agents emitting their
+/// own `133;D` never falsely retire active agent status.
+pub struct CommandFinishArbiter;
+
+impl CommandFinishArbiter {
+    /// Decide whether an `OSC 133;D` marker should be honored as an outer-shell
+    /// command finish or suppressed as nested-TUI noise.
+    pub fn arbitrate(
+        exit_code: Option<i32>,
+        foreground_command: Option<&str>,
+        alternate_screen: bool,
+        active_program_status: Option<&ProgramStatus>,
+    ) -> CommandFinishDecision {
+        if alternate_screen {
+            return CommandFinishDecision::SuppressedAltScreen;
+        }
+        let fg_clean = foreground_command.map(str::trim).filter(|s| !s.is_empty());
+        let has_active_agent_status = active_program_status.is_some_and(|st| {
+            matches!(
+                st.state,
+                ProgramStatusState::Working | ProgramStatusState::Blocked
+            )
+        });
+        match fg_clean {
+            Some(fg) if is_shell_process(fg) => CommandFinishDecision::Accepted {
+                exit_code,
+                retire_program_status: has_active_agent_status,
+            },
+            Some(_) => CommandFinishDecision::SuppressedNonShellForeground,
+            None if has_active_agent_status => {
+                // Fail-safe: do not retire active agent status if we could not
+                // verify that an interactive shell regained the foreground.
+                CommandFinishDecision::SuppressedNonShellForeground
+            }
+            None => CommandFinishDecision::Accepted {
+                exit_code,
+                retire_program_status: false,
+            },
+        }
+    }
+}
+
 /// Side effects produced while processing a chunk of raw PTY output bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VtEffects {
     /// Bytes the VT engine needs written back to the PTY master fd (e.g.
-    /// DSR cursor-position reports, DA1/DA2 responses, OSC 10/11 replies).
+    /// DSR cursor-position reports, DA1/DA2 responses, DECRPM, XTGETTCAP,
+    /// OSC 10/11/12 theme RGB replies, OSC 7501 capability replies).
     pub write_pty: Vec<Vec<u8>>,
     /// Decoded UTF-8 payload from the most recent OSC 52 clipboard write.
     pub clipboard: Option<String>,
@@ -122,6 +485,14 @@ pub struct VtEffects {
     pub title: Option<String>,
     /// `true` when an audible bell (`0x07`) occurred outside an OSC terminator.
     pub bell: bool,
+    /// Most recent structured program status update parsed from OSC 7501.
+    pub program_status: Option<ProgramStatus>,
+    /// Ordered shell integration markers parsed from OSC 133 (`A`/`B`/`C`/`D`).
+    pub osc133: Vec<Osc133Event>,
+    /// Most recent live working directory parsed from OSC 7 (`file://host/path`).
+    pub cwd: Option<String>,
+    /// Most recent progress bar update parsed from OSC 9;4.
+    pub progress: Option<TerminalProgress>,
 }
 
 /// Abstract virtual terminal emulation engine owned by each mux pane.
@@ -356,6 +727,657 @@ fn is_osc52_payload_byte(b: u8) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Shared streaming protocol scanner (DCS +q XTGETTCAP, OSC 7501/133/7/9;4)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct ProtoScanEffects {
+    write_pty: Vec<Vec<u8>>,
+    program_status: Option<ProgramStatus>,
+    osc133: Vec<Osc133Event>,
+    cwd: Option<String>,
+    progress: Option<TerminalProgress>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum ProtoScanState {
+    #[default]
+    Ground,
+    Esc,
+    /// Reading OSC command digits up to first `;` (e.g. `7501`, `133`, `7`, `9`).
+    OscCmd,
+    /// Collecting OSC payload for a tracked command (`7501`, `133`, `7`, `9`).
+    OscPayload,
+    /// Skipping an untracked OSC (e.g. `52`, `0`, `2`, `8`) without allocating.
+    OscSkip,
+    /// Saw `ESC` inside `OscCmd` / `OscPayload` waiting for `\` (ST).
+    OscEsc,
+    /// Saw `ESC` inside `OscSkip` waiting for `\` (ST).
+    OscSkipEsc,
+    /// Saw `ESC P` (DCS start); expecting `+` for XTGETTCAP.
+    DcsPlus,
+    /// Saw `ESC P +`; expecting `q` for XTGETTCAP.
+    DcsQ,
+    /// Collecting hex capability query bytes inside `DCS + q ... ST`.
+    DcsCollect,
+    /// Saw `ESC` inside `DcsCollect` waiting for `\` (ST).
+    DcsEsc,
+    /// Skipping a non-XTGETTCAP DCS string until ST.
+    DcsSkip,
+    /// Saw `ESC` inside `DcsSkip` waiting for `\` (ST).
+    DcsSkipEsc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TrackedOsc {
+    Osc7,
+    Osc9,
+    Osc133,
+    Osc7501,
+}
+
+/// Incremental byte-by-byte extractor for:
+/// - `DCS + q <hex-cap>[;<hex-cap>...] ST` (`XTGETTCAP` terminfo probes)
+/// - `OSC 7501` Program Status Protocol updates
+/// - `OSC 133` (`A`/`B`/`C`/`D`) shell integration markers
+/// - `OSC 7` live CWD (`file://host/path`)
+/// - `OSC 9;4` ConEmu/Windows Terminal/Ghostty progress indicator
+///
+/// Handles arbitrary PTY chunk splits with zero allocations on plain text or
+/// untracked OSCs (such as large OSC 52 clipboard payloads).
+pub(crate) struct VtProtocolScanner {
+    state: ProtoScanState,
+    osc_cmd_buf: [u8; 8],
+    osc_cmd_len: usize,
+    tracked_osc: Option<TrackedOsc>,
+    payload: Vec<u8>,
+}
+
+impl Default for VtProtocolScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VtProtocolScanner {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: ProtoScanState::Ground,
+            osc_cmd_buf: [0; 8],
+            osc_cmd_len: 0,
+            tracked_osc: None,
+            payload: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> ProtoScanEffects {
+        let mut out = ProtoScanEffects::default();
+        if self.state == ProtoScanState::Ground && !chunk.contains(&0x1b) {
+            return out;
+        }
+        for &b in chunk {
+            self.step(b, &mut out);
+        }
+        out
+    }
+
+    fn start_esc_dispatch(&mut self, b: u8) {
+        match b {
+            b']' => {
+                self.osc_cmd_len = 0;
+                self.tracked_osc = None;
+                self.payload.clear();
+                self.state = ProtoScanState::OscCmd;
+            }
+            b'P' => {
+                self.payload.clear();
+                self.state = ProtoScanState::DcsPlus;
+            }
+            0x1b => {
+                self.state = ProtoScanState::Esc;
+            }
+            _ => {
+                self.state = ProtoScanState::Ground;
+            }
+        }
+    }
+
+    fn step(&mut self, b: u8, out: &mut ProtoScanEffects) {
+        use ProtoScanState::*;
+        match self.state {
+            Ground => {
+                if b == 0x1b {
+                    self.state = Esc;
+                }
+            }
+            Esc => {
+                self.start_esc_dispatch(b);
+            }
+            OscCmd => match b {
+                b'0'..=b'9' => {
+                    if self.osc_cmd_len < self.osc_cmd_buf.len() {
+                        self.osc_cmd_buf[self.osc_cmd_len] = b;
+                        self.osc_cmd_len += 1;
+                    } else {
+                        self.state = OscSkip;
+                    }
+                }
+                b';' => {
+                    let cmd = &self.osc_cmd_buf[..self.osc_cmd_len];
+                    self.tracked_osc = match cmd {
+                        b"7" => Some(TrackedOsc::Osc7),
+                        b"9" => Some(TrackedOsc::Osc9),
+                        b"133" => Some(TrackedOsc::Osc133),
+                        b"7501" => Some(TrackedOsc::Osc7501),
+                        _ => None,
+                    };
+                    self.payload.clear();
+                    self.state = if self.tracked_osc.is_some() {
+                        OscPayload
+                    } else {
+                        OscSkip
+                    };
+                }
+                0x07 | 0x18 | 0x1a => {
+                    self.state = Ground;
+                }
+                0x1b => {
+                    self.state = OscSkipEsc;
+                }
+                _ => {
+                    self.state = OscSkip;
+                }
+            },
+            OscPayload => match b {
+                0x07 => {
+                    self.complete_osc(out);
+                    self.state = Ground;
+                }
+                0x18 | 0x1a => {
+                    self.payload.clear();
+                    self.tracked_osc = None;
+                    self.state = Ground;
+                }
+                0x1b => {
+                    self.state = OscEsc;
+                }
+                _ => {
+                    if self.payload.len() < PROTO_MAX_PAYLOAD {
+                        self.payload.push(b);
+                    } else {
+                        self.payload.clear();
+                        self.tracked_osc = None;
+                        self.state = OscSkip;
+                    }
+                }
+            },
+            OscEsc => match b {
+                b'\\' => {
+                    self.complete_osc(out);
+                    self.state = Ground;
+                }
+                0x1b => {
+                    // Stay waiting for ST or next ESC dispatch.
+                }
+                _ => {
+                    self.payload.clear();
+                    self.tracked_osc = None;
+                    self.start_esc_dispatch(b);
+                }
+            },
+            OscSkip => match b {
+                0x07 | 0x18 | 0x1a => {
+                    self.state = Ground;
+                }
+                0x1b => {
+                    self.state = OscSkipEsc;
+                }
+                _ => {}
+            },
+            OscSkipEsc => match b {
+                b'\\' => {
+                    self.state = Ground;
+                }
+                0x1b => {}
+                _ => {
+                    self.start_esc_dispatch(b);
+                }
+            },
+            DcsPlus => match b {
+                b'+' => self.state = DcsQ,
+                0x18 | 0x1a => self.state = Ground,
+                0x1b => self.state = DcsSkipEsc,
+                _ => self.state = DcsSkip,
+            },
+            DcsQ => match b {
+                b'q' => {
+                    self.payload.clear();
+                    self.state = DcsCollect;
+                }
+                0x18 | 0x1a => self.state = Ground,
+                0x1b => self.state = DcsSkipEsc,
+                _ => self.state = DcsSkip,
+            },
+            DcsCollect => match b {
+                0x18 | 0x1a => {
+                    self.payload.clear();
+                    self.state = Ground;
+                }
+                0x1b => {
+                    self.state = DcsEsc;
+                }
+                _ => {
+                    if self.payload.len() < PROTO_MAX_PAYLOAD {
+                        self.payload.push(b);
+                    } else {
+                        self.payload.clear();
+                        self.state = DcsSkip;
+                    }
+                }
+            },
+            DcsEsc => match b {
+                b'\\' => {
+                    self.complete_xtgettcap(out);
+                    self.state = Ground;
+                }
+                0x1b => {}
+                _ => {
+                    self.payload.clear();
+                    self.start_esc_dispatch(b);
+                }
+            },
+            DcsSkip => match b {
+                0x18 | 0x1a => self.state = Ground,
+                0x1b => self.state = DcsSkipEsc,
+                _ => {}
+            },
+            DcsSkipEsc => match b {
+                b'\\' => self.state = Ground,
+                0x1b => {}
+                _ => self.start_esc_dispatch(b),
+            },
+        }
+    }
+
+    fn complete_osc(&mut self, out: &mut ProtoScanEffects) {
+        let Some(kind) = self.tracked_osc.take() else {
+            self.payload.clear();
+            return;
+        };
+        let payload = std::mem::take(&mut self.payload);
+        match kind {
+            TrackedOsc::Osc7501 => {
+                // `OSC 7501;?` capability probe is answered in `Vt100Callbacks::unhandled_osc`
+                // so its reply preserves exact byte-stream ordering relative to a trailing DA1 (`CSI c`).
+                if payload.as_slice() != b"?" {
+                    if let Some(status) = parse_osc7501(&payload) {
+                        out.program_status = Some(status);
+                    }
+                }
+            }
+            TrackedOsc::Osc133 => {
+                if let Some(ev) = parse_osc133(&payload) {
+                    out.osc133.push(ev);
+                }
+            }
+            TrackedOsc::Osc7 => {
+                if let Some(cwd) = parse_osc7_cwd(&payload) {
+                    out.cwd = Some(cwd);
+                }
+            }
+            TrackedOsc::Osc9 => {
+                if let Some(prog) = parse_osc9_4_progress(&payload) {
+                    out.progress = Some(prog);
+                }
+            }
+        }
+    }
+
+    fn complete_xtgettcap(&mut self, out: &mut ProtoScanEffects) {
+        let payload = std::mem::take(&mut self.payload);
+        for reply in build_xtgettcap_replies(&payload) {
+            out.write_pty.push(reply);
+        }
+    }
+}
+
+/// Encode bytes as lowercase ASCII hexadecimal for `XTGETTCAP` responses.
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Decode an even-length ASCII hex string into raw bytes.
+fn decode_hex_bytes(hex: &[u8]) -> Option<Vec<u8>> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Look up a terminfo capability name for `DCS + q` (`XTGETTCAP`) queries.
+///
+/// Returns:
+/// - `Some(Some(val))` for a string/numeric capability with value `val`
+/// - `Some(None)` for a supported boolean capability (e.g. `Tc`, `Su`)
+/// - `None` for an unknown/unsupported capability (generates `0+r`)
+pub fn xtgettcap_lookup(cap_name: &str) -> Option<Option<&'static str>> {
+    match cap_name {
+        "TN" | "name" => Some(Some("xterm-256color")),
+        "Co" | "colors" => Some(Some("256")),
+        "RGB" => Some(Some("8/8/8")),
+        "Tc" | "Su" | "Sync" => Some(None),
+        "Ms" => Some(Some("\x1b]52;%p1%s;%p2%s\x07")),
+        "setrgbf" => Some(Some("\x1b[38;2;%p1%d;%p2%d;%p3%dm")),
+        "setrgbb" => Some(Some("\x1b[48;2;%p1%d;%p2%d;%p3%dm")),
+        "Se" => Some(Some("\x1b[2 q")),
+        "Ss" => Some(Some("\x1b[%p1%d q")),
+        "Smulx" => Some(Some("\x1b[4:%p1%dm")),
+        "query-os-name" => Some(Some(std::env::consts::OS)),
+        _ => None,
+    }
+}
+
+/// Build `DCS 1+r` / `DCS 0+r` responses for a semicolon-separated `XTGETTCAP` payload.
+pub fn build_xtgettcap_replies(payload: &[u8]) -> Vec<Vec<u8>> {
+    let mut replies = Vec::new();
+    for raw_hex in payload.split(|&b| b == b';') {
+        if raw_hex.is_empty() {
+            continue;
+        }
+        let Some(decoded_name) = decode_hex_bytes(raw_hex) else {
+            // Preserve valid printable hex echo on malformed query or skip control bytes.
+            if raw_hex.iter().all(|b| b.is_ascii_graphic()) {
+                let mut reply = Vec::with_capacity(raw_hex.len() + 7);
+                reply.extend_from_slice(b"\x1bP0+r");
+                reply.extend_from_slice(raw_hex);
+                reply.extend_from_slice(b"\x1b\\");
+                replies.push(reply);
+            }
+            continue;
+        };
+        let Ok(name_str) = std::str::from_utf8(&decoded_name) else {
+            let hex_name = encode_hex_lower(&decoded_name);
+            replies.push(format!("\x1bP0+r{hex_name}\x1b\\").into_bytes());
+            continue;
+        };
+        let hex_name = String::from_utf8_lossy(raw_hex);
+        match xtgettcap_lookup(name_str) {
+            Some(Some(val)) => {
+                let hex_val = encode_hex_lower(val.as_bytes());
+                replies.push(format!("\x1bP1+r{hex_name}={hex_val}\x1b\\").into_bytes());
+            }
+            Some(None) => {
+                replies.push(format!("\x1bP1+r{hex_name}\x1b\\").into_bytes());
+            }
+            None => {
+                replies.push(format!("\x1bP0+r{hex_name}\x1b\\").into_bytes());
+            }
+        }
+    }
+    replies
+}
+
+/// Decode an OSC 7501 `msg=` or `title=` value. Per the Program Status Protocol
+/// specification, text fields are base64-encoded UTF-8; falls back safely to
+/// plain UTF-8 if an emitter sent unencoded readable text.
+fn decode_osc7501_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let looks_b64 = trimmed.len() >= 2
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'));
+    if looks_b64 {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed));
+        if let Ok(bytes) = decoded {
+            if let Ok(text) = String::from_utf8(bytes) {
+                if !text.is_empty()
+                    && text
+                        .chars()
+                        .all(|c| !c.is_control() || matches!(c, '\t' | '\n'))
+                {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\t')
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Parse an `OSC 7501` Program Status Protocol payload (everything after `7501;`).
+///
+/// Accepts canonical colon-delimited `key=value:key=value` pairs (as well as
+/// `;`-delimited pairs and bare `clear`).
+pub fn parse_osc7501(payload: &[u8]) -> Option<ProgramStatus> {
+    let text = std::str::from_utf8(payload).ok()?.trim();
+    if text.is_empty() || text == "?" {
+        return None;
+    }
+    if text.eq_ignore_ascii_case("clear") {
+        return Some(ProgramStatus {
+            state: ProgramStatusState::Clear,
+            blocked_kind: None,
+            app: None,
+            id: None,
+            progress: None,
+            title: None,
+            msg: None,
+        });
+    }
+
+    let mut state: Option<ProgramStatusState> = None;
+    let mut blocked_kind: Option<ProgramBlockedKind> = None;
+    let mut app: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut progress: Option<u8> = None;
+    let mut title: Option<String> = None;
+    let mut msg: Option<String> = None;
+
+    for pair in text.split([':', ';']) {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = pair.split_once('=') else {
+            if pair.eq_ignore_ascii_case("clear") {
+                state = Some(ProgramStatusState::Clear);
+            }
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "state" => {
+                state = match val.to_ascii_lowercase().as_str() {
+                    "idle" => Some(ProgramStatusState::Idle),
+                    "working" | "running" | "busy" => Some(ProgramStatusState::Working),
+                    "blocked" | "waiting" => Some(ProgramStatusState::Blocked),
+                    "done" | "complete" | "completed" => Some(ProgramStatusState::Done),
+                    "error" | "failed" => Some(ProgramStatusState::Error),
+                    "clear" => Some(ProgramStatusState::Clear),
+                    _ => state,
+                };
+            }
+            "action" if val.eq_ignore_ascii_case("clear") => {
+                state = Some(ProgramStatusState::Clear);
+            }
+            "kind" | "blocked" => {
+                let parsed = match val.to_ascii_lowercase().as_str() {
+                    "permission" => Some(ProgramBlockedKind::Permission),
+                    "question" => Some(ProgramBlockedKind::Question),
+                    "auth" => Some(ProgramBlockedKind::Auth),
+                    _ => None,
+                };
+                if parsed.is_some() {
+                    blocked_kind = parsed;
+                    if key == "blocked" && state.is_none() {
+                        state = Some(ProgramStatusState::Blocked);
+                    }
+                }
+            }
+            "app" => {
+                let clean: String = val.chars().filter(|c| !c.is_control()).take(64).collect();
+                if !clean.is_empty() {
+                    app = Some(clean);
+                }
+            }
+            "id" => {
+                let clean: String = val.chars().filter(|c| !c.is_control()).take(128).collect();
+                if !clean.is_empty() {
+                    id = Some(clean);
+                }
+            }
+            "progress" => {
+                if let Ok(p) = val.parse::<u16>() {
+                    progress = Some(p.min(100) as u8);
+                }
+            }
+            "title" => {
+                title = decode_osc7501_text(val);
+            }
+            "msg" | "message" => {
+                msg = decode_osc7501_text(val);
+            }
+            _ => {}
+        }
+    }
+
+    Some(ProgramStatus {
+        state: state?,
+        blocked_kind,
+        app,
+        id,
+        progress,
+        title,
+        msg,
+    })
+}
+
+/// Parse an `OSC 133` (`A`/`B`/`C`/`D[;exit_code]`) shell integration payload.
+pub fn parse_osc133(payload: &[u8]) -> Option<Osc133Event> {
+    let text = std::str::from_utf8(payload).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut parts = text.split(';');
+    let first = parts.next()?.trim();
+    let marker = first.split(':').next().unwrap_or(first).trim();
+    match marker {
+        "A" => Some(Osc133Event::PromptStart),
+        "B" => Some(Osc133Event::CommandStart),
+        "C" => Some(Osc133Event::CommandExecuted),
+        "D" => {
+            let exit_code = parts.next().and_then(|raw| {
+                let token = raw.split(':').next().unwrap_or(raw).trim();
+                if token.is_empty() {
+                    None
+                } else {
+                    token.parse::<i32>().ok()
+                }
+            });
+            Some(Osc133Event::CommandFinished { exit_code })
+        }
+        _ => None,
+    }
+}
+
+/// Parse an `OSC 7` current-working-directory URI (`file://<host>/<path>`) with
+/// percent-decoding (`%20` -> space, UTF-8 multi-byte percent escapes, etc.).
+pub fn parse_osc7_cwd(payload: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(payload).ok()?.trim();
+    if text.len() < 8 {
+        return None;
+    }
+    let scheme = &text[..7];
+    if !scheme.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let after_scheme = &text[7..];
+    let slash_idx = after_scheme.find('/')?;
+    let raw_path = &after_scheme[slash_idx..];
+    let decoded = percent_decode_path(raw_path)?;
+    if decoded.is_empty() || decoded.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parse an `OSC 9;4;<state>[;<percent>]` progress payload (everything after `9;`).
+///
+/// Ignores plain iTerm2 `OSC 9;<notification>` messages where the subcommand is not `4`.
+pub fn parse_osc9_4_progress(payload: &[u8]) -> Option<TerminalProgress> {
+    let text = std::str::from_utf8(payload).ok()?.trim();
+    let rest = text.strip_prefix("4;")?;
+    let mut parts = rest.split(';');
+    let state_code = parts.next()?.trim();
+    let state = match state_code {
+        "0" => ProgressState::Hidden,
+        "1" => ProgressState::Normal,
+        "2" => ProgressState::Error,
+        "3" => ProgressState::Indeterminate,
+        "4" => ProgressState::Paused,
+        _ => return None,
+    };
+    let percent = match state {
+        ProgressState::Hidden | ProgressState::Indeterminate => None,
+        ProgressState::Normal | ProgressState::Error | ProgressState::Paused => parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u16>().ok())
+            .map(|p| p.min(100) as u8),
+    };
+    Some(TerminalProgress { state, percent })
+}
+
+// ---------------------------------------------------------------------------
 // Vt100Backend
 // ---------------------------------------------------------------------------
 
@@ -363,12 +1385,123 @@ fn is_osc52_payload_byte(b: u8) -> bool {
 struct Vt100Callbacks {
     title: String,
     synchronized_update: bool,
+    focus_events: bool,
+    insert_mode: bool,
+    theme_colors: Option<VtThemeColors>,
     pending: VtEffects,
 }
 
 impl Vt100Callbacks {
     fn take_effects(&mut self) -> VtEffects {
         std::mem::take(&mut self.pending)
+    }
+
+    fn effective_theme_colors(&self) -> VtThemeColors {
+        self.theme_colors.unwrap_or_else(active_theme_colors)
+    }
+
+    fn decrqm_private_status(&self, screen: &vt100::Screen, mode: u16) -> u8 {
+        match mode {
+            1 => {
+                if screen.application_cursor() {
+                    1
+                } else {
+                    2
+                }
+            }
+            6 => 2,
+            7 => 1,
+            25 => {
+                if !screen.hide_cursor() {
+                    1
+                } else {
+                    2
+                }
+            }
+            47 | 1047 | 1049 => {
+                if screen.alternate_screen() {
+                    1
+                } else {
+                    2
+                }
+            }
+            1000 => {
+                if matches!(
+                    screen.mouse_protocol_mode(),
+                    vt100::MouseProtocolMode::Press | vt100::MouseProtocolMode::PressRelease
+                ) {
+                    1
+                } else {
+                    2
+                }
+            }
+            1002 => {
+                if matches!(
+                    screen.mouse_protocol_mode(),
+                    vt100::MouseProtocolMode::ButtonMotion
+                ) {
+                    1
+                } else {
+                    2
+                }
+            }
+            1003 => {
+                if matches!(
+                    screen.mouse_protocol_mode(),
+                    vt100::MouseProtocolMode::AnyMotion
+                ) {
+                    1
+                } else {
+                    2
+                }
+            }
+            1004 => {
+                if self.focus_events {
+                    1
+                } else {
+                    2
+                }
+            }
+            1006 => {
+                if matches!(
+                    screen.mouse_protocol_encoding(),
+                    vt100::MouseProtocolEncoding::Sgr
+                ) {
+                    1
+                } else {
+                    2
+                }
+            }
+            2004 => {
+                if screen.bracketed_paste() {
+                    1
+                } else {
+                    2
+                }
+            }
+            2026 => {
+                if self.synchronized_update {
+                    1
+                } else {
+                    2
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    fn decrqm_ansi_status(&self, mode: u16) -> u8 {
+        match mode {
+            4 => {
+                if self.insert_mode {
+                    1
+                } else {
+                    2
+                }
+            }
+            20 => 2,
+            _ => 0,
+        }
     }
 }
 
@@ -448,18 +1581,60 @@ impl vt100::Callbacks for Vt100Callbacks {
                     self.pending.write_pty.push(b"\x1b[>1;10;0c".to_vec());
                 }
             }
-            // DECSET/DECRST 2026 (Synchronized Output)
+            // DECRQM (DEC Private Mode Query): CSI ? Ps $ p -> CSI ? Ps ; Pm $ y
+            (Some(b'?'), Some(b'$'), 'p') => {
+                let ps = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+                let pm = self.decrqm_private_status(screen, ps);
+                self.pending
+                    .write_pty
+                    .push(format!("\x1b[?{ps};{pm}$y").into_bytes());
+            }
+            // DECRQM (ANSI Mode Query): CSI Ps $ p -> CSI Ps ; Pm $ y
+            (Some(b'$'), None, 'p') => {
+                let ps = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+                let pm = self.decrqm_ansi_status(ps);
+                self.pending
+                    .write_pty
+                    .push(format!("\x1b[{ps};{pm}$y").into_bytes());
+            }
+            // Kitty Keyboard Protocol query: CSI ? u -> CSI ? 0 u (legacy flags)
+            (Some(b'?'), None, 'u') => {
+                let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+                if first == 0 {
+                    self.pending.write_pty.push(b"\x1b[?0u".to_vec());
+                }
+            }
+            // ANSI SM/RM 4 (IRM) forwarded by normalizer for accurate DECRQM status
+            (None, None, 'h') => {
+                for p in params {
+                    if p.first().copied() == Some(4) {
+                        self.insert_mode = true;
+                    }
+                }
+            }
+            (None, None, 'l') => {
+                for p in params {
+                    if p.first().copied() == Some(4) {
+                        self.insert_mode = false;
+                    }
+                }
+            }
+            // DECSET/DECRST 1004 (Focus Events) & 2026 (Synchronized Output)
             (Some(b'?'), None, 'h') => {
                 for p in params {
-                    if p.first().copied() == Some(2026) {
-                        self.synchronized_update = true;
+                    match p.first().copied() {
+                        Some(1004) => self.focus_events = true,
+                        Some(2026) => self.synchronized_update = true,
+                        _ => {}
                     }
                 }
             }
             (Some(b'?'), None, 'l') => {
                 for p in params {
-                    if p.first().copied() == Some(2026) {
-                        self.synchronized_update = false;
+                    match p.first().copied() {
+                        Some(1004) => self.focus_events = false,
+                        Some(2026) => self.synchronized_update = false,
+                        _ => {}
                     }
                 }
             }
@@ -474,19 +1649,43 @@ impl vt100::Callbacks for Vt100Callbacks {
     }
 
     fn unhandled_osc(&mut self, _screen: &mut vt100::Screen, params: &[&[u8]]) {
-        // Respond to foreground/background color queries (OSC 10/11 `?`) so
-        // modern TUIs (Bubbletea/lipgloss/Ink/Claude) do not stall waiting for
-        // a query timeout when no client is attached.
-        match params {
-            [b"10", b"?"] => {
-                self.pending
-                    .write_pty
-                    .push(b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\".to_vec());
+        // Respond to:
+        // - OSC 10/11/12 `?` color queries with active theme-matched RGB
+        //   (default Kanagawa Wave, overrideable via env/config) so modern TUIs
+        //   (OpenCode/Claude/Codex/Bubbletea/lipgloss) detect dark/light mode
+        //   accurately and never stall waiting on query timeouts.
+        // - OSC 7501 `?` Program Status Protocol capability probe.
+        let Some((&first, rest)) = params.split_first() else {
+            return;
+        };
+        match first {
+            b"10" | b"11" | b"12" => {
+                let start_code: u8 = match first {
+                    b"10" => 10,
+                    b"11" => 11,
+                    _ => 12,
+                };
+                let colors = self.effective_theme_colors();
+                for (offset, param) in rest.iter().enumerate() {
+                    if *param != b"?" {
+                        continue;
+                    }
+                    let code = start_code.saturating_add(offset as u8);
+                    let rgb = match code {
+                        10 => colors.fg,
+                        11 => colors.bg,
+                        12 => colors.cursor,
+                        _ => break,
+                    };
+                    self.pending
+                        .write_pty
+                        .push(format_osc_color_reply(code, rgb));
+                }
             }
-            [b"11", b"?"] => {
+            b"7501" if rest == [b"?"] => {
                 self.pending
                     .write_pty
-                    .push(b"\x1b]11;rgb:0000/0000/0000\x1b\\".to_vec());
+                    .push(OSC_7501_CAPABILITY_REPLY.to_vec());
             }
             _ => {}
         }
@@ -868,6 +2067,10 @@ impl VtSequenceNormalizer {
         if matches!(final_byte, b'h' | b'l') {
             if csi_params_contain(params, 4) {
                 self.insert_mode = final_byte == b'h';
+                // Mirror ANSI mode 4 to parser callbacks so DECRQM (`CSI 4 $ p`)
+                // reflects insert mode state in exact byte-stream order.
+                let seq = [0x1b, b'[', b'4', final_byte];
+                parser.process(&seq);
             }
             return;
         }
@@ -1450,6 +2653,7 @@ pub struct Vt100Backend {
     scrollback_lines: usize,
     normalizer: VtSequenceNormalizer,
     osc52: Osc52Scanner,
+    proto: VtProtocolScanner,
 }
 
 impl Vt100Backend {
@@ -1474,7 +2678,20 @@ impl Vt100Backend {
             scrollback_lines,
             normalizer: VtSequenceNormalizer::default(),
             osc52: Osc52Scanner::new(),
+            proto: VtProtocolScanner::new(),
         }
+    }
+
+    /// Override the theme RGB palette used for `OSC 10/11/12;?` replies on this
+    /// backend instance.
+    pub fn with_theme_colors(mut self, colors: VtThemeColors) -> Self {
+        self.parser.callbacks_mut().theme_colors = Some(colors);
+        self
+    }
+
+    /// Update or clear the per-instance theme RGB palette used for `OSC 10/11/12;?`.
+    pub fn set_theme_colors(&mut self, colors: Option<VtThemeColors>) {
+        self.parser.callbacks_mut().theme_colors = colors;
     }
 }
 
@@ -1484,6 +2701,7 @@ impl VtBackend for Vt100Backend {
             return VtEffects::default();
         }
         let clipboard = self.osc52.feed(bytes);
+        let proto = self.proto.feed(bytes);
 
         self.normalizer.process_with_scrollback(
             &mut self.parser,
@@ -1491,8 +2709,26 @@ impl VtBackend for Vt100Backend {
             bytes,
         );
         let mut effects = self.parser.callbacks_mut().take_effects();
+        if !proto.write_pty.is_empty() {
+            // Place XTGETTCAP replies ahead of any trailing DA1 sentinel in the same chunk.
+            let mut merged = proto.write_pty;
+            merged.extend(effects.write_pty);
+            effects.write_pty = merged;
+        }
         if clipboard.is_some() {
             effects.clipboard = clipboard;
+        }
+        if proto.program_status.is_some() {
+            effects.program_status = proto.program_status;
+        }
+        if !proto.osc133.is_empty() {
+            effects.osc133 = proto.osc133;
+        }
+        if proto.cwd.is_some() {
+            effects.cwd = proto.cwd;
+        }
+        if proto.progress.is_some() {
+            effects.progress = proto.progress;
         }
         effects
     }
@@ -2605,5 +3841,326 @@ mod tests {
             );
             assert_eq!((vt.cursor().row, vt.cursor().col), (1, 4));
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn theme_matched_osc_10_11_12_defaults_kanagawa_wave_and_supports_overrides() {
+        let prev_fg = std::env::var_os(GATO_VT_FG_ENV);
+        let prev_bg = std::env::var_os(GATO_VT_BG_ENV);
+        let prev_cur = std::env::var_os(GATO_VT_CURSOR_ENV);
+        unsafe {
+            std::env::remove_var(GATO_VT_FG_ENV);
+            std::env::remove_var(GATO_VT_BG_ENV);
+            std::env::remove_var(GATO_VT_CURSOR_ENV);
+        }
+        clear_configured_theme_colors();
+
+        // Default Kanagawa Wave RGB replies for OSC 10, 11, 12.
+        let mut vt = Vt100Backend::new(80, 24, 100);
+        let eff = vt.process(b"\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]12;?\x07");
+        assert_eq!(
+            eff.write_pty,
+            vec![
+                b"\x1b]10;rgb:dcdc/d7d7/baba\x1b\\".to_vec(),
+                b"\x1b]11;rgb:1f1f/1f1f/2828\x1b\\".to_vec(),
+                b"\x1b]12;rgb:c8c8/c0c0/9393\x1b\\".to_vec(),
+            ]
+        );
+
+        // Chained query `OSC 10;?;?;?` replies to 10, 11, 12 in order.
+        let chained = vt.process(b"\x1b]10;?;?;?\x07");
+        assert_eq!(chained.write_pty.len(), 3);
+        assert_eq!(chained.write_pty[0], b"\x1b]10;rgb:dcdc/d7d7/baba\x1b\\");
+        assert_eq!(chained.write_pty[1], b"\x1b]11;rgb:1f1f/1f1f/2828\x1b\\");
+        assert_eq!(chained.write_pty[2], b"\x1b]12;rgb:c8c8/c0c0/9393\x1b\\");
+
+        // Config override (light theme) and env override take precedence properly.
+        set_configured_theme_colors(VtThemeColors {
+            fg: (0x20, 0x20, 0x20),
+            bg: (0xf8, 0xf8, 0xf2),
+            cursor: (0x10, 0x20, 0x30),
+        });
+        let cfg_eff = vt.process(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07");
+        assert_eq!(cfg_eff.write_pty[0], b"\x1b]10;rgb:2020/2020/2020\x1b\\");
+        assert_eq!(cfg_eff.write_pty[1], b"\x1b]11;rgb:f8f8/f8f8/f2f2\x1b\\");
+        assert_eq!(cfg_eff.write_pty[2], b"\x1b]12;rgb:1010/2020/3030\x1b\\");
+
+        unsafe {
+            std::env::set_var(GATO_VT_BG_ENV, "#ffffff");
+            std::env::set_var(GATO_VT_CURSOR_ENV, "rgb:1212/3434/5656");
+        }
+        let env_eff = vt.process(b"\x1b]11;?\x07\x1b]12;?\x07");
+        assert_eq!(env_eff.write_pty[0], b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\");
+        assert_eq!(env_eff.write_pty[1], b"\x1b]12;rgb:1212/3434/5656\x1b\\");
+
+        // Per-instance override beats global config/env.
+        let mut custom = Vt100Backend::new(80, 24, 100).with_theme_colors(VtThemeColors {
+            fg: (0xaa, 0xbb, 0xcc),
+            bg: (0x11, 0x22, 0x33),
+            cursor: (0x44, 0x55, 0x66),
+        });
+        let inst_eff = custom.process(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07");
+        assert_eq!(inst_eff.write_pty[0], b"\x1b]10;rgb:aaaa/bbbb/cccc\x1b\\");
+        assert_eq!(inst_eff.write_pty[1], b"\x1b]11;rgb:1111/2222/3333\x1b\\");
+        assert_eq!(inst_eff.write_pty[2], b"\x1b]12;rgb:4444/5555/6666\x1b\\");
+
+        // Parse helper edge cases.
+        assert_eq!(parse_rgb_color("#abc"), Some((0xaa, 0xbb, 0xcc)));
+        assert_eq!(parse_rgb_color("10, 20, 30"), Some((10, 20, 30)));
+        assert_eq!(parse_rgb_color("rgb:f/0/a"), Some((0xff, 0x00, 0xaa)));
+        assert_eq!(parse_rgb_color("not-a-color"), None);
+
+        // Restore env & global config.
+        clear_configured_theme_colors();
+        unsafe {
+            match prev_fg {
+                Some(v) => std::env::set_var(GATO_VT_FG_ENV, v),
+                None => std::env::remove_var(GATO_VT_FG_ENV),
+            }
+            match prev_bg {
+                Some(v) => std::env::set_var(GATO_VT_BG_ENV, v),
+                None => std::env::remove_var(GATO_VT_BG_ENV),
+            }
+            match prev_cur {
+                Some(v) => std::env::set_var(GATO_VT_CURSOR_ENV, v),
+                None => std::env::remove_var(GATO_VT_CURSOR_ENV),
+            }
+        }
+    }
+
+    #[test]
+    fn decrqm_xtgettcap_kitty_query_and_reset_terminal_seq() {
+        let mut vt = Vt100Backend::new(80, 24, 100);
+
+        // Toggle modes on, then probe via DECRQM (private + ANSI) & Kitty `?u`.
+        let eff = vt.process(
+            b"\x1b[?2026h\x1b[?2004h\x1b[?1004h\x1b[?1049h\x1b[4h\
+              \x1b[?2026$p\x1b[?2004$p\x1b[?1004$p\x1b[?1049$p\x1b[?1$p\x1b[?9999$p\
+              \x1b[4$p\x1b[4l\x1b[4$p\x1b[?u",
+        );
+        assert_eq!(
+            eff.write_pty,
+            vec![
+                b"\x1b[?2026;1$y".to_vec(),
+                b"\x1b[?2004;1$y".to_vec(),
+                b"\x1b[?1004;1$y".to_vec(),
+                b"\x1b[?1049;1$y".to_vec(),
+                b"\x1b[?1;2$y".to_vec(),
+                b"\x1b[?9999;0$y".to_vec(),
+                b"\x1b[4;1$y".to_vec(),
+                b"\x1b[4;2$y".to_vec(),
+                b"\x1b[?0u".to_vec(),
+            ]
+        );
+
+        // XTGETTCAP (`DCS + q`) across 1-byte splits, paired with trailing DA1 sentinel.
+        // 544e = "TN", 5463 = "Tc", 524742 = "RGB", 6e6f7065 = "nope"
+        let query = b"\x1bP+q544e;5463;524742;6e6f7065\x1b\\\x1b[c";
+        let mut all_replies = Vec::new();
+        for chunk in query.chunks(1) {
+            all_replies.extend(vt.process(chunk).write_pty);
+        }
+        assert_eq!(all_replies.len(), 5, "replies={all_replies:?}");
+        assert!(all_replies[0].starts_with(b"\x1bP1+r544e="));
+        assert_eq!(all_replies[1], b"\x1bP1+r5463\x1b\\");
+        assert_eq!(all_replies[2], b"\x1bP1+r524742=382f382f38\x1b\\");
+        assert_eq!(all_replies[3], b"\x1bP0+r6e6f7065\x1b\\");
+        assert_eq!(all_replies[4], b"\x1b[?62;22c");
+
+        // Verify RESET_TERMINAL_SEQ constant and reset_wedged_terminal helper.
+        assert_eq!(
+            RESET_TERMINAL_SEQ,
+            "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[>0u"
+        );
+        vt.process(b"\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1049h\x1b[?2026h\x1b[?25l");
+        assert!(vt.modes().alternate_screen);
+        assert!(vt.modes().mouse_any);
+        assert!(vt.modes().bracketed_paste);
+        assert!(vt.modes().synchronized_update);
+
+        let reset_bytes = reset_wedged_terminal(&mut vt);
+        assert!(reset_bytes.starts_with(RESET_TERMINAL_SEQ.as_bytes()));
+        let m = vt.modes();
+        assert!(!m.alternate_screen);
+        assert!(!m.mouse_any);
+        assert!(!m.mouse_sgr);
+        assert!(!m.bracketed_paste);
+        assert!(!m.synchronized_update);
+        assert!(m.cursor_visible);
+    }
+
+    #[test]
+    fn osc_7501_133_7_and_9_4_parsing_across_split_chunks_and_arbitration() {
+        let mut vt = Vt100Backend::new(80, 24, 100);
+
+        // 1. OSC 7501 capability probe paired with trailing DA1 sentinel (`CSI c`).
+        let probe = vt.process(b"\x1b]7501;?\x1b\\\x1b[c");
+        assert_eq!(
+            probe.write_pty,
+            vec![OSC_7501_CAPABILITY_REPLY.to_vec(), b"\x1b[?62;22c".to_vec()]
+        );
+
+        // 2. OSC 7501 structured blocked status with base64 msg/title, split 1 byte at a time.
+        let msg_b64 = base64::engine::general_purpose::STANDARD.encode("Allow bash: cargo test?");
+        let title_b64 = base64::engine::general_purpose::STANDARD.encode("Claude Code");
+        let seq7501 = format!(
+            "\x1b]7501;state=blocked:kind=permission:app=claude:id=sub/1:progress=50:title={title_b64}:msg={msg_b64}\x1b\\"
+        );
+        let mut got_status = None;
+        for chunk in seq7501.as_bytes().chunks(3) {
+            let e = vt.process(chunk);
+            if e.program_status.is_some() {
+                got_status = e.program_status;
+            }
+        }
+        assert_eq!(
+            got_status,
+            Some(ProgramStatus {
+                state: ProgramStatusState::Blocked,
+                blocked_kind: Some(ProgramBlockedKind::Permission),
+                app: Some("claude".into()),
+                id: Some("sub/1".into()),
+                progress: Some(50),
+                title: Some("Claude Code".into()),
+                msg: Some("Allow bash: cargo test?".into()),
+            })
+        );
+
+        // Clear action
+        let clear_eff = vt.process(b"\x1b]7501;state=clear\x07");
+        assert_eq!(
+            clear_eff.program_status.map(|s| s.state),
+            Some(ProgramStatusState::Clear)
+        );
+
+        // 3. OSC 133 A/B/C/D sequence ordering + exit codes.
+        let eff133 = vt.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07out\x1b]133;D;0\x1b\\\x1b]133;D;130\x07\x1b]133;D\x07");
+        assert_eq!(
+            eff133.osc133,
+            vec![
+                Osc133Event::PromptStart,
+                Osc133Event::CommandStart,
+                Osc133Event::CommandExecuted,
+                Osc133Event::CommandFinished { exit_code: Some(0) },
+                Osc133Event::CommandFinished {
+                    exit_code: Some(130)
+                },
+                Osc133Event::CommandFinished { exit_code: None },
+            ]
+        );
+
+        // 4. OSC 7 CWD percent-decoding across split chunks.
+        let osc7 = b"\x1b]7;file://macbook.local/Users/dev/My%20Repo/caf%C3%A9\x07";
+        let mut got_cwd = None;
+        for chunk in osc7.chunks(5) {
+            let e = vt.process(chunk);
+            if e.cwd.is_some() {
+                got_cwd = e.cwd;
+            }
+        }
+        assert_eq!(got_cwd.as_deref(), Some("/Users/dev/My Repo/café"));
+        assert_eq!(
+            parse_osc7_cwd(b"file:///tmp/plain"),
+            Some("/tmp/plain".into())
+        );
+        assert_eq!(parse_osc7_cwd(b"https://example.com/a"), None);
+
+        // 5. OSC 9;4 progress bar states + ignoring plain iTerm2 OSC 9 notifications.
+        assert_eq!(
+            vt.process(b"\x1b]9;Build finished!\x07").progress,
+            None,
+            "plain OSC 9 notification must not parse as OSC 9;4 progress"
+        );
+        assert_eq!(
+            vt.process(b"\x1b]9;4;1;42\x07").progress,
+            Some(TerminalProgress {
+                state: ProgressState::Normal,
+                percent: Some(42),
+            })
+        );
+        assert_eq!(
+            vt.process(b"\x1b]9;4;1;250\x1b\\").progress,
+            Some(TerminalProgress {
+                state: ProgressState::Normal,
+                percent: Some(100),
+            })
+        );
+        assert_eq!(
+            vt.process(b"\x1b]9;4;2;80\x07").progress,
+            Some(TerminalProgress {
+                state: ProgressState::Error,
+                percent: Some(80),
+            })
+        );
+        assert_eq!(
+            vt.process(b"\x1b]9;4;3\x07").progress,
+            Some(TerminalProgress {
+                state: ProgressState::Indeterminate,
+                percent: None,
+            })
+        );
+        assert_eq!(
+            vt.process(b"\x1b]9;4;4;55\x07").progress,
+            Some(TerminalProgress {
+                state: ProgressState::Paused,
+                percent: Some(55),
+            })
+        );
+        assert_eq!(
+            vt.process(b"\x1b]9;4;0\x07").progress,
+            Some(TerminalProgress {
+                state: ProgressState::Hidden,
+                percent: None,
+            })
+        );
+
+        // 6. CommandFinishArbiter foreground-process arbitration.
+        let working = ProgramStatus {
+            state: ProgramStatusState::Working,
+            blocked_kind: None,
+            app: Some("claude".into()),
+            id: None,
+            progress: None,
+            title: None,
+            msg: None,
+        };
+        assert!(is_shell_process("zsh"));
+        assert!(is_shell_process("-bash"));
+        assert!(is_shell_process("/bin/fish"));
+        assert!(!is_shell_process("claude"));
+        assert!(!is_shell_process("node"));
+
+        // Nested TUI in alt-screen -> suppressed.
+        assert_eq!(
+            CommandFinishArbiter::arbitrate(Some(0), Some("zsh"), true, Some(&working)),
+            CommandFinishDecision::SuppressedAltScreen
+        );
+        // Active non-shell agent foreground emitting 133;D -> suppressed (keeps Working status!).
+        assert_eq!(
+            CommandFinishArbiter::arbitrate(Some(0), Some("claude"), false, Some(&working)),
+            CommandFinishDecision::SuppressedNonShellForeground
+        );
+        // Unknown foreground while agent status is active -> fail-safe suppressed.
+        assert_eq!(
+            CommandFinishArbiter::arbitrate(Some(0), None, false, Some(&working)),
+            CommandFinishDecision::SuppressedNonShellForeground
+        );
+        // Interactive shell back in foreground -> accepted & retires stale Working status.
+        assert_eq!(
+            CommandFinishArbiter::arbitrate(Some(0), Some("-zsh"), false, Some(&working)),
+            CommandFinishDecision::Accepted {
+                exit_code: Some(0),
+                retire_program_status: true,
+            }
+        );
+        // Shell in foreground with no active status -> accepted without retirement.
+        assert_eq!(
+            CommandFinishArbiter::arbitrate(Some(1), Some("bash"), false, None),
+            CommandFinishDecision::Accepted {
+                exit_code: Some(1),
+                retire_program_status: false,
+            }
+        );
     }
 }

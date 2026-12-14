@@ -16,6 +16,7 @@ pub mod daemon;
 pub mod ghostty_vt;
 pub mod keys;
 pub mod protocol;
+pub mod tmux_shim;
 pub mod vt_backend;
 
 use std::path::{Path, PathBuf};

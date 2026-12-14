@@ -17,8 +17,8 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use super::protocol::{
     decode_control, read_control_sync, read_frame_sync, write_control_sync, write_raw_sync,
-    CaptureFormat, ClientReq, ClientRole, DaemonResp, PaneMeta, SpawnRequest, FRAME_CONTROL,
-    FRAME_RAW,
+    CaptureFormat, ClientReq, ClientRole, DaemonResp, HandoverState, PaneMeta, SpawnRequest,
+    FRAME_CONTROL, FRAME_RAW,
 };
 use super::vt_backend::{create_vt_backend, VtBackend, VtCursor, VtEngineMode, VtModes};
 
@@ -884,6 +884,27 @@ impl MuxClient {
             DaemonResp::OptionValue(val) => Ok(val),
             DaemonResp::Err { message } => bail!("mux get_option: {message}"),
             other => bail!("mux get_option: unexpected response {other:?}"),
+        }
+    }
+
+    /// Reset wedged TUI modes on a managed pane (`RESET_TERMINAL_SEQ`) without
+    /// terminating its child process.
+    pub fn reset_terminal(&mut self, name: &str) -> Result<()> {
+        let req = ClientReq::ResetTerminal {
+            name: name.to_string(),
+        };
+        let resp = self.request("reset_terminal", &req)?;
+        Self::expect_ok("reset_terminal", resp)
+    }
+
+    /// Freeze/buffer active panes in the daemon and capture a serializable
+    /// [`HandoverState`] snapshot (optionally writing it atomically to `output_path`).
+    pub fn prepare_handover(&mut self, output_path: Option<String>) -> Result<HandoverState> {
+        let req = ClientReq::PrepareHandover { output_path };
+        match self.request("prepare_handover", &req)? {
+            DaemonResp::HandoverPrepared(state) => Ok(state),
+            DaemonResp::Err { message } => bail!("mux prepare_handover: {message}"),
+            other => bail!("mux prepare_handover: unexpected response {other:?}"),
         }
     }
 }
@@ -1853,6 +1874,11 @@ mod tests {
                         cursor: VtCursor::default(),
                         history_size: 0,
                         start_command_protected: false,
+                        cwd: None,
+                        program_status: None,
+                        shell_phase: Default::default(),
+                        last_command_exit_code: None,
+                        progress: None,
                     }]),
                     ClientReq::Spawn(_)
                     | ClientReq::Respawn { .. }
@@ -1865,7 +1891,17 @@ mod tests {
                     | ClientReq::Resize { .. }
                     | ClientReq::SetEnv { .. }
                     | ClientReq::SetOption { .. }
+                    | ClientReq::ResetTerminal { .. }
                     | ClientReq::Shutdown => DaemonResp::Ok,
+                    ClientReq::PrepareHandover { .. } => {
+                        DaemonResp::HandoverPrepared(HandoverState {
+                            schema_version: crate::mux::protocol::HANDOVER_SCHEMA_VERSION,
+                            daemon_pid: 9999,
+                            created_at_ms: 1000,
+                            vt_backend: "vt100".into(),
+                            panes: Vec::new(),
+                        })
+                    }
                     ClientReq::Attach { .. } | ClientReq::Detach => DaemonResp::Ok,
                 };
                 if write_control_sync(&mut stream, &resp).is_err() {

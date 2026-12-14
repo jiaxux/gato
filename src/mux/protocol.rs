@@ -10,12 +10,20 @@
 
 use std::collections::HashMap;
 use std::io::{IoSlice, Read, Write};
+use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio_util::codec::LengthDelimitedCodec;
 
-use super::vt_backend::{VtCursor, VtModes};
+use super::vt_backend::{ProgramStatus, ShellPromptPhase, TerminalProgress, VtCursor, VtModes};
+
+/// Current schema version for serialized [`HandoverState`] snapshots.
+pub const HANDOVER_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum raw PTY output bytes buffered per pane during a daemon handover
+/// freeze (4 MiB, matching bounded write/replay budgets).
+pub const HANDOVER_BUFFER_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Control frame tag: UTF-8 JSON-encoded [`ClientReq`] or [`DaemonResp`].
 pub const FRAME_CONTROL: u8 = 0x01;
@@ -86,6 +94,151 @@ pub struct PaneMeta {
     /// agent returned to a shell prompt).
     #[serde(default)]
     pub start_command_protected: bool,
+    /// Live working directory tracked via OSC 7 (or initial spawn working directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Latest structured program status reported via OSC 7501 (Program Status Protocol).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<ProgramStatus>,
+    /// Current shell prompt/command phase tracked via OSC 133 (`A`/`B`/`C`/`D`).
+    #[serde(default)]
+    pub shell_phase: ShellPromptPhase,
+    /// Last command exit code accepted by `OSC 133;D` foreground-process arbitration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_command_exit_code: Option<i32>,
+    /// Active progress indicator reported via OSC 9;4 (cleared on `ProgressState::Hidden`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<TerminalProgress>,
+}
+
+/// Serializable snapshot of a single managed pane captured during daemon handover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverPaneState {
+    /// Full runtime pane metadata (geometry, modes, cursor, OSC 7501/133/7/9;4 state).
+    pub meta: PaneMeta,
+    /// Original launch working directory (or latest OSC 7 CWD).
+    pub working_dir: String,
+    /// Initial explicit command string, if spawned with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Launch environment variables preserved for daemon reload / respawn.
+    #[serde(default)]
+    pub spawn_env: HashMap<String, String>,
+    /// Explicit environment variable removals from the original spawn request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset_env: Vec<String>,
+    /// Whether host desktop env vars were stripped on launch.
+    #[serde(default)]
+    pub exclude_desktop_env: bool,
+    /// Hidden per-session environment entries (`SetEnv` / `GetEnv`).
+    #[serde(default)]
+    pub hidden_env: HashMap<String, String>,
+    /// User-defined pane options (`SetOption` / `GetOption`).
+    #[serde(default)]
+    pub options: HashMap<String, String>,
+    /// Configured scrollback depth in lines.
+    pub scrollback_lines: usize,
+    /// Self-contained VT rehydration escape stream reproducing screen, SGR, and modes.
+    #[serde(default)]
+    pub vt_rehydrate_bytes: Vec<u8>,
+    /// Raw PTY output buffered while frozen for handover (bounded by [`HANDOVER_BUFFER_MAX_BYTES`]).
+    #[serde(default)]
+    pub buffered_output: Vec<u8>,
+}
+
+/// Complete daemon state snapshot produced by `PrepareHandover` to buffer and
+/// preserve PTY metadata, VT rehydration state, and buffered bytes across daemon reloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverState {
+    pub schema_version: u32,
+    pub daemon_pid: u32,
+    pub created_at_ms: i64,
+    pub vt_backend: String,
+    pub panes: Vec<HandoverPaneState>,
+}
+
+impl HandoverState {
+    /// Serialize this handover snapshot to UTF-8 JSON bytes.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).context("serialize mux handover state")
+    }
+
+    /// Deserialize and validate a handover snapshot from JSON bytes.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let state: Self =
+            serde_json::from_slice(bytes).context("deserialize mux handover state")?;
+        if state.schema_version == 0 || state.schema_version > HANDOVER_SCHEMA_VERSION {
+            bail!(
+                "unsupported mux handover schema version {} (expected 1..={})",
+                state.schema_version,
+                HANDOVER_SCHEMA_VERSION
+            );
+        }
+        Ok(state)
+    }
+
+    /// Atomically persist this handover snapshot to `path` with owner-only
+    /// (`0600`) permissions on Unix so preserved environment variables never
+    /// leak to other local users.
+    pub fn write_to_path(&self, path: &Path) -> Result<()> {
+        let bytes = self.to_json_bytes()?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("create handover parent directory {}", parent.display())
+                })?;
+            }
+        }
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("handover"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        {
+            #[cfg(unix)]
+            let mut file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp_path)
+                    .with_context(|| {
+                        format!("open temporary handover file {}", tmp_path.display())
+                    })?
+            };
+            #[cfg(not(unix))]
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .with_context(|| format!("open temporary handover file {}", tmp_path.display()))?;
+            file.write_all(&bytes)
+                .with_context(|| format!("write handover file {}", tmp_path.display()))?;
+            file.sync_all()
+                .with_context(|| format!("fsync handover file {}", tmp_path.display()))?;
+        }
+        std::fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "atomically rename handover file {} -> {}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Read and validate a persisted handover snapshot from `path`.
+    pub fn read_from_path(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("read handover state from {}", path.display()))?;
+        Self::from_json_bytes(&bytes)
+    }
 }
 
 /// Parameters for spawning a new managed PTY session in the daemon.
@@ -191,6 +344,17 @@ pub enum ClientReq {
         want_snapshot: bool,
     },
     Detach,
+    /// Reset wedged TUI modes on a managed pane (`RESET_TERMINAL_SEQ`) without
+    /// killing the underlying process.
+    ResetTerminal {
+        name: String,
+    },
+    /// Freeze/buffer active panes and serialize a [`HandoverState`] snapshot
+    /// (optionally persisting it to `output_path`) ahead of a daemon reload.
+    PrepareHandover {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_path: Option<String>,
+    },
 }
 
 /// Response or asynchronous notification sent from `gato __muxd` to a client.
@@ -250,6 +414,8 @@ pub enum DaemonResp {
         name: String,
         exit_code: Option<i32>,
     },
+    /// Serialized daemon handover state returned in response to [`ClientReq::PrepareHandover`].
+    HandoverPrepared(HandoverState),
 }
 
 /// Build the async [`LengthDelimitedCodec`] matching the sync wire framing.
@@ -620,6 +786,11 @@ mod tests {
                 cursor: VtCursor::default(),
                 history_size: 12,
                 start_command_protected: false,
+                cwd: Some("/tmp".to_string()),
+                program_status: None,
+                shell_phase: ShellPromptPhase::Prompt,
+                last_command_exit_code: Some(0),
+                progress: None,
             }]),
             DaemonResp::Captured {
                 text: "hello\n".to_string(),
@@ -695,5 +866,151 @@ mod tests {
         let truncated = [0u8, 0u8];
         let mut cursor = Cursor::new(truncated.as_slice());
         assert!(read_frame_sync(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn handover_state_roundtrips_json_and_atomic_file_and_rejects_bad_schema() {
+        use super::super::vt_backend::{
+            ProgramBlockedKind, ProgramStatusState, ProgressState, TerminalProgress,
+        };
+
+        let meta = PaneMeta {
+            name: "aoe_agent_1".into(),
+            dead: false,
+            exit_code: None,
+            current_command: "claude".into(),
+            pid: Some(4321),
+            slave_tty: Some("/dev/ttys009".into()),
+            title: "Claude Code".into(),
+            created_at_ms: 1_700_000_000_000,
+            last_activity_secs: 1_700_000_123,
+            cols: 120,
+            rows: 40,
+            attached_clients: 1,
+            modes: VtModes::default(),
+            cursor: VtCursor {
+                row: 4,
+                col: 12,
+                visible: true,
+            },
+            history_size: 42,
+            start_command_protected: false,
+            cwd: Some("/Users/dev/project".into()),
+            program_status: Some(ProgramStatus {
+                state: ProgramStatusState::Blocked,
+                blocked_kind: Some(ProgramBlockedKind::Permission),
+                app: Some("claude".into()),
+                id: Some("turn-1".into()),
+                progress: None,
+                title: Some("Approve bash".into()),
+                msg: Some("Run cargo test?".into()),
+            }),
+            shell_phase: ShellPromptPhase::Executing,
+            last_command_exit_code: Some(0),
+            progress: Some(TerminalProgress {
+                state: ProgressState::Normal,
+                percent: Some(75),
+            }),
+        };
+
+        let state = HandoverState {
+            schema_version: HANDOVER_SCHEMA_VERSION,
+            daemon_pid: 9001,
+            created_at_ms: 1_700_000_999_000,
+            vt_backend: "vt100".into(),
+            panes: vec![HandoverPaneState {
+                meta,
+                working_dir: "/Users/dev/project".into(),
+                command: Some("claude".into()),
+                spawn_env: HashMap::from([("TERM".into(), "xterm-256color".into())]),
+                unset_env: vec!["DISPLAY".into()],
+                exclude_desktop_env: false,
+                hidden_env: HashMap::from([("AOE_INSTANCE_ID".into(), "inst-1".into())]),
+                options: HashMap::from([("@aoe_title".into(), "demo".into())]),
+                scrollback_lines: 2000,
+                vt_rehydrate_bytes: b"\x1b[2J\x1b[Hhello".to_vec(),
+                buffered_output: b" world".to_vec(),
+            }],
+        };
+
+        let bytes = state.to_json_bytes().expect("serialize handover");
+        let decoded = HandoverState::from_json_bytes(&bytes).expect("deserialize handover");
+        assert_eq!(decoded, state);
+
+        // Wire roundtrip for ResetTerminal / PrepareHandover / HandoverPrepared
+        let mut wire = Vec::new();
+        write_control_sync(
+            &mut wire,
+            &ClientReq::ResetTerminal {
+                name: "aoe_agent_1".into(),
+            },
+        )
+        .unwrap();
+        write_control_sync(
+            &mut wire,
+            &ClientReq::PrepareHandover {
+                output_path: Some("/tmp/h.json".into()),
+            },
+        )
+        .unwrap();
+        let mut c = Cursor::new(wire);
+        assert_eq!(
+            read_control_sync::<_, ClientReq>(&mut c).unwrap(),
+            ClientReq::ResetTerminal {
+                name: "aoe_agent_1".into(),
+            }
+        );
+        assert_eq!(
+            read_control_sync::<_, ClientReq>(&mut c).unwrap(),
+            ClientReq::PrepareHandover {
+                output_path: Some("/tmp/h.json".into()),
+            }
+        );
+
+        let mut rwire = Vec::new();
+        write_control_sync(&mut rwire, &DaemonResp::HandoverPrepared(state.clone())).unwrap();
+        let mut rc = Cursor::new(rwire);
+        assert_eq!(
+            read_control_sync::<_, DaemonResp>(&mut rc).unwrap(),
+            DaemonResp::HandoverPrepared(state.clone())
+        );
+
+        // Atomic write/read file roundtrip
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file_path = tmp.path().join("handover.json");
+        state.write_to_path(&file_path).expect("write handover");
+        let loaded = HandoverState::read_from_path(&file_path).expect("read handover");
+        assert_eq!(loaded, state);
+
+        // Future schema version rejected cleanly
+        let mut bad = state;
+        bad.schema_version = HANDOVER_SCHEMA_VERSION + 1;
+        let bad_bytes = bad.to_json_bytes().unwrap();
+        assert!(HandoverState::from_json_bytes(&bad_bytes).is_err());
+
+        // Legacy PaneMeta JSON without new optional OSC fields still deserializes cleanly
+        let legacy_json = r#"{
+            "name":"old",
+            "dead":false,
+            "exit_code":null,
+            "current_command":"zsh",
+            "pid":10,
+            "slave_tty":null,
+            "title":"",
+            "created_at_ms":0,
+            "last_activity_secs":0,
+            "cols":80,
+            "rows":24,
+            "attached_clients":0,
+            "modes":{"alternate_screen":false,"application_cursor":false,"bracketed_paste":false,"mouse_any":false,"mouse_sgr":false,"synchronized_update":false,"cursor_visible":true},
+            "cursor":{"row":0,"col":0,"visible":true},
+            "history_size":0
+        }"#;
+        let legacy: PaneMeta = serde_json::from_str(legacy_json).expect("legacy PaneMeta");
+        assert_eq!(legacy.cwd, None);
+        assert_eq!(legacy.program_status, None);
+        assert_eq!(legacy.shell_phase, ShellPromptPhase::Unknown);
+        assert_eq!(legacy.last_command_exit_code, None);
+        assert_eq!(legacy.progress, None);
     }
 }

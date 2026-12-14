@@ -649,6 +649,41 @@ impl LiveSendWorker {
     pub(super) fn resize(&self, cols: u16, rows: u16) {
         let _ = self.tx.send(WorkerMsg::Resize { cols, rows });
     }
+
+    /// Forward a mouse wheel scroll as `PageUp` (`\x1b[5~`) / `PageDown`
+    /// (`\x1b[6~`) when the active pane is in alternate screen; returns
+    /// `false` on normal scrollback so the caller scrolls main scrollback.
+    #[allow(dead_code)]
+    pub(in crate::tui) fn send_alt_screen_wheel(
+        &self,
+        is_alternate_screen: bool,
+        wheel_up: bool,
+    ) -> bool {
+        let Some(key) = alt_screen_wheel_key(is_alternate_screen, wheel_up) else {
+            return false;
+        };
+        self.send(key);
+        true
+    }
+}
+
+/// Return the raw `PageUp` (`\x1b[5~`) / `PageDown` (`\x1b[6~`) escape bytes
+/// for a mouse wheel scroll event when the active pane is in alternate screen,
+/// or `None` when in the normal scrollback buffer.
+#[allow(dead_code)]
+pub(in crate::tui) fn alt_screen_wheel_bytes(
+    is_alternate_screen: bool,
+    wheel_up: bool,
+) -> Option<&'static [u8]> {
+    crate::mux::attach::alt_screen_scroll_bytes(is_alternate_screen, wheel_up)
+}
+
+/// Build the [`TmuxKey`] to forward for a mouse wheel scroll when the active
+/// pane is in alternate screen (`\x1b[5~` for wheel up, `\x1b[6~` for wheel
+/// down), returning `None` when on normal scrollback.
+#[allow(dead_code)]
+pub(super) fn alt_screen_wheel_key(is_alternate_screen: bool, wheel_up: bool) -> Option<TmuxKey> {
+    alt_screen_wheel_bytes(is_alternate_screen, wheel_up).map(|seq| TmuxKey::HexBytes(seq.to_vec()))
 }
 
 /// Coalescing off-thread dispatcher for passive (non-live) preview resizes.
@@ -1784,6 +1819,15 @@ impl LiveCaptureWorker {
         self.cursor.lock().ok().and_then(|guard| *guard)
     }
 
+    /// `true` when the active previewed pane is currently in the alternate
+    /// screen buffer (`DECSET 47/1047/1049`), so mouse wheel events should
+    /// forward `PageUp`/`PageDown` (`\x1b[5~`/`\x1b[6~`) instead of scrolling
+    /// dead main scrollback.
+    #[allow(dead_code)]
+    pub(in crate::tui) fn is_alternate_screen(&self) -> bool {
+        self.current_cursor().is_some_and(|c| c.alternate_on)
+    }
+
     /// Take the newest OSC 52 clipboard write the displayed pane's agent has
     /// emitted since the last call, if any. Consuming: the render loop drains
     /// this each frame and forwards the text to the host clipboard (#2420).
@@ -1894,10 +1938,18 @@ fn dispatch_via_fork(
         }
         return crate::mux::client::with_pooled_client(|client| match action {
             TmuxAction::Literal(s) => client.send_bytes(tmux_name, s.as_bytes()),
-            TmuxAction::Named(name) => client.send_keys(tmux_name, vec![name.clone()], false, None),
+            TmuxAction::Named(name) => {
+                if let Some(seq) = native_alt_page_seq(name) {
+                    client.send_bytes(tmux_name, seq)
+                } else {
+                    client.send_keys(tmux_name, vec![name.clone()], false, None)
+                }
+            }
             TmuxAction::NamedRepeat { name, count } => {
                 if *count == 0 {
                     Ok(())
+                } else if let Some(seq) = native_alt_page_seq(name) {
+                    client.send_bytes(tmux_name, &seq.repeat(*count))
                 } else {
                     client.send_keys(tmux_name, vec![name.clone(); *count], false, None)
                 }
@@ -1981,6 +2033,16 @@ fn dispatch_via_fork(
         anyhow::bail!("live-send tmux subprocess exited non-zero for {:?}", action);
     }
     Ok(())
+}
+
+/// Fast-path raw byte encoding for `PageUp`/`PageDown` forwarded to native mux
+/// panes (guaranteed `\x1b[5~` / `\x1b[6~` independent of DECCKM).
+fn native_alt_page_seq(name: &str) -> Option<&'static [u8]> {
+    match name {
+        "PageUp" | "PPage" => alt_screen_wheel_bytes(true, true),
+        "PageDown" | "NPage" => alt_screen_wheel_bytes(true, false),
+        _ => None,
+    }
 }
 
 /// Encode a `TmuxAction` to the raw terminal bytes for the persistent-input
@@ -3703,5 +3765,63 @@ mod tests {
         assert_eq!(vt_rearm_backoff(true, 4), std::time::Duration::from_secs(2));
         assert_eq!(vt_rearm_backoff(false, 0), VT_REARM_INTERVAL);
         assert_eq!(vt_rearm_backoff(false, 2), VT_REARM_INTERVAL);
+    }
+
+    #[test]
+    fn smart_alt_screen_scroll_forwards_page_keys_and_skips_normal_screen() {
+        assert_eq!(
+            alt_screen_wheel_bytes(true, true),
+            Some(b"\x1b[5~".as_slice())
+        );
+        assert_eq!(
+            alt_screen_wheel_bytes(true, false),
+            Some(b"\x1b[6~".as_slice())
+        );
+        assert_eq!(alt_screen_wheel_bytes(false, true), None);
+        assert_eq!(alt_screen_wheel_bytes(false, false), None);
+
+        assert_eq!(
+            alt_screen_wheel_key(true, true),
+            Some(TmuxKey::HexBytes(b"\x1b[5~".to_vec()))
+        );
+        assert_eq!(
+            alt_screen_wheel_key(true, false),
+            Some(TmuxKey::HexBytes(b"\x1b[6~".to_vec()))
+        );
+        assert_eq!(alt_screen_wheel_key(false, true), None);
+        assert_eq!(native_alt_page_seq("PageUp"), Some(b"\x1b[5~".as_slice()));
+        assert_eq!(native_alt_page_seq("PageDown"), Some(b"\x1b[6~".as_slice()));
+        assert_eq!(native_alt_page_seq("Up"), None);
+
+        // Coalescing multiple wheel notches folds them into one HexBytes payload.
+        let actions = coalesce(vec![
+            WorkerMsg::Send(alt_screen_wheel_key(true, true).unwrap()),
+            WorkerMsg::Send(alt_screen_wheel_key(true, true).unwrap()),
+            WorkerMsg::Send(alt_screen_wheel_key(true, false).unwrap()),
+        ]);
+        assert_eq!(
+            actions,
+            vec![TmuxAction::HexBytes(b"\x1b[5~\x1b[5~\x1b[6~".to_vec())]
+        );
+
+        // LiveCaptureWorker::is_alternate_screen reflects injected cursor flag.
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let cap = LiveCaptureWorker::spawn(wake);
+        assert!(!cap.is_alternate_screen());
+        cap.set_cursor_for_test(Some(crate::tmux::PaneCursor {
+            x: 0,
+            y: 0,
+            visible: true,
+            pane_height: 24,
+            pane_width: 80,
+            history_size: 0,
+            alternate_on: true,
+            mouse_tracking: false,
+            mouse_sgr: false,
+            mouse_all: false,
+            composite_pane0: None,
+            position_reliable: true,
+        }));
+        assert!(cap.is_alternate_screen());
     }
 }

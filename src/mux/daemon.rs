@@ -34,10 +34,15 @@ use tokio_util::bytes::{Buf, BytesMut};
 use super::ghostty_vt::probe_ghostty_vt_library;
 use super::keys::{encode_tmux_key_or_literal, wrap_bracketed_paste};
 use super::protocol::{
-    decode_control, CaptureFormat, ClientReq, ClientRole, DaemonResp, PaneMeta, SpawnRequest,
-    FRAME_CONTROL, FRAME_RAW, MAX_FRAME_LEN,
+    decode_control, CaptureFormat, ClientReq, ClientRole, DaemonResp, HandoverPaneState,
+    HandoverState, PaneMeta, SpawnRequest, FRAME_CONTROL, FRAME_RAW, HANDOVER_BUFFER_MAX_BYTES,
+    HANDOVER_SCHEMA_VERSION, MAX_FRAME_LEN,
 };
-use super::vt_backend::{active_vt_backend_name, create_vt_backend, VtBackend, VtEngineMode};
+use super::vt_backend::{
+    active_vt_backend_name, create_vt_backend, reset_wedged_terminal, CommandFinishArbiter,
+    CommandFinishDecision, Osc133Event, ProgramStatus, ProgramStatusState, ProgressState,
+    ShellPromptPhase, TerminalProgress, VtBackend, VtEffects, VtEngineMode,
+};
 use super::{
     configured_scrollback_lines, lock_path_for, pid_path_for, socket_path, GATO_MUX_SESSION_ENV,
 };
@@ -148,6 +153,25 @@ struct ManagedPane {
     slave_tty: Mutex<Option<String>>,
     initial_command: Mutex<String>,
     last_command: Mutex<String>,
+    /// Launch working directory remembered for handover serialization.
+    working_dir: Mutex<String>,
+    /// Original explicit command string remembered for handover serialization.
+    raw_command: Mutex<Option<String>>,
+    /// Live working directory updated by OSC 7 (`file://host/path`).
+    cwd: Mutex<Option<String>>,
+    /// Latest structured program status updated by OSC 7501.
+    program_status: Mutex<Option<ProgramStatus>>,
+    /// Current shell prompt/command phase tracked from OSC 133 (`A`/`B`/`C`/`D`).
+    shell_phase: Mutex<ShellPromptPhase>,
+    /// Last command exit code accepted by foreground-arbitrated `OSC 133;D`.
+    last_command_exit_code: Mutex<Option<i32>>,
+    /// Active progress bar state updated by OSC 9;4.
+    progress: Mutex<Option<TerminalProgress>>,
+    /// When `true`, `pty_reader_loop` mirrors raw output chunks into
+    /// `handover_buffer` (up to [`HANDOVER_BUFFER_MAX_BYTES`]) across reload handover.
+    handover_buffering: AtomicBool,
+    /// Bounded raw PTY byte buffer retained while handover is armed.
+    handover_buffer: Mutex<Vec<u8>>,
     start_command_protected: AtomicBool,
     spawn_env: Mutex<HashMap<String, String>>,
     spawn_unset_env: Mutex<Vec<String>>,
@@ -211,6 +235,15 @@ impl ManagedPane {
             slave_tty: Mutex::new(None),
             initial_command: Mutex::new(String::new()),
             last_command: Mutex::new(String::new()),
+            working_dir: Mutex::new(String::new()),
+            raw_command: Mutex::new(None),
+            cwd: Mutex::new(None),
+            program_status: Mutex::new(None),
+            shell_phase: Mutex::new(ShellPromptPhase::Unknown),
+            last_command_exit_code: Mutex::new(None),
+            progress: Mutex::new(None),
+            handover_buffering: AtomicBool::new(false),
+            handover_buffer: Mutex::new(Vec::new()),
             start_command_protected: AtomicBool::new(false),
             spawn_env: Mutex::new(HashMap::new()),
             spawn_unset_env: Mutex::new(Vec::new()),
@@ -356,6 +389,21 @@ impl ManagedPane {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = initial_cmd.clone();
         *self.last_command.lock().unwrap_or_else(|p| p.into_inner()) = initial_cmd;
+        *self.working_dir.lock().unwrap_or_else(|p| p.into_inner()) = working_dir.to_string();
+        *self.raw_command.lock().unwrap_or_else(|p| p.into_inner()) = command.map(str::to_string);
+        *self.cwd.lock().unwrap_or_else(|p| p.into_inner()) = Some(working_dir.to_string());
+        if reset_vt {
+            *self
+                .program_status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+            *self.shell_phase.lock().unwrap_or_else(|p| p.into_inner()) = ShellPromptPhase::Unknown;
+            *self
+                .last_command_exit_code
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+            *self.progress.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
         self.start_command_protected.store(
             command.is_some_and(|c| c.contains(crate::tmux::utils::PANE_ENV_FILE_PREFIX)),
             Ordering::Release,
@@ -913,6 +961,269 @@ impl ManagedPane {
         }
     }
 
+    /// Apply structured protocol side effects (`OSC 7501`, `OSC 133`, `OSC 7`,
+    /// `OSC 9;4`) extracted from a PTY chunk, guarding `OSC 133;D` with
+    /// foreground-process arbitration so nested TUIs never falsely retire active
+    /// agent status.
+    fn apply_protocol_effects(
+        &self,
+        effects: &VtEffects,
+        alternate_screen: bool,
+        foreground_override: Option<&str>,
+    ) {
+        if let Some(ref cwd) = effects.cwd {
+            *self.cwd.lock().unwrap_or_else(|p| p.into_inner()) = Some(cwd.clone());
+        }
+        if let Some(ref status) = effects.program_status {
+            let mut slot = self
+                .program_status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if status.state == ProgramStatusState::Clear {
+                *slot = None;
+            } else {
+                *slot = Some(status.clone());
+            }
+        }
+        if let Some(progress) = effects.progress {
+            let mut slot = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+            if progress.state == ProgressState::Hidden {
+                *slot = None;
+            } else {
+                *slot = Some(progress);
+            }
+        }
+        if !effects.osc133.is_empty() {
+            let mut resolved_fg: Option<String> = foreground_override.map(str::to_string);
+            for &ev in &effects.osc133 {
+                match ev {
+                    Osc133Event::PromptStart => {
+                        if !alternate_screen {
+                            *self.shell_phase.lock().unwrap_or_else(|p| p.into_inner()) =
+                                ShellPromptPhase::Prompt;
+                        }
+                    }
+                    Osc133Event::CommandStart => {
+                        if !alternate_screen {
+                            *self.shell_phase.lock().unwrap_or_else(|p| p.into_inner()) =
+                                ShellPromptPhase::Input;
+                        }
+                    }
+                    Osc133Event::CommandExecuted => {
+                        if !alternate_screen {
+                            *self.shell_phase.lock().unwrap_or_else(|p| p.into_inner()) =
+                                ShellPromptPhase::Executing;
+                        }
+                    }
+                    Osc133Event::CommandFinished { exit_code } => {
+                        if resolved_fg.is_none() {
+                            let live = self.live_current_command();
+                            if !live.is_empty() {
+                                resolved_fg = Some(live);
+                            }
+                        }
+                        let current_status = self
+                            .program_status
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        let decision = CommandFinishArbiter::arbitrate(
+                            exit_code,
+                            resolved_fg.as_deref(),
+                            alternate_screen,
+                            current_status.as_ref(),
+                        );
+                        if let CommandFinishDecision::Accepted {
+                            exit_code,
+                            retire_program_status,
+                        } = decision
+                        {
+                            *self.shell_phase.lock().unwrap_or_else(|p| p.into_inner()) =
+                                ShellPromptPhase::Finished;
+                            *self
+                                .last_command_exit_code
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) = exit_code;
+                            if retire_program_status {
+                                *self
+                                    .program_status
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner()) = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reset wedged TUI modes on this pane without killing the child process,
+    /// broadcasting the reset sequence to all attached clients.
+    fn reset_terminal(&self) {
+        let reset_seq = {
+            let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+            let seq = reset_wedged_terminal(&mut **vt);
+            self.broadcast_raw(&seq);
+            seq
+        };
+        let _ = reset_seq;
+        self.set_sync_update_active(false);
+    }
+
+    /// Append raw bytes into the handover buffer while handover buffering is
+    /// armed, enforcing the bounded [`HANDOVER_BUFFER_MAX_BYTES`] cap (retaining
+    /// the freshest tail if the cap is exceeded).
+    fn append_handover_bytes(&self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut buf = self
+            .handover_buffer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if chunk.len() >= HANDOVER_BUFFER_MAX_BYTES {
+            buf.clear();
+            buf.extend_from_slice(&chunk[chunk.len() - HANDOVER_BUFFER_MAX_BYTES..]);
+            return;
+        }
+        let overflow = buf
+            .len()
+            .saturating_add(chunk.len())
+            .saturating_sub(HANDOVER_BUFFER_MAX_BYTES);
+        if overflow > 0 {
+            buf.drain(..overflow);
+        }
+        buf.extend_from_slice(chunk);
+    }
+
+    /// Enable handover buffering and capture a complete serializable
+    /// [`HandoverPaneState`] snapshot for daemon reload preservation.
+    fn capture_handover_state(&self) -> HandoverPaneState {
+        self.handover_buffering.store(true, Ordering::Release);
+        let meta = self.metadata();
+        let (vt_rehydrate_bytes, buffered_output) = {
+            let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+            let rehydrate = vt.rehydrate_vt();
+            let buffered = std::mem::take(
+                &mut *self
+                    .handover_buffer
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
+            (rehydrate, buffered)
+        };
+        let working_dir = meta.cwd.clone().unwrap_or_else(|| {
+            self.working_dir
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        });
+        let command = self
+            .raw_command
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let spawn_env = self
+            .spawn_env
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let unset_env = self
+            .spawn_unset_env
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let exclude_desktop_env = self.exclude_desktop_env.load(Ordering::Acquire);
+        let hidden_env = self
+            .hidden_env
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let options = self
+            .options
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        HandoverPaneState {
+            meta,
+            working_dir,
+            command,
+            spawn_env,
+            unset_env,
+            exclude_desktop_env,
+            hidden_env,
+            options,
+            scrollback_lines: self.scrollback_lines,
+            vt_rehydrate_bytes,
+            buffered_output,
+        }
+    }
+
+    /// Reconstruct a preserved pane from a serialized [`HandoverPaneState`]
+    /// snapshot (rehydrating its VT grid, buffered output tail, metadata,
+    /// env, and options so a reloaded daemon preserves state seamlessly).
+    fn from_handover_state(
+        saved: HandoverPaneState,
+        vt_mode: VtEngineMode,
+        snapshot_dir: Option<PathBuf>,
+    ) -> Self {
+        let pane = Self::new_shell_state(
+            saved.meta.name.clone(),
+            saved.meta.cols,
+            saved.meta.rows,
+            saved.scrollback_lines.max(100),
+            vt_mode,
+            snapshot_dir,
+        );
+        {
+            let mut vt = pane.vt.lock().unwrap_or_else(|p| p.into_inner());
+            if !saved.vt_rehydrate_bytes.is_empty() {
+                let _ = vt.process(&saved.vt_rehydrate_bytes);
+            }
+            if !saved.buffered_output.is_empty() {
+                let _ = vt.process(&saved.buffered_output);
+            }
+        }
+        *pane.working_dir.lock().unwrap_or_else(|p| p.into_inner()) = saved.working_dir;
+        *pane.raw_command.lock().unwrap_or_else(|p| p.into_inner()) = saved.command;
+        *pane
+            .initial_command
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = saved.meta.current_command.clone();
+        *pane.last_command.lock().unwrap_or_else(|p| p.into_inner()) = saved.meta.current_command;
+        pane.start_command_protected
+            .store(saved.meta.start_command_protected, Ordering::Release);
+        *pane.cwd.lock().unwrap_or_else(|p| p.into_inner()) = saved.meta.cwd;
+        *pane
+            .program_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = saved.meta.program_status;
+        *pane.shell_phase.lock().unwrap_or_else(|p| p.into_inner()) = saved.meta.shell_phase;
+        *pane
+            .last_command_exit_code
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = saved.meta.last_command_exit_code;
+        *pane.progress.lock().unwrap_or_else(|p| p.into_inner()) = saved.meta.progress;
+        *pane.spawn_env.lock().unwrap_or_else(|p| p.into_inner()) = saved.spawn_env;
+        *pane
+            .spawn_unset_env
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = saved.unset_env;
+        pane.exclude_desktop_env
+            .store(saved.exclude_desktop_env, Ordering::Release);
+        *pane.hidden_env.lock().unwrap_or_else(|p| p.into_inner()) = saved.hidden_env;
+        *pane.options.lock().unwrap_or_else(|p| p.into_inner()) = saved.options;
+        *pane.slave_tty.lock().unwrap_or_else(|p| p.into_inner()) = saved.meta.slave_tty;
+        pane.last_activity_secs
+            .store(saved.meta.last_activity_secs, Ordering::Release);
+        // Preserved snapshot panes start marked dead until reattached/respawned
+        // by a live PTY owner, retaining full scrollback & exit metadata.
+        pane.dead.store(true, Ordering::Release);
+        *pane.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = saved.meta.exit_code;
+        pane
+    }
+
     fn metadata(&self) -> PaneMeta {
         let dead = self.dead.load(Ordering::Acquire);
         let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
@@ -924,6 +1235,18 @@ impl ManagedPane {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        let cwd = self.cwd.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let program_status = self
+            .program_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let shell_phase = *self.shell_phase.lock().unwrap_or_else(|p| p.into_inner());
+        let last_command_exit_code = *self
+            .last_command_exit_code
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let progress = *self.progress.lock().unwrap_or_else(|p| p.into_inner());
         let (title, cursor, modes, history_size, cols, rows) = {
             let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
             let (c, r) = vt.size();
@@ -947,6 +1270,11 @@ impl ManagedPane {
             cursor,
             history_size,
             start_command_protected: self.start_command_protected.load(Ordering::Acquire),
+            cwd,
+            program_status,
+            shell_phase,
+            last_command_exit_code,
+            progress,
         }
     }
 
@@ -1154,16 +1482,20 @@ fn pty_reader_loop(
                 pane.last_output_ms.store(now_ms(), Ordering::Release);
                 pane.output_gen.fetch_add(1, Ordering::Release);
 
-                let (effects, sync_active) = {
+                let (effects, sync_active, alt_screen) = {
                     let mut vt = pane.vt.lock().unwrap_or_else(|p| p.into_inner());
                     let effects = vt.process(chunk);
-                    let sync_active = vt.modes().synchronized_update;
+                    let modes = vt.modes();
+                    if pane.handover_buffering.load(Ordering::Acquire) {
+                        pane.append_handover_bytes(chunk);
+                    }
                     // Broadcast raw bytes while holding `vt` (lock order `vt -> subscribers`)
                     // so `attach_subscriber` / `resync_snapshot` never duplicate or drop bytes.
                     pane.broadcast_raw(chunk);
-                    (effects, sync_active)
+                    (effects, modes.synchronized_update, modes.alternate_screen)
                 };
                 pane.set_sync_update_active(sync_active);
+                pane.apply_protocol_effects(&effects, alt_screen, None);
 
                 for reply in effects.write_pty {
                     pane.try_write_pty(reply);
@@ -1347,6 +1679,57 @@ impl DaemonState {
         .await;
     }
 
+    /// Freeze/buffer all managed panes and build a serializable [`HandoverState`]
+    /// snapshot, optionally writing it atomically to `output_path`.
+    fn prepare_handover(&self, output_path: Option<&Path>) -> Result<HandoverState> {
+        let mut entries: Vec<(String, Arc<ManagedPane>)> = {
+            let map = self.panes.read().unwrap_or_else(|p| p.into_inner());
+            map.iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let panes: Vec<HandoverPaneState> = entries
+            .into_iter()
+            .map(|(_, pane)| pane.capture_handover_state())
+            .collect();
+
+        let handover = HandoverState {
+            schema_version: HANDOVER_SCHEMA_VERSION,
+            daemon_pid: std::process::id(),
+            created_at_ms: now_ms(),
+            vt_backend: active_vt_backend_name(self.vt_mode).to_string(),
+            panes,
+        };
+        if let Some(path) = output_path {
+            handover.write_to_path(path)?;
+        }
+        Ok(handover)
+    }
+
+    /// Restore preserved pane metadata and VT snapshots from a serialized
+    /// [`HandoverState`] into this daemon's pane registry (skipping any names
+    /// that already exist). Returns the number of restored panes.
+    fn restore_handover(&self, handover: HandoverState) -> usize {
+        let mut map = self.panes.write().unwrap_or_else(|p| p.into_inner());
+        let mut restored = 0usize;
+        for saved in handover.panes {
+            let name = saved.meta.name.clone();
+            if name.is_empty() || map.contains_key(&name) {
+                continue;
+            }
+            let pane = Arc::new(ManagedPane::from_handover_state(
+                saved,
+                self.vt_mode,
+                self.snapshot_dir.clone(),
+            ));
+            map.insert(name, pane);
+            restored += 1;
+        }
+        restored
+    }
+
     async fn kill_all_panes(&self) {
         let panes: Vec<Arc<ManagedPane>> = {
             let mut map = self.panes.write().unwrap_or_else(|p| p.into_inner());
@@ -1509,16 +1892,63 @@ pub async fn run_daemon_async(socket_override: Option<PathBuf>) -> Result<()> {
         "gato __muxd listening"
     );
 
-    serve_listener_inner(listener, vt_mode, true).await
+    serve_listener_with_handover(
+        listener,
+        vt_mode,
+        true,
+        Some(&handover_path_for(&sock_path)),
+    )
+    .await
 }
 
-async fn serve_listener_inner(
+/// Compute the default handover snapshot file path alongside a mux socket.
+pub fn handover_path_for(socket: &Path) -> PathBuf {
+    let mut os = socket.as_os_str().to_os_string();
+    os.push(".handover.json");
+    PathBuf::from(os)
+}
+
+/// Request a running `gato __muxd` daemon on `socket` to freeze/buffer active
+/// panes and produce a serializable [`HandoverState`] snapshot (optionally
+/// persisted atomically to `output_path`).
+pub fn prepare_handover(socket: &Path, output_path: Option<&Path>) -> Result<HandoverState> {
+    let mut client = super::client::MuxClient::connect_existing(socket)?;
+    let path_str = output_path.map(|p| p.to_string_lossy().into_owned());
+    client.prepare_handover(path_str)
+}
+
+async fn serve_listener_with_handover(
     listener: UnixListener,
     vt_mode: VtEngineMode,
     handle_signals: bool,
+    handover_file: Option<&Path>,
 ) -> Result<()> {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let state = Arc::new(DaemonState::new(vt_mode, shutdown_tx));
+    if let Some(path) = handover_file {
+        if path.exists() {
+            match HandoverState::read_from_path(path) {
+                Ok(handover) => {
+                    let count = state.restore_handover(handover);
+                    tracing::info!(
+                        target: "mux.daemon",
+                        path = %path.display(),
+                        restored_panes = count,
+                        "restored mux handover snapshot"
+                    );
+                    let _ = std::fs::remove_file(path);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "mux.daemon",
+                        path = %path.display(),
+                        error = %e,
+                        "failed to load mux handover snapshot; starting fresh"
+                    );
+                }
+            }
+        }
+    }
     serve_listener_with_state(listener, state, shutdown_rx, handle_signals).await
 }
 
@@ -2183,6 +2613,38 @@ async fn dispatch_rpc(state: &Arc<DaemonState>, req: ClientReq) -> DaemonResp {
             },
         },
         ClientReq::Attach { .. } | ClientReq::Detach => DaemonResp::Ok,
+        ClientReq::ResetTerminal { name } => match state.get_pane(&name) {
+            Some(pane) => {
+                match tokio::task::spawn_blocking(move || {
+                    pane.reset_terminal();
+                })
+                .await
+                {
+                    Ok(()) => DaemonResp::Ok,
+                    Err(e) => DaemonResp::Err {
+                        message: format!("reset_terminal task failed: {e}"),
+                    },
+                }
+            }
+            None => DaemonResp::Err {
+                message: format!("session not found: {name}"),
+            },
+        },
+        ClientReq::PrepareHandover { output_path } => {
+            let st = Arc::clone(state);
+            let path_opt = output_path.map(PathBuf::from);
+            match tokio::task::spawn_blocking(move || st.prepare_handover(path_opt.as_deref()))
+                .await
+            {
+                Ok(Ok(handover)) => DaemonResp::HandoverPrepared(handover),
+                Ok(Err(e)) => DaemonResp::Err {
+                    message: format!("prepare_handover failed: {e}"),
+                },
+                Err(e) => DaemonResp::Err {
+                    message: format!("prepare_handover task failed: {e}"),
+                },
+            }
+        }
     }
 }
 
@@ -3709,5 +4171,171 @@ mod tests {
             0,
             "killed pane must never spawn a child process"
         );
+    }
+
+    #[test]
+    fn managed_pane_tracks_osc_7501_133_arbitration_osc7_osc9_4_and_reset() {
+        use super::super::vt_backend::{ProgramBlockedKind, ProgressState};
+
+        let pane = ManagedPane::new_shell_state(
+            "proto-pane".to_string(),
+            80,
+            24,
+            200,
+            VtEngineMode::Vt100,
+            None,
+        );
+
+        // Feed OSC 7 + OSC 7501 blocked + OSC 9;4 progress + wedged modes.
+        let chunk = b"\x1b]7;file://host/Users/dev/app%20one\x07\
+                      \x1b]7501;state=blocked:kind=question:app=codex:msg=U2hpcCBpdD8=\x1b\\\
+                      \x1b]9;4;1;60\x07\x1b[?1003h\x1b[?2004h";
+        let (effects, alt) = {
+            let mut vt = pane.vt.lock().unwrap();
+            let eff = vt.process(chunk);
+            (eff, vt.modes().alternate_screen)
+        };
+        pane.apply_protocol_effects(&effects, alt, Some("codex"));
+
+        let meta = pane.metadata();
+        assert_eq!(meta.cwd.as_deref(), Some("/Users/dev/app one"));
+        assert_eq!(
+            meta.program_status
+                .as_ref()
+                .map(|s| (s.state, s.blocked_kind, s.msg.as_deref())),
+            Some((
+                ProgramStatusState::Blocked,
+                Some(ProgramBlockedKind::Question),
+                Some("Ship it?")
+            ))
+        );
+        assert_eq!(
+            meta.progress,
+            Some(TerminalProgress {
+                state: ProgressState::Normal,
+                percent: Some(60),
+            })
+        );
+
+        // Nested TUI/agent emitting OSC 133;D while foreground is "codex" MUST NOT retire status.
+        let fake_finish = {
+            let mut vt = pane.vt.lock().unwrap();
+            vt.process(b"\x1b]133;D;0\x07")
+        };
+        pane.apply_protocol_effects(&fake_finish, false, Some("codex"));
+        let meta_after_nested = pane.metadata();
+        assert!(
+            meta_after_nested.program_status.is_some(),
+            "non-shell foreground must not retire active OSC 7501 status"
+        );
+        assert_eq!(meta_after_nested.last_command_exit_code, None);
+
+        // Once interactive shell ("zsh") regains foreground and emits 133;D;0, retire stale status.
+        pane.apply_protocol_effects(&fake_finish, false, Some("zsh"));
+        let meta_after_shell = pane.metadata();
+        assert_eq!(meta_after_shell.program_status, None);
+        assert_eq!(meta_after_shell.shell_phase, ShellPromptPhase::Finished);
+        assert_eq!(meta_after_shell.last_command_exit_code, Some(0));
+
+        // OSC 9;4;0 clears progress.
+        let clear_prog = {
+            let mut vt = pane.vt.lock().unwrap();
+            vt.process(b"\x1b]9;4;0\x07")
+        };
+        pane.apply_protocol_effects(&clear_prog, false, Some("zsh"));
+        assert_eq!(pane.metadata().progress, None);
+
+        // reset_terminal clears wedged mouse/bracketed-paste modes.
+        assert!(pane.metadata().modes.mouse_any);
+        pane.reset_terminal();
+        assert!(!pane.metadata().modes.mouse_any);
+        assert!(!pane.metadata().modes.bracketed_paste);
+    }
+
+    #[tokio::test]
+    async fn prepare_handover_and_restore_preserve_pane_metadata_vt_and_buffered_output() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handover_file = tmp.path().join("mux.sock.handover.json");
+
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let state = Arc::new(DaemonState::new(VtEngineMode::Vt100, shutdown_tx));
+
+        let pane = Arc::new(ManagedPane::new_shell_state(
+            "handover-pane".to_string(),
+            100,
+            30,
+            500,
+            VtEngineMode::Vt100,
+            None,
+        ));
+        {
+            let mut vt = pane.vt.lock().unwrap();
+            let eff = vt.process(
+                b"\x1b]0;build-pane\x07\x1b]7;file://local/workspace/gato\x07hello before handover\r\n",
+            );
+            drop(vt);
+            pane.apply_protocol_effects(&eff, false, Some("zsh"));
+        }
+        pane.hidden_env
+            .lock()
+            .unwrap()
+            .insert("AOE_INSTANCE_ID".into(), "sess-42".into());
+        pane.options
+            .lock()
+            .unwrap()
+            .insert("@aoe_title".into(), "Gato Build".into());
+        pane.append_handover_bytes(b"buffered tail line");
+
+        state
+            .panes
+            .write()
+            .unwrap()
+            .insert("handover-pane".to_string(), Arc::clone(&pane));
+
+        let resp = dispatch_rpc(
+            &state,
+            ClientReq::PrepareHandover {
+                output_path: Some(handover_file.to_string_lossy().into_owned()),
+            },
+        )
+        .await;
+        let handover = match resp {
+            DaemonResp::HandoverPrepared(h) => h,
+            other => panic!("expected HandoverPrepared, got {other:?}"),
+        };
+        assert_eq!(handover.schema_version, HANDOVER_SCHEMA_VERSION);
+        assert_eq!(handover.panes.len(), 1);
+        assert_eq!(handover.panes[0].meta.name, "handover-pane");
+        assert_eq!(
+            handover.panes[0].meta.cwd.as_deref(),
+            Some("/workspace/gato")
+        );
+        assert_eq!(handover.panes[0].buffered_output, b"buffered tail line");
+        assert!(handover_file.exists());
+
+        // Reload into a brand-new DaemonState from disk and verify full preservation.
+        let loaded = HandoverState::read_from_path(&handover_file).expect("read handover file");
+        let (tx2, _rx2) = oneshot::channel();
+        let reloaded = DaemonState::new(VtEngineMode::Vt100, tx2);
+        assert_eq!(reloaded.restore_handover(loaded), 1);
+
+        let restored = reloaded.get_pane("handover-pane").expect("restored pane");
+        let meta = restored.metadata();
+        assert_eq!(meta.cols, 100);
+        assert_eq!(meta.rows, 30);
+        assert_eq!(meta.title, "build-pane");
+        assert_eq!(meta.cwd.as_deref(), Some("/workspace/gato"));
+        assert_eq!(
+            restored
+                .options
+                .lock()
+                .unwrap()
+                .get("@aoe_title")
+                .map(String::as_str),
+            Some("Gato Build")
+        );
+        let plain = restored.vt.lock().unwrap().render_plain(None);
+        assert!(plain.contains("hello before handover"), "plain={plain:?}");
+        assert!(plain.contains("buffered tail line"), "plain={plain:?}");
     }
 }

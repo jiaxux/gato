@@ -143,6 +143,90 @@ pub(crate) const fn select_terminal_new_abi_is_v1(build_info_major: Option<usize
     matches!(build_info_major, Some(major) if major >= 1)
 }
 
+/// Coarse classification of terminal query replies so `GhosttyVtBackend` does
+/// not duplicate DSR/DA/DECRPM replies emitted by `libghostty-vt` while still
+/// keeping custom replies (such as OSC 7501 or theme-matched OSC 10/11/12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyKind {
+    DsrOk,
+    Cpr,
+    DecXcpr,
+    Da1,
+    Da2,
+    Decrpm,
+    Xtwinops,
+    KittyKeyboard,
+    Osc10,
+    Osc11,
+    Osc12,
+    Osc7501,
+    Xtgettcap,
+    Other,
+}
+
+fn classify_reply(reply: &[u8]) -> ReplyKind {
+    if reply == b"\x1b[0n" {
+        ReplyKind::DsrOk
+    } else if reply.starts_with(b"\x1b[?") && reply.ends_with(b"R") {
+        ReplyKind::DecXcpr
+    } else if reply.starts_with(b"\x1b[") && reply.ends_with(b"R") {
+        ReplyKind::Cpr
+    } else if reply.starts_with(b"\x1b[?") && reply.ends_with(b"c") {
+        ReplyKind::Da1
+    } else if reply.starts_with(b"\x1b[>") && reply.ends_with(b"c") {
+        ReplyKind::Da2
+    } else if reply.starts_with(b"\x1b[") && reply.ends_with(b"$y") {
+        ReplyKind::Decrpm
+    } else if reply.starts_with(b"\x1b[8;") && reply.ends_with(b"t") {
+        ReplyKind::Xtwinops
+    } else if reply.starts_with(b"\x1b[?") && reply.ends_with(b"u") {
+        ReplyKind::KittyKeyboard
+    } else if reply.starts_with(b"\x1b]10;") {
+        ReplyKind::Osc10
+    } else if reply.starts_with(b"\x1b]11;") {
+        ReplyKind::Osc11
+    } else if reply.starts_with(b"\x1b]12;") {
+        ReplyKind::Osc12
+    } else if reply.starts_with(b"\x1b]7501;") {
+        ReplyKind::Osc7501
+    } else if reply.starts_with(b"\x1bP1+r") || reply.starts_with(b"\x1bP0+r") {
+        ReplyKind::Xtgettcap
+    } else {
+        ReplyKind::Other
+    }
+}
+
+fn decrpm_mode_key(reply: &[u8]) -> Option<&[u8]> {
+    let body = reply.strip_prefix(b"\x1b[")?.strip_suffix(b"$y")?;
+    let semi = body.iter().position(|&b| b == b';')?;
+    Some(&body[..semi])
+}
+
+fn xtgettcap_cap_key(reply: &[u8]) -> Option<&[u8]> {
+    let body = reply
+        .strip_prefix(b"\x1bP1+r")
+        .or_else(|| reply.strip_prefix(b"\x1bP0+r"))?
+        .strip_suffix(b"\x1b\\")?;
+    let end = body.iter().position(|&b| b == b'=').unwrap_or(body.len());
+    Some(&body[..end])
+}
+
+pub(crate) fn reply_kind_already_present(existing: &[Vec<u8>], candidate: &[u8]) -> bool {
+    let kind = classify_reply(candidate);
+    match kind {
+        ReplyKind::Other => existing.iter().any(|e| e == candidate),
+        ReplyKind::Decrpm => {
+            let key = decrpm_mode_key(candidate);
+            existing.iter().any(|e| decrpm_mode_key(e) == key)
+        }
+        ReplyKind::Xtgettcap => {
+            let key = xtgettcap_cap_key(candidate);
+            existing.iter().any(|e| xtgettcap_cap_key(e) == key)
+        }
+        _ => existing.iter().any(|e| classify_reply(e) == kind),
+    }
+}
+
 #[cfg(unix)]
 mod unix_ffi {
     use super::*;
@@ -830,9 +914,17 @@ mod unix_ffi {
 
             let mut effects = self.shadow.process(bytes);
             // Prefer libghostty-vt's own `WRITE_PTY` responses when it emitted any
-            // (avoid sending duplicate DSR/DA replies to the PTY).
+            // (avoid sending duplicate DSR/DA replies to the PTY), while preserving
+            // protocol replies that libghostty-vt does not synthesize (e.g. OSC 7501
+            // capability replies, theme-matched OSC 10/11/12, DECRQM, XTGETTCAP).
             if !ghostty_writes.is_empty() {
-                effects.write_pty = ghostty_writes;
+                let mut merged = ghostty_writes;
+                for reply in effects.write_pty {
+                    if !reply_kind_already_present(&merged, &reply) {
+                        merged.push(reply);
+                    }
+                }
+                effects.write_pty = merged;
             }
             effects
         }
@@ -1048,5 +1140,35 @@ mod tests {
         assert!(!select_terminal_new_abi_is_v1(Some(0)));
         assert!(select_terminal_new_abi_is_v1(Some(1)));
         assert!(select_terminal_new_abi_is_v1(Some(2)));
+    }
+
+    #[test]
+    fn reply_dedup_preserves_osc7501_and_distinct_decrqm_and_xtgettcap() {
+        let existing = vec![
+            b"\x1b[?62;22c".to_vec(),
+            b"\x1b[?2026;1$y".to_vec(),
+            b"\x1bP1+r544e=787465726d\x1b\\".to_vec(),
+        ];
+        // Duplicate DA1 / same DECRQM mode / same XTGETTCAP cap are skipped.
+        assert!(reply_kind_already_present(&existing, b"\x1b[?62;22c"));
+        assert!(reply_kind_already_present(&existing, b"\x1b[?2026;2$y"));
+        assert!(reply_kind_already_present(
+            &existing,
+            b"\x1bP1+r544e=67686f73747479\x1b\\"
+        ));
+        // Distinct DECRQM mode, distinct XTGETTCAP cap, OSC 7501, and theme OSC 11 are preserved.
+        assert!(!reply_kind_already_present(&existing, b"\x1b[?2004;2$y"));
+        assert!(!reply_kind_already_present(
+            &existing,
+            b"\x1bP1+r524742=382f382f38\x1b\\"
+        ));
+        assert!(!reply_kind_already_present(
+            &existing,
+            crate::mux::vt_backend::OSC_7501_CAPABILITY_REPLY
+        ));
+        assert!(!reply_kind_already_present(
+            &existing,
+            b"\x1b]11;rgb:1f1f/1f1f/2828\x1b\\"
+        ));
     }
 }
