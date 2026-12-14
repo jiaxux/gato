@@ -30,9 +30,13 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use crate::bridge::DaemonEndpoint;
 use crate::models::{
-    GatoSession, RemoteMachineConfig, RemoteMachineStatus, SessionOutputResponse, SessionsEnvelope,
+    ForwardedPortInfo, GatoSession, RemoteMachineConfig, RemoteMachineStatus,
+    SessionOutputResponse, SessionsEnvelope, StagedFileResult,
 };
 use crate::session_snapshots::DESKTOP_STATE_DIR;
+use crate::uploads::{
+    infer_mime_and_is_image, sanitize_upload_filename, MAX_UPLOAD_FILE_BYTES, UPLOADS_DIR_NAME,
+};
 
 pub const REMOTE_MACHINES_FILENAME: &str = "remote-machines.json";
 pub const REMOTE_SESSION_ID_PREFIX: &str = "remote::";
@@ -1257,6 +1261,38 @@ impl Drop for MachineRuntime {
 
 type TranscriptInflightMap = HashMap<(String, String), Arc<AsyncMutex<()>>>;
 
+struct PortForwardEntry {
+    local_port: u16,
+    child: Option<Child>,
+}
+
+impl PortForwardEntry {
+    fn is_alive(&mut self) -> bool {
+        let Some(ref mut ch) = self.child else {
+            return false;
+        };
+        match ch.try_wait() {
+            Ok(None) => true,
+            _ => {
+                self.child = None;
+                false
+            }
+        }
+    }
+
+    fn take_child(&mut self) -> Option<Child> {
+        self.child.take()
+    }
+}
+
+impl Drop for PortForwardEntry {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            kill_child_sync(child);
+        }
+    }
+}
+
 pub struct RemoteMachineManager {
     app_dir: PathBuf,
     client: Client,
@@ -1271,6 +1307,8 @@ pub struct RemoteMachineManager {
     group_labels: Mutex<HashMap<String, String>>,
     /// Per-`(host, remote_id)` singleflight locks preventing overlapping SSH transcript probes.
     transcript_inflight: Mutex<TranscriptInflightMap>,
+    /// Dynamic SSH local port forwards keyed by `(host, remote_port)` for remote preview tunneling.
+    port_forwards: RwLock<HashMap<(String, u16), PortForwardEntry>>,
 }
 
 impl RemoteMachineManager {
@@ -1304,6 +1342,7 @@ impl RemoteMachineManager {
             sync_cache: Mutex::new(HashMap::new()),
             group_labels: Mutex::new(labels),
             transcript_inflight: Mutex::new(HashMap::new()),
+            port_forwards: RwLock::new(HashMap::new()),
         }
     }
 
@@ -1701,6 +1740,7 @@ impl RemoteMachineManager {
             (rt.to_status(), old)
         };
         self.clear_transcript_locks_for_host(host);
+        self.teardown_port_forwards_for_host(host).await;
         if let Some(c) = old_tunnel {
             let _ = tokio::task::spawn_blocking(move || kill_child_sync(c)).await;
         }
@@ -1722,6 +1762,7 @@ impl RemoteMachineManager {
             old
         };
         self.clear_transcript_locks_for_host(host);
+        self.teardown_port_forwards_for_host(host).await;
         if let Some(c) = old_tunnel {
             let _ = tokio::task::spawn_blocking(move || kill_child_sync(c)).await;
         }
@@ -2323,6 +2364,21 @@ impl RemoteMachineManager {
             drain_map(&mut map, &mut tunnels, &mut hosts);
         }
 
+        if let Ok(mut pf) = self.port_forwards.try_write() {
+            for (_, mut entry) in pf.drain() {
+                if let Some(child) = entry.take_child() {
+                    tunnels.push(child);
+                }
+            }
+        } else if tokio::runtime::Handle::try_current().is_err() {
+            let mut pf = self.port_forwards.blocking_write();
+            for (_, mut entry) in pf.drain() {
+                if let Some(child) = entry.take_child() {
+                    tunnels.push(child);
+                }
+            }
+        }
+
         for child in tunnels {
             kill_child_sync(child);
         }
@@ -2331,6 +2387,240 @@ impl RemoteMachineManager {
                 close_ssh_control_master_sync(&dest, port);
             }
         }
+    }
+
+    async fn teardown_port_forwards_for_host(&self, host: &str) {
+        let mut children = Vec::new();
+        {
+            let mut pf = self.port_forwards.write().await;
+            let keys: Vec<(String, u16)> = pf.keys().filter(|(h, _)| h == host).cloned().collect();
+            for key in keys {
+                if let Some(mut entry) = pf.remove(&key) {
+                    if let Some(ch) = entry.take_child() {
+                        children.push(ch);
+                    }
+                }
+            }
+        }
+        for ch in children {
+            kill_child_bg(ch);
+        }
+    }
+
+    /// Dynamically forward `127.0.0.1:<local_port> -> 127.0.0.1:<remote_port>` over SSH
+    /// for a remote machine, reusing an existing live tunnel if `(host, remote_port)` is
+    /// already forwarded.
+    pub async fn forward_remote_port(
+        &self,
+        raw_host: &str,
+        remote_port: u16,
+    ) -> Result<ForwardedPortInfo> {
+        if remote_port == 0 {
+            bail!("remote_port must be between 1 and 65535");
+        }
+        let host = raw_host.trim().to_string();
+        let (dest, ssh_port) = parse_ssh_destination(&host)?;
+        let key = (host.clone(), remote_port);
+
+        // Fast path: reuse existing live port-forward tunnel.
+        {
+            let mut pf = self.port_forwards.write().await;
+            if let Some(entry) = pf.get_mut(&key) {
+                if entry.is_alive() {
+                    let local_port = entry.local_port;
+                    return Ok(ForwardedPortInfo {
+                        local_port,
+                        url: format!("http://127.0.0.1:{local_port}"),
+                    });
+                }
+                pf.remove(&key);
+            }
+        }
+
+        let local_port = reserve_ephemeral_loopback_port()?;
+        let guard =
+            spawn_and_verify_tcp_port_forward(&dest, ssh_port, local_port, remote_port).await?;
+
+        let (chosen_port, extra_child) = {
+            let mut pf = self.port_forwards.write().await;
+            if let Some(existing) = pf.get_mut(&key) {
+                if existing.is_alive() {
+                    (existing.local_port, Some(guard.disarm()))
+                } else {
+                    pf.insert(
+                        key,
+                        PortForwardEntry {
+                            local_port,
+                            child: Some(guard.disarm()),
+                        },
+                    );
+                    (local_port, None)
+                }
+            } else {
+                pf.insert(
+                    key,
+                    PortForwardEntry {
+                        local_port,
+                        child: Some(guard.disarm()),
+                    },
+                );
+                (local_port, None)
+            }
+        };
+        if let Some(extra) = extra_child {
+            kill_child_bg(extra);
+        }
+
+        Ok(ForwardedPortInfo {
+            local_port: chosen_port,
+            url: format!("http://127.0.0.1:{chosen_port}"),
+        })
+    }
+
+    /// Fallback upload for synced remote sessions when the remote daemon doesn't
+    /// expose `POST /api/sessions/{id}/upload-file` (or when connected in CLI mode).
+    ///
+    /// Creates `<remote_project_path>/.aoe-uploads/` + updates `.git/info/exclude`,
+    /// transfers bytes via `scp` (falling back to `ssh` stdin stream if `scp` fails),
+    /// and returns a `StagedFileResult` referencing the remote path.
+    pub async fn ssh_upload_file_to_remote(
+        &self,
+        raw_host: &str,
+        remote_project_path: &str,
+        filename: &str,
+        mime_hint: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<StagedFileResult> {
+        if bytes.is_empty() {
+            bail!("Cannot upload an empty file");
+        }
+        if bytes.len() as u64 > MAX_UPLOAD_FILE_BYTES {
+            bail!(
+                "File '{}' exceeds the {} MiB upload limit",
+                filename,
+                MAX_UPLOAD_FILE_BYTES / (1024 * 1024)
+            );
+        }
+
+        let host = raw_host.trim();
+        let (dest, ssh_port) = parse_ssh_destination(host)?;
+        let sanitized = sanitize_upload_filename(filename);
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let final_name = format!("{ts_ms}-{seq}-{sanitized}");
+        let relative_path = format!("{UPLOADS_DIR_NAME}/{final_name}");
+
+        let prep_cmd = build_remote_prepare_uploads_command(remote_project_path);
+        let prep_out = run_remote_ssh_command(
+            &dest,
+            ssh_port,
+            &prep_cmd,
+            None,
+            REMOTE_CLI_CMD_TIMEOUT,
+            64 * 1024,
+        )
+        .await
+        .with_context(|| format!("Failed to prepare remote uploads dir on '{host}'"))?;
+
+        let remote_uploads_dir = parse_remote_upload_dir_output(&prep_out).ok_or_else(|| {
+            anyhow!("Could not resolve remote .aoe-uploads directory on '{host}'")
+        })?;
+        let remote_dest_path = format!("{remote_uploads_dir}/{final_name}");
+
+        // Prefer `scp` (reusing SSH ControlMaster socket when available) with a clean
+        // `ssh` stdin fallback if `scp` is unavailable or rejects the destination syntax.
+        let scp_res = scp_bytes_to_remote(&dest, ssh_port, &remote_dest_path, bytes).await;
+        if let Err(scp_err) = scp_res {
+            tracing::debug!(
+                host = %host,
+                error = %scp_err,
+                "scp upload fallback failed; streaming bytes over ssh stdin"
+            );
+            let write_cmd = wrap_posix_sh(&format!("cat > {}", shell_quote(&remote_dest_path)));
+            run_remote_ssh_command(
+                &dest,
+                ssh_port,
+                &write_cmd,
+                Some(bytes),
+                Duration::from_secs(60),
+                4096,
+            )
+            .await
+            .with_context(|| format!("Failed to upload '{sanitized}' to '{host}' via SSH"))?;
+        }
+
+        let head = &bytes[..bytes.len().min(32)];
+        let (mime, is_image) = infer_mime_and_is_image(&sanitized, mime_hint, Some(head));
+
+        Ok(StagedFileResult {
+            path: remote_dest_path,
+            relative_path,
+            name: sanitized,
+            size: bytes.len() as u64,
+            mime,
+            is_image,
+        })
+    }
+
+    /// SSH CLI fallback: run `gato add --fork-from <id>` on a remote host.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cli_fork_session(
+        &self,
+        raw_host: &str,
+        remote_id: &str,
+        profile: Option<&str>,
+        project_path: &str,
+        title: Option<&str>,
+        group: &str,
+        yolo: bool,
+    ) -> Result<()> {
+        if !is_safe_remote_session_id(remote_id) {
+            bail!("Invalid remote session ID '{remote_id}'");
+        }
+        let host = raw_host.trim();
+        let (dest, ssh_port) = parse_ssh_destination(host)?;
+        let remote_bin = self.get_remote_bin_for_host(host).await;
+        let bin = clean_remote_bin(remote_bin.as_deref());
+        let mut cmd = format!("{REMOTE_PATH_EXPORT}; {}", shell_quote(bin));
+        if let Some(p) = clean_remote_profile(profile) {
+            cmd.push_str(" -p ");
+            cmd.push_str(&shell_quote(p));
+        }
+        cmd.push_str(" add ");
+        let trimmed_path = project_path.trim();
+        cmd.push_str(&shell_quote(if trimmed_path.is_empty() {
+            "."
+        } else {
+            trimmed_path
+        }));
+        cmd.push_str(" --fork-from ");
+        cmd.push_str(&shell_quote(remote_id));
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.push_str(" -t ");
+            cmd.push_str(&shell_quote(t));
+        }
+        if !group.trim().is_empty() {
+            cmd.push_str(" -g ");
+            cmd.push_str(&shell_quote(group.trim()));
+        }
+        if yolo {
+            cmd.push_str(" --yolo");
+        }
+        let wrapped = wrap_posix_sh(&cmd);
+        run_remote_ssh_command(
+            &dest,
+            ssh_port,
+            &wrapped,
+            None,
+            Duration::from_secs(30),
+            DEFAULT_SSH_STDOUT_CAP,
+        )
+        .await
+        .with_context(|| format!("Failed to fork remote session '{remote_id}' on '{host}'"))?;
+        Ok(())
     }
 }
 
@@ -2763,6 +3053,198 @@ async fn spawn_and_verify_ssh_tunnel(
     }
 
     bail!("Timed out waiting for SSH tunnel to '{dest}' (127.0.0.1:{local_port} -> :{remote_port})")
+}
+
+async fn spawn_and_verify_tcp_port_forward(
+    dest: &str,
+    ssh_port: Option<u16>,
+    local_port: u16,
+    remote_port: u16,
+) -> Result<TunnelChildGuard> {
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-N",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+    ]);
+    if let Some(p) = ssh_port {
+        cmd.arg("-p").arg(p.to_string());
+    }
+    cmd.arg("-L")
+        .arg(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"))
+        .arg("--")
+        .arg(dest);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+
+    let child = cmd.spawn().with_context(|| {
+        format!("failed to start SSH port forward to '{dest}' (remote port {remote_port})")
+    })?;
+    let mut guard = TunnelChildGuard::new(child);
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if let Some(ch) = guard.child_mut() {
+            if let Ok(Some(exit)) = ch.try_wait() {
+                bail!("SSH port forward to '{dest}:{remote_port}' exited unexpectedly ({exit})");
+            }
+        }
+        if let Ok(stream) = tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::net::TcpStream::connect(("127.0.0.1", local_port)),
+        )
+        .await
+        {
+            if stream.is_ok() {
+                return Ok(guard);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    bail!(
+        "Timed out waiting for SSH port forward to '{dest}' (127.0.0.1:{local_port} -> 127.0.0.1:{remote_port})"
+    )
+}
+
+fn build_remote_prepare_uploads_command(project_path: &str) -> String {
+    let trimmed = project_path.trim();
+    let dir_expr = if trimmed.is_empty() || trimmed == "~" {
+        "\"$HOME\"".to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        format!("\"$HOME/\"{}", shell_quote(rest))
+    } else {
+        shell_quote(trimmed)
+    };
+    let script = format!(
+        "PROJ={dir_expr}; \
+         if [ ! -d \"$PROJ\" ]; then PROJ=\"$HOME\"; fi; \
+         PROJ=\"$(cd \"$PROJ\" && pwd -P)\"; \
+         UP=\"$PROJ/{UPLOADS_DIR_NAME}\"; \
+         mkdir -p \"$UP\"; \
+         if [ -d \"$PROJ/.git\" ]; then \
+           mkdir -p \"$PROJ/.git/info\"; \
+           grep -qxF '{UPLOADS_DIR_NAME}/' \"$PROJ/.git/info/exclude\" 2>/dev/null || printf '%s\\n' '{UPLOADS_DIR_NAME}/' >> \"$PROJ/.git/info/exclude\"; \
+         elif [ -f \"$PROJ/.git\" ]; then \
+           GD=\"$(sed -n 's/^gitdir:[[:space:]]*//p' \"$PROJ/.git\" | head -n1)\"; \
+           if [ -n \"$GD\" ]; then \
+             case \"$GD\" in /*) ;; *) GD=\"$PROJ/$GD\" ;; esac; \
+             if [ -f \"$GD/commondir\" ]; then \
+               CD=\"$(cat \"$GD/commondir\")\"; \
+               case \"$CD\" in /*) GD=\"$CD\" ;; *) GD=\"$GD/$CD\" ;; esac; \
+             fi; \
+             if [ -d \"$GD\" ]; then \
+               mkdir -p \"$GD/info\"; \
+               grep -qxF '{UPLOADS_DIR_NAME}/' \"$GD/info/exclude\" 2>/dev/null || printf '%s\\n' '{UPLOADS_DIR_NAME}/' >> \"$GD/info/exclude\"; \
+             fi; \
+           fi; \
+         fi; \
+         printf 'GATO_UPLOAD_DIR\\t%s\\n' \"$UP\""
+    );
+    wrap_posix_sh(&script)
+}
+
+fn parse_remote_upload_dir_output(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix("GATO_UPLOAD_DIR\t") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn scp_bytes_to_remote(
+    dest: &str,
+    ssh_port: Option<u16>,
+    remote_dest_path: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!("gato-scp-{}-{seq}.tmp", std::process::id()));
+    let tmp_path_write = tmp_path.clone();
+    let bytes_owned = bytes.to_vec();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path_write)?;
+        f.write_all(&bytes_owned)?;
+        Ok(())
+    })
+    .await
+    .context("scp temp file task failed")??;
+
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = RemoveOnDrop(tmp_path.clone());
+
+    let mut args: Vec<String> = vec![
+        "-q".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=8".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+    ];
+    if let Some(cp) = ssh_control_path() {
+        args.extend([
+            "-o".into(),
+            "ControlMaster=auto".into(),
+            "-o".into(),
+            format!("ControlPath={cp}"),
+            "-o".into(),
+            "ControlPersist=120".into(),
+        ]);
+    }
+    if let Some(p) = ssh_port {
+        args.push("-P".into());
+        args.push(p.to_string());
+    }
+    args.push("--".into());
+    args.push(tmp_path.to_string_lossy().into_owned());
+    args.push(format!("{dest}:{}", shell_quote(remote_dest_path)));
+
+    let cap = run_tokio_command_bounded("scp", &args, None, Duration::from_secs(60), 4096).await?;
+    if !cap.status.success() {
+        let stderr = String::from_utf8_lossy(&cap.stderr).trim().to_string();
+        bail!(
+            "scp failed: {}",
+            if stderr.is_empty() {
+                format!("exit {}", cap.status)
+            } else {
+                stderr
+            }
+        );
+    }
+    Ok(())
 }
 
 enum DaemonFetchError {
@@ -3475,5 +3957,60 @@ mod tests {
         assert!(meta.file_type().is_dir());
         assert_eq!(meta.uid(), unsafe { libc::geteuid() });
         assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[tokio::test]
+    async fn forward_remote_port_rejects_invalid_inputs_and_reuses_live_tunnel() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = RemoteMachineManager::new(tmp.path().to_path_buf());
+
+        assert!(mgr.forward_remote_port("gpu-box", 0).await.is_err());
+        assert!(mgr
+            .forward_remote_port("-oProxyCommand=bad", 3000)
+            .await
+            .is_err());
+        assert!(mgr.forward_remote_port("   ", 3000).await.is_err());
+
+        // Seed a live dummy child process and verify reuse returns exact local_port & url.
+        #[cfg(unix)]
+        {
+            let child = Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sleep");
+            {
+                let mut pf = mgr.port_forwards.write().await;
+                pf.insert(
+                    ("gpu-box".to_string(), 5173),
+                    PortForwardEntry {
+                        local_port: 49152,
+                        child: Some(child),
+                    },
+                );
+            }
+            let info = mgr
+                .forward_remote_port("gpu-box", 5173)
+                .await
+                .expect("should reuse existing tunnel");
+            assert_eq!(info.local_port, 49152);
+            assert_eq!(info.url, "http://127.0.0.1:49152");
+
+            // Teardown cleans up the dummy process cleanly.
+            mgr.teardown_port_forwards_for_host("gpu-box").await;
+            assert!(mgr.port_forwards.read().await.is_empty());
+        }
+    }
+
+    #[test]
+    fn parses_remote_upload_dir_sentinel_ignoring_motd() {
+        let out = "Welcome to Ubuntu\nGATO_UPLOAD_DIR\t/home/dev/repo/.aoe-uploads\n";
+        assert_eq!(
+            parse_remote_upload_dir_output(out).as_deref(),
+            Some("/home/dev/repo/.aoe-uploads")
+        );
+        assert!(parse_remote_upload_dir_output("no sentinel").is_none());
     }
 }

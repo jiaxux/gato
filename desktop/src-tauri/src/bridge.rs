@@ -7,10 +7,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -19,19 +22,25 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use crate::config_reader;
 use crate::env_path;
 use crate::models::{
-    AcpPromptImage, AgentInfo, BroadcastRecipientResult, ChatKind, ChatMessage,
-    ChatMessagesResponse, ChatPeerSummary, ChatPeersResponse, CreateSessionPayload,
-    DeleteSessionOptions, DeliveryOutcome, DiffFileContent, DiffFilesResponse, GatoConfigSnapshot,
-    GatoSession, InstructChatPayload, InstructChatResponse, ProfileInfo, SendChatPayload,
-    SendChatResponse, SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse,
-    SessionsEnvelope, WorkspaceRepoSummary,
+    AcpPromptImage, AgentInfo, BroadcastRecipientResult, CaffeinateStatus, ChatKind, ChatMessage,
+    ChatMessagesResponse, ChatPeerSummary, ChatPeersResponse, CreateCheckpointResponse,
+    CreateSessionPayload, DeleteSessionOptions, DeliveryOutcome, DiffFileContent,
+    DiffFilesResponse, EnqueuePromptResponse, GatoConfigSnapshot, GatoSession, GitCommitResponse,
+    GitConflictsResponse, GitCreatePrResponse, GitFailedCheckLogsResponse, GitMergePrResponse,
+    GitPrChecksResponse, GitPushResponse, InstructChatPayload, InstructChatResponse,
+    NotificationSoundsResponse, OkResponse, PasteImageResponse, ProfileInfo, PromptQueueItem,
+    PromptQueueResponse, RestoreCheckpointResponse, SendChatPayload, SendChatResponse,
+    SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse, SessionUsageResponse,
+    SessionsEnvelope, StagedFileResult, WorkspaceCheckpointsResponse, WorkspaceRepoSummary,
 };
 use crate::mux_native::PaneStatusMeta;
 use crate::pty_pool::{CONTAINER_TERMINAL_PREFIX, SESSION_PREFIX, TERMINAL_PREFIX, TOOL_PREFIX};
 use crate::remote_machines::{
-    parse_remote_session_id, rewrite_remote_session_api_path, tag_remote_session_with_group,
-    RemoteMachineManager, RemoteTranscriptResult,
+    format_unix_secs_iso8601, parse_remote_session_id, rewrite_remote_session_api_path,
+    tag_remote_session_with_group, RemoteMachineManager, RemoteTranscriptResult,
 };
+use crate::uploads;
+use crate::workspace_ops::{self, DesktopCaffeinate};
 
 const DEFAULT_DAEMON_PORT: u16 = 8080;
 const LOOPBACK_PING_TIMEOUT: Duration = Duration::from_millis(450);
@@ -57,6 +66,8 @@ pub struct GatoBridge {
     daemon_start_lock: AsyncMutex<()>,
     last_spawn_failure: RwLock<Option<(Instant, String)>>,
     remote_machines: Option<Arc<RemoteMachineManager>>,
+    local_prompt_queues: RwLock<HashMap<String, Vec<PromptQueueItem>>>,
+    queue_seq: AtomicU64,
 }
 
 impl GatoBridge {
@@ -86,6 +97,8 @@ impl GatoBridge {
             daemon_start_lock: AsyncMutex::new(()),
             last_spawn_failure: RwLock::new(None),
             remote_machines,
+            local_prompt_queues: RwLock::new(HashMap::new()),
+            queue_seq: AtomicU64::new(1),
         }
     }
 
@@ -856,17 +869,274 @@ impl GatoBridge {
         id: &str,
         data_base64: &str,
         mime: &str,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<PasteImageResponse> {
+        let (data_url_mime, stripped) = uploads::strip_data_url_base64(data_base64);
+        let effective_mime = data_url_mime
+            .or_else(|| {
+                let m = mime.trim();
+                (!m.is_empty()).then_some(m)
+            })
+            .unwrap_or("image/png");
+
         let body = serde_json::json!({
-            "data": data_base64,
-            "mime_type": mime,
+            "data": stripped,
+            "mime_type": effective_mime,
         });
-        self.request_json(
-            Method::POST,
-            &format!("/api/sessions/{}/paste-image", url_encode(id)),
-            Some(&body),
-        )
+        let path = format!("/api/sessions/{}/paste-image", url_encode(id));
+
+        // Synced remote sessions: try tunneled daemon `paste-image`, then fall back
+        // cleanly to `upload_session_file` (daemon upload-file or SSH/SCP into `.aoe-uploads/`).
+        if parse_remote_session_id(id).is_some() {
+            if let Ok(resp) = self
+                .request_json_checked::<PasteImageResponse, _>(Method::POST, &path, Some(&body))
+                .await
+            {
+                if !resp.path.trim().is_empty() {
+                    return Ok(resp);
+                }
+            }
+            let ext = match effective_mime {
+                "image/jpeg" | "image/jpg" => "jpg",
+                "image/gif" => "gif",
+                "image/webp" => "webp",
+                "image/svg+xml" => "svg",
+                _ => "png",
+            };
+            let staged = self
+                .upload_session_file(id, &format!("paste.{ext}"), Some(effective_mime), stripped)
+                .await?;
+            return Ok(PasteImageResponse { path: staged.path });
+        }
+
+        match self
+            .request_json_checked::<PasteImageResponse, _>(Method::POST, &path, Some(&body))
+            .await
+        {
+            Ok(resp) if !resp.path.trim().is_empty() => Ok(resp),
+            Ok(_) => {
+                let project_dir = self.resolve_local_session_project_path(id).await?;
+                let b64 = data_base64.to_string();
+                let mime_owned = effective_mime.to_string();
+                tokio::task::spawn_blocking(move || {
+                    uploads::stage_paste_image_locally(&project_dir, &b64, &mime_owned)
+                })
+                .await
+                .context("local paste-image task join failed")?
+            }
+            Err(err) if should_fallback_route_or_offline(&err) => {
+                let project_dir = self.resolve_local_session_project_path(id).await?;
+                let b64 = data_base64.to_string();
+                let mime_owned = effective_mime.to_string();
+                tokio::task::spawn_blocking(move || {
+                    uploads::stage_paste_image_locally(&project_dir, &b64, &mime_owned)
+                })
+                .await
+                .context("local paste-image fallback task join failed")?
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+
+    /// Stage base64-encoded file bytes into `<project_path>/.aoe-uploads/` for local
+    /// or synced remote sessions.
+    pub async fn upload_session_file(
+        &self,
+        session_id: &str,
+        filename: &str,
+        mime: Option<&str>,
+        data_base64: &str,
+    ) -> Result<StagedFileResult> {
+        let (data_url_mime, stripped) = uploads::strip_data_url_base64(data_base64);
+        if stripped.is_empty() {
+            bail!("Uploaded file data cannot be empty");
+        }
+        let effective_mime = mime
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(data_url_mime);
+        let body = serde_json::json!({
+            "filename": filename,
+            "mime": effective_mime,
+            "data_base64": stripped,
+        });
+        let path = format!("/api/sessions/{}/upload-file", url_encode(session_id));
+
+        if let Some((host, _remote_id)) = parse_remote_session_id(session_id) {
+            let mgr = self
+                .remote_machines
+                .as_ref()
+                .ok_or_else(|| anyhow!("Remote machine manager unavailable for '{host}'"))?;
+            if mgr.get_endpoint_for_host(&host).await.is_some() {
+                match self
+                    .request_json_checked::<StagedFileResult, _>(Method::POST, &path, Some(&body))
+                    .await
+                {
+                    Ok(staged) => return Ok(staged),
+                    Err(err) if should_fallback_route_or_offline(&err) => {
+                        tracing::debug!(
+                            host = %host,
+                            "Remote daemon lacks /upload-file route; falling back to SSH/SCP upload"
+                        );
+                    }
+                    Err(err) => return Err(err.into_anyhow(&Method::POST, &path)),
+                }
+            }
+            let bytes = BASE64
+                .decode(stripped)
+                .context("Invalid base64 file upload payload")?;
+            let remote_project = self
+                .resolve_remote_session_project_path(session_id)
+                .await
+                .unwrap_or_else(|| "~".to_string());
+            return mgr
+                .ssh_upload_file_to_remote(&host, &remote_project, filename, effective_mime, &bytes)
+                .await;
+        }
+
+        match self
+            .request_json_checked::<StagedFileResult, _>(Method::POST, &path, Some(&body))
+            .await
+        {
+            Ok(staged) => Ok(staged),
+            Err(err) if should_fallback_route_or_offline(&err) => {
+                let project_dir = self.resolve_local_session_project_path(session_id).await?;
+                let bytes = BASE64
+                    .decode(stripped)
+                    .context("Invalid base64 file upload payload")?;
+                let fname = filename.to_string();
+                let mime_owned = effective_mime.map(str::to_string);
+                tokio::task::spawn_blocking(move || {
+                    uploads::stage_bytes_locally(
+                        &project_dir,
+                        &fname,
+                        mime_owned.as_deref(),
+                        &bytes,
+                    )
+                })
+                .await
+                .context("local upload-file fallback task join failed")?
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+
+    /// Stage one or more local OS files into a session's `.aoe-uploads/` directory
+    /// (fast local copy for local sessions; tunneled HTTP or SCP fallback for remote sessions).
+    pub async fn stage_local_files(
+        &self,
+        session_id: &str,
+        paths: &[String],
+    ) -> Result<Vec<StagedFileResult>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if parse_remote_session_id(session_id).is_some() {
+            let mut results = Vec::with_capacity(paths.len());
+            for raw_path in paths {
+                let trimmed = raw_path.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let src = PathBuf::from(trimmed);
+                let (name, mime, bytes) =
+                    tokio::task::spawn_blocking(move || uploads::read_local_file_for_upload(&src))
+                        .await
+                        .context("read local file for remote upload failed")??;
+                let b64 = BASE64.encode(&bytes);
+                let staged = self
+                    .upload_session_file(session_id, &name, Some(&mime), &b64)
+                    .await?;
+                results.push(staged);
+            }
+            return Ok(results);
+        }
+
+        if let Ok(project_dir) = self.resolve_local_session_project_path(session_id).await {
+            if project_dir.is_dir() {
+                let paths_owned: Vec<String> = paths.to_vec();
+                return tokio::task::spawn_blocking(move || -> Result<Vec<StagedFileResult>> {
+                    let mut out = Vec::with_capacity(paths_owned.len());
+                    for raw in paths_owned {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        out.push(uploads::stage_local_path_to_workspace(
+                            &project_dir,
+                            Path::new(trimmed),
+                        )?);
+                    }
+                    Ok(out)
+                })
+                .await
+                .context("local stage_local_files task join failed")?;
+            }
+        }
+
+        // Fallback if session project path wasn't resolved on disk locally: upload via daemon HTTP.
+        let mut results = Vec::with_capacity(paths.len());
+        for raw_path in paths {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let src = PathBuf::from(trimmed);
+            let (name, mime, bytes) =
+                tokio::task::spawn_blocking(move || uploads::read_local_file_for_upload(&src))
+                    .await
+                    .context("read local file for upload failed")??;
+            let b64 = BASE64.encode(&bytes);
+            results.push(
+                self.upload_session_file(session_id, &name, Some(&mime), &b64)
+                    .await?,
+            );
+        }
+        Ok(results)
+    }
+
+    async fn resolve_local_session_project_path(&self, id: &str) -> Result<PathBuf> {
+        let dir = self.app_dir.clone();
+        let id_owned = id.to_string();
+        if let Some(sess) = tokio::task::spawn_blocking(move || {
+            read_sessions_from_disk(&dir)
+                .sessions
+                .into_iter()
+                .find(|s| s.id == id_owned)
+        })
         .await
+        .ok()
+        .flatten()
+        {
+            if let Some(expanded) = expand_local_tilde_path(&sess.project_path) {
+                return Ok(expanded);
+            }
+        }
+
+        if let Ok(env) = self.list_local_sessions(Some("all")).await {
+            if let Some(sess) = env.sessions.into_iter().find(|s| s.id == id) {
+                if let Some(expanded) = expand_local_tilde_path(&sess.project_path) {
+                    return Ok(expanded);
+                }
+            }
+        }
+
+        bail!("Could not resolve project path for session '{id}'")
+    }
+
+    async fn resolve_remote_session_project_path(&self, composite_id: &str) -> Option<String> {
+        let mgr = self.remote_machines.as_ref()?;
+        if let Some(cached) = mgr.lookup_cached_session(composite_id) {
+            if !cached.project_path.trim().is_empty() {
+                return Some(cached.project_path);
+            }
+        }
+        let refreshed = mgr.fetch_all_connected_sessions().await;
+        refreshed
+            .into_iter()
+            .find(|s| s.id == composite_id)
+            .map(|s| s.project_path)
+            .filter(|p| !p.trim().is_empty())
     }
 
     pub async fn list_session_files(&self, id: &str) -> Result<SessionFilesResponse> {
@@ -912,8 +1182,10 @@ impl GatoBridge {
         source_id: &str,
         title: Option<String>,
     ) -> Result<GatoSession> {
-        if parse_remote_session_id(source_id).is_some() {
-            bail!("Cannot fork Remote SSH session '{source_id}'. Forking is only supported for local sessions.");
+        if let Some((host, remote_id)) = parse_remote_session_id(source_id) {
+            return self
+                .fork_remote_session(&host, &remote_id, source_id, title)
+                .await;
         }
         // Look up the source session locally without fanning out to remote SSH hosts.
         let envelope = self.list_local_sessions(Some("all")).await?;
@@ -1453,27 +1725,7 @@ impl GatoBridge {
         let attachments: Vec<serde_json::Value> = images
             .unwrap_or(&[])
             .iter()
-            .filter_map(|img| {
-                let raw = img.data_base64.trim();
-                let stripped = match raw.find(";base64,") {
-                    Some(idx) => raw[idx + ";base64,".len()..].trim(),
-                    None => raw,
-                };
-                if stripped.is_empty() {
-                    return None;
-                }
-                let mime = if img.mime_type.trim().is_empty() {
-                    "image/png"
-                } else {
-                    img.mime_type.trim()
-                };
-                Some(serde_json::json!({
-                    "kind": "image",
-                    "mime_type": mime,
-                    "data": stripped,
-                    "name": img.name,
-                }))
-            })
+            .filter_map(build_acp_attachment_payload)
             .collect();
 
         let body = serde_json::json!({
@@ -1597,6 +1849,1138 @@ impl GatoBridge {
         )
         .await
     }
+
+    // ========================================================================
+    // Remote Session Forking (Daemon Tunnel + SSH CLI Fallback)
+    // ========================================================================
+
+    async fn fork_remote_session(
+        &self,
+        host: &str,
+        remote_id: &str,
+        composite_id: &str,
+        title: Option<String>,
+    ) -> Result<GatoSession> {
+        let mgr = self
+            .remote_machines
+            .as_ref()
+            .ok_or_else(|| anyhow!("Remote machine manager unavailable for '{host}'"))?;
+
+        let source = match mgr.lookup_cached_session(composite_id) {
+            Some(s) => s,
+            None => {
+                let refreshed = mgr.fetch_all_connected_sessions().await;
+                refreshed
+                    .into_iter()
+                    .find(|s| s.id == composite_id)
+                    .ok_or_else(|| {
+                        anyhow!("Remote session '{composite_id}' not found on '{host}'")
+                    })?
+            }
+        };
+
+        let fork_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if source.title.trim().is_empty() {
+                    format!("{remote_id} (fork)")
+                } else {
+                    format!("{} (fork)", source.title.trim())
+                }
+            });
+
+        if let Some(ep) = mgr.get_endpoint_for_host(host).await {
+            let payload = CreateSessionPayload {
+                title: Some(fork_title.clone()),
+                path: source.project_path.clone(),
+                tool: source.tool.clone(),
+                group: String::new(),
+                yolo_mode: source.yolo_mode,
+                profile: (!source.profile.trim().is_empty()).then_some(source.profile.clone()),
+                view: Some(source.view.clone()),
+                fork_from: Some(remote_id.to_string()),
+                ..Default::default()
+            };
+            let url = format!("{}/api/sessions", ep.base_url);
+            let mut req = self.client.post(&url).json(&payload);
+            if let Some(ref tok) = ep.token {
+                req = req.bearer_auth(tok);
+            }
+            if let Ok(resp) = req.send().await {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if status.is_success() {
+                    let created: GatoSession = serde_json::from_str(&text).with_context(|| {
+                        format!("Invalid JSON from remote '{host}' POST /api/sessions (fork)")
+                    })?;
+                    let group_label = mgr.group_label_for_host(host);
+                    return Ok(tag_remote_session_with_group(
+                        host,
+                        Some(&group_label),
+                        created,
+                    ));
+                }
+                let (error_code, message) = extract_error_code_and_message(&text);
+                let detail = message.unwrap_or(text);
+                if !should_fallback_to_cli_fork(status, error_code.as_deref(), &detail)
+                    && !matches!(
+                        status,
+                        StatusCode::NOT_FOUND
+                            | StatusCode::METHOD_NOT_ALLOWED
+                            | StatusCode::NOT_IMPLEMENTED
+                    )
+                {
+                    bail!("Remote '{host}' fork failed ({status}): {}", detail.trim());
+                }
+            }
+        }
+
+        // CLI fallback over SSH (`gato add <path> --fork-from <remote_id>`)
+        let existing_ids: HashSet<String> = mgr
+            .fetch_all_connected_sessions()
+            .await
+            .into_iter()
+            .filter(|s| s.remote_machine_host.as_deref() == Some(host))
+            .map(|s| s.id)
+            .collect();
+
+        mgr.cli_fork_session(
+            host,
+            remote_id,
+            (!source.profile.trim().is_empty()).then_some(source.profile.as_str()),
+            &source.project_path,
+            Some(&fork_title),
+            "",
+            source.yolo_mode,
+        )
+        .await?;
+
+        for _ in 0..10 {
+            let refreshed = mgr.fetch_all_connected_sessions().await;
+            let host_sessions: Vec<GatoSession> = refreshed
+                .into_iter()
+                .filter(|s| s.remote_machine_host.as_deref() == Some(host))
+                .collect();
+            if let Some(created) = pick_newly_forked_session(
+                host_sessions,
+                &existing_ids,
+                &source.project_path,
+                &source.tool,
+            ) {
+                return Ok(created);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        bail!("Remote fork succeeded on '{host}', but new session has not appeared yet")
+    }
+
+    // ========================================================================
+    // Prompt Queue, Usage & Workspace File Checkpoints (#13)
+    // ========================================================================
+
+    async fn send_empty_ok_checked<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> std::result::Result<(), BridgeHttpError> {
+        let resp = self
+            .send_request(method, path, body)
+            .await
+            .map_err(BridgeHttpError::Transport)?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let (error_code, message) = extract_error_code_and_message(&text);
+            return Err(BridgeHttpError::Api {
+                status,
+                error_code,
+                message: message.unwrap_or(text),
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn list_prompt_queue(&self, session_id: &str) -> Result<PromptQueueResponse> {
+        let path = format!("/api/sessions/{}/queue", url_encode(session_id));
+        match self
+            .request_json_checked::<serde_json::Value, ()>(Method::GET, &path, None)
+            .await
+        {
+            Ok(val) => {
+                let items: Vec<PromptQueueItem> = if let Some(arr) = val.as_array() {
+                    serde_json::from_value(serde_json::Value::Array(arr.clone()))
+                        .unwrap_or_default()
+                } else if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
+                    serde_json::from_value(serde_json::Value::Array(arr.clone()))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                Ok(PromptQueueResponse { items })
+            }
+            Err(err) if should_fallback_route_or_offline(&err) => {
+                let queues = self.local_prompt_queues.read().await;
+                let items = queues.get(session_id).cloned().unwrap_or_default();
+                Ok(PromptQueueResponse { items })
+            }
+            Err(err) => Err(err.into_anyhow(&Method::GET, &path)),
+        }
+    }
+
+    pub async fn enqueue_prompt(
+        &self,
+        session_id: &str,
+        prompt: &str,
+    ) -> Result<EnqueuePromptResponse> {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            bail!("Queued prompt cannot be empty");
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let seq = self.queue_seq.fetch_add(1, Ordering::Relaxed);
+        let minted_id = format!("q-{now_ms}-{seq}");
+        let created_at = format_unix_secs_iso8601((now_ms / 1000) as u64);
+
+        let body = serde_json::json!({
+            "id": minted_id,
+            "text": prompt,
+            "created_at": created_at,
+        });
+        let path = format!("/api/sessions/{}/queue", url_encode(session_id));
+        match self
+            .request_json_checked::<serde_json::Value, _>(Method::POST, &path, Some(&body))
+            .await
+        {
+            Ok(val) => {
+                let item_val = val.get("item").cloned().unwrap_or(val);
+                let item: PromptQueueItem =
+                    serde_json::from_value(item_val).unwrap_or_else(|_| PromptQueueItem {
+                        id: minted_id,
+                        prompt: prompt.to_string(),
+                        created_at: Some(created_at),
+                    });
+                Ok(EnqueuePromptResponse { item })
+            }
+            Err(err) if should_fallback_route_or_offline(&err) => {
+                let item = PromptQueueItem {
+                    id: minted_id,
+                    prompt: prompt.to_string(),
+                    created_at: Some(created_at),
+                };
+                self.local_prompt_queues
+                    .write()
+                    .await
+                    .entry(session_id.to_string())
+                    .or_default()
+                    .push(item.clone());
+                Ok(EnqueuePromptResponse { item })
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+
+    pub async fn update_queued_prompt(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        prompt: &str,
+    ) -> Result<OkResponse> {
+        if prompt.trim().is_empty() {
+            bail!("Queued prompt cannot be empty");
+        }
+        let body = serde_json::json!({ "text": prompt });
+        let path = format!(
+            "/api/sessions/{}/queue/{}",
+            url_encode(session_id),
+            url_encode(item_id)
+        );
+        match self
+            .send_empty_ok_checked(Method::PATCH, &path, Some(&body))
+            .await
+        {
+            Ok(()) => Ok(OkResponse { ok: true }),
+            Err(err) if should_fallback_route_or_offline(&err) => {
+                let mut queues = self.local_prompt_queues.write().await;
+                if let Some(items) = queues.get_mut(session_id) {
+                    if let Some(row) = items.iter_mut().find(|i| i.id == item_id) {
+                        row.prompt = prompt.to_string();
+                        return Ok(OkResponse { ok: true });
+                    }
+                }
+                bail!("Queued prompt '{item_id}' not found")
+            }
+            Err(err) => Err(err.into_anyhow(&Method::PATCH, &path)),
+        }
+    }
+
+    pub async fn delete_queued_prompt(
+        &self,
+        session_id: &str,
+        item_id: &str,
+    ) -> Result<OkResponse> {
+        let path = format!(
+            "/api/sessions/{}/queue/{}",
+            url_encode(session_id),
+            url_encode(item_id)
+        );
+        match self
+            .send_empty_ok_checked::<()>(Method::DELETE, &path, None)
+            .await
+        {
+            Ok(()) => Ok(OkResponse { ok: true }),
+            Err(err) if should_fallback_route_or_offline(&err) => {
+                let mut queues = self.local_prompt_queues.write().await;
+                if let Some(items) = queues.get_mut(session_id) {
+                    items.retain(|i| i.id != item_id);
+                }
+                Ok(OkResponse { ok: true })
+            }
+            Err(err) => Err(err.into_anyhow(&Method::DELETE, &path)),
+        }
+    }
+
+    pub async fn merge_send_prompt_queue(&self, session_id: &str) -> Result<OkResponse> {
+        let queued = self.list_prompt_queue(session_id).await?;
+        let merged = queued
+            .items
+            .iter()
+            .map(|i| i.prompt.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if merged.is_empty() {
+            return Ok(OkResponse { ok: true });
+        }
+
+        // Clear both daemon queue and local fallback cache before sending.
+        let clear_path = format!("/api/sessions/{}/queue", url_encode(session_id));
+        let _ = self
+            .send_empty_ok_checked::<()>(Method::DELETE, &clear_path, None)
+            .await;
+        self.local_prompt_queues.write().await.remove(session_id);
+
+        let is_structured = self
+            .lookup_session_from_disk(session_id)
+            .is_some_and(|s| s.view == "structured");
+        if is_structured {
+            if self
+                .send_acp_prompt(session_id, &merged, None)
+                .await
+                .is_ok()
+            {
+                return Ok(OkResponse { ok: true });
+            }
+        }
+        self.send_session_input(session_id, &merged, true).await?;
+        Ok(OkResponse { ok: true })
+    }
+
+    pub async fn get_session_usage(&self, session_id: &str) -> Result<SessionUsageResponse> {
+        let path = format!("/api/sessions/{}/usage", url_encode(session_id));
+        match self
+            .request_json_checked::<SessionUsageResponse, ()>(Method::GET, &path, None)
+            .await
+        {
+            Ok(usage) => Ok(usage),
+            Err(err) if should_fallback_route_or_offline(&err) => {
+                Ok(SessionUsageResponse::default())
+            }
+            Err(err) => Err(err.into_anyhow(&Method::GET, &path)),
+        }
+    }
+
+    pub async fn list_workspace_checkpoints(
+        &self,
+        session_id: &str,
+    ) -> Result<WorkspaceCheckpointsResponse> {
+        let path = format!("/api/sessions/{}/checkpoints", url_encode(session_id));
+        match self
+            .request_json_checked::<WorkspaceCheckpointsResponse, ()>(Method::GET, &path, None)
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let app_dir = self.app_dir.clone();
+                let sid = session_id.to_string();
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::list_workspace_checkpoints_local(&app_dir, &sid)
+                })
+                .await
+                .context("list_workspace_checkpoints local fallback failed")
+            }
+            Err(err) if should_fallback_route_or_offline(&err) => {
+                Ok(WorkspaceCheckpointsResponse::default())
+            }
+            Err(err) => Err(err.into_anyhow(&Method::GET, &path)),
+        }
+    }
+
+    pub async fn create_workspace_checkpoint(
+        &self,
+        session_id: &str,
+        label: Option<&str>,
+    ) -> Result<CreateCheckpointResponse> {
+        let body = serde_json::json!({ "label": label });
+        let path = format!("/api/sessions/{}/checkpoints", url_encode(session_id));
+        match self
+            .request_json_checked::<CreateCheckpointResponse, _>(Method::POST, &path, Some(&body))
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let repo = self.resolve_local_session_project_path(session_id).await?;
+                let app_dir = self.app_dir.clone();
+                let sid = session_id.to_string();
+                let label_owned = label.map(str::to_string);
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::create_workspace_checkpoint_local(
+                        &app_dir,
+                        &sid,
+                        &repo,
+                        label_owned.as_deref(),
+                    )
+                })
+                .await
+                .context("create_workspace_checkpoint local fallback failed")?
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+
+    pub async fn restore_workspace_checkpoint(
+        &self,
+        session_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<RestoreCheckpointResponse> {
+        let path = format!(
+            "/api/sessions/{}/checkpoints/{}/restore",
+            url_encode(session_id),
+            url_encode(checkpoint_id)
+        );
+        match self
+            .request_json_checked::<RestoreCheckpointResponse, ()>(Method::POST, &path, None)
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let repo = self.resolve_local_session_project_path(session_id).await?;
+                let app_dir = self.app_dir.clone();
+                let sid = session_id.to_string();
+                let cid = checkpoint_id.to_string();
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::restore_workspace_checkpoint_local(&app_dir, &sid, &repo, &cid)
+                })
+                .await
+                .context("restore_workspace_checkpoint local fallback failed")?
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+
+    // ========================================================================
+    // Git Write & PR / CI Actions (#13 Section A.2 & B)
+    // ========================================================================
+
+    pub async fn git_stage(
+        &self,
+        session_id: &str,
+        file_path: Option<&str>,
+        hunk_patch: Option<&str>,
+        all: bool,
+    ) -> Result<OkResponse> {
+        let body = serde_json::json!({
+            "path": file_path,
+            "hunk_patch": hunk_patch,
+            "all": all,
+        });
+        let path = format!("/api/sessions/{}/git/stage", url_encode(session_id));
+        match self
+            .send_empty_ok_checked(Method::POST, &path, Some(&body))
+            .await
+        {
+            Ok(()) => Ok(OkResponse { ok: true }),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let repo = self.resolve_local_session_project_path(session_id).await?;
+                let fp = file_path.map(str::to_string);
+                let hp = hunk_patch.map(str::to_string);
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::git_stage_local(&repo, fp.as_deref(), hp.as_deref(), all)
+                })
+                .await
+                .context("git_stage local fallback failed")?
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+
+    pub async fn git_unstage(
+        &self,
+        session_id: &str,
+        file_path: Option<&str>,
+        hunk_patch: Option<&str>,
+        all: bool,
+    ) -> Result<OkResponse> {
+        let body = serde_json::json!({
+            "path": file_path,
+            "hunk_patch": hunk_patch,
+            "all": all,
+        });
+        let path = format!("/api/sessions/{}/git/unstage", url_encode(session_id));
+        match self
+            .send_empty_ok_checked(Method::POST, &path, Some(&body))
+            .await
+        {
+            Ok(()) => Ok(OkResponse { ok: true }),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let repo = self.resolve_local_session_project_path(session_id).await?;
+                let fp = file_path.map(str::to_string);
+                let hp = hunk_patch.map(str::to_string);
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::git_unstage_local(&repo, fp.as_deref(), hp.as_deref(), all)
+                })
+                .await
+                .context("git_unstage local fallback failed")?
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+
+    pub async fn git_discard(
+        &self,
+        session_id: &str,
+        file_path: &str,
+        hunk_patch: Option<&str>,
+    ) -> Result<OkResponse> {
+        let body = serde_json::json!({
+            "path": file_path,
+            "hunk_patch": hunk_patch,
+        });
+        let path = format!("/api/sessions/{}/git/discard", url_encode(session_id));
+        match self
+            .send_empty_ok_checked(Method::POST, &path, Some(&body))
+            .await
+        {
+            Ok(()) => Ok(OkResponse { ok: true }),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let repo = self.resolve_local_session_project_path(session_id).await?;
+                let fp = file_path.to_string();
+                let hp = hunk_patch.map(str::to_string);
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::git_discard_local(&repo, &fp, hp.as_deref())
+                })
+                .await
+                .context("git_discard local fallback failed")?
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+
+    pub async fn git_commit(
+        &self,
+        session_id: &str,
+        message: &str,
+        amend: bool,
+    ) -> Result<GitCommitResponse> {
+        let body = serde_json::json!({
+            "message": message,
+            "amend": amend,
+        });
+        let path = format!("/api/sessions/{}/git/commit", url_encode(session_id));
+        match self
+            .request_json_checked::<GitCommitResponse, _>(Method::POST, &path, Some(&body))
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let repo = self.resolve_local_session_project_path(session_id).await?;
+                let msg = message.to_string();
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::git_commit_local(&repo, &msg, amend)
+                })
+                .await
+                .context("git_commit local fallback failed")?
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+
+    pub async fn git_push(
+        &self,
+        session_id: &str,
+        force_with_lease: bool,
+        set_upstream: bool,
+    ) -> Result<GitPushResponse> {
+        let body = serde_json::json!({
+            "force_with_lease": force_with_lease,
+            "set_upstream": set_upstream,
+        });
+        let path = format!("/api/sessions/{}/git/push", url_encode(session_id));
+        match self
+            .request_json_checked::<GitPushResponse, _>(Method::POST, &path, Some(&body))
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let repo = self.resolve_local_session_project_path(session_id).await?;
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::git_push_local(&repo, force_with_lease, set_upstream)
+                })
+                .await
+                .context("git_push local fallback failed")?
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+
+    pub async fn git_get_conflicts(&self, session_id: &str) -> Result<GitConflictsResponse> {
+        let path = format!("/api/sessions/{}/git/conflicts", url_encode(session_id));
+        match self
+            .request_json_checked::<GitConflictsResponse, ()>(Method::GET, &path, None)
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let repo = self.resolve_local_session_project_path(session_id).await?;
+                tokio::task::spawn_blocking(move || workspace_ops::git_get_conflicts_local(&repo))
+                    .await
+                    .context("git_get_conflicts local fallback failed")?
+            }
+            Err(err) if should_fallback_route_or_offline(&err) => {
+                Ok(GitConflictsResponse::default())
+            }
+            Err(err) => Err(err.into_anyhow(&Method::GET, &path)),
+        }
+    }
+
+    pub async fn git_get_pr_checks(&self, session_id: &str) -> Result<GitPrChecksResponse> {
+        let path = format!("/api/sessions/{}/git/pr-checks", url_encode(session_id));
+        match self
+            .request_json_checked::<GitPrChecksResponse, ()>(Method::GET, &path, None)
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let repo = self.resolve_local_session_project_path(session_id).await?;
+                tokio::task::spawn_blocking(move || workspace_ops::git_get_pr_checks_local(&repo))
+                    .await
+                    .context("git_get_pr_checks local fallback failed")?
+            }
+            Err(err) if should_fallback_route_or_offline(&err) => {
+                Ok(GitPrChecksResponse::default())
+            }
+            Err(err) => Err(err.into_anyhow(&Method::GET, &path)),
+        }
+    }
+
+    pub async fn git_get_failed_check_logs(
+        &self,
+        session_id: &str,
+        run_id: Option<u64>,
+    ) -> Result<GitFailedCheckLogsResponse> {
+        let mut path = format!(
+            "/api/sessions/{}/git/failed-check-logs",
+            url_encode(session_id)
+        );
+        if let Some(id) = run_id {
+            path.push_str(&format!("?run_id={id}"));
+        }
+        match self
+            .request_json_checked::<GitFailedCheckLogsResponse, ()>(Method::GET, &path, None)
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let repo = self.resolve_local_session_project_path(session_id).await?;
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::git_get_failed_check_logs_local(&repo, run_id)
+                })
+                .await
+                .context("git_get_failed_check_logs local fallback failed")?
+            }
+            Err(err) => Err(err.into_anyhow(&Method::GET, &path)),
+        }
+    }
+
+    pub async fn git_create_pr(
+        &self,
+        session_id: &str,
+        title: &str,
+        body_text: Option<&str>,
+        base: Option<&str>,
+        draft: bool,
+    ) -> Result<GitCreatePrResponse> {
+        let body = serde_json::json!({
+            "title": title,
+            "body": body_text,
+            "base": base,
+            "draft": draft,
+        });
+        let path = format!("/api/sessions/{}/git/pr/create", url_encode(session_id));
+        match self
+            .request_json_checked::<GitCreatePrResponse, _>(Method::POST, &path, Some(&body))
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let repo = self.resolve_local_session_project_path(session_id).await?;
+                let title_owned = title.to_string();
+                let body_owned = body_text.map(str::to_string);
+                let base_owned = base.map(str::to_string);
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::git_create_pr_local(
+                        &repo,
+                        &title_owned,
+                        body_owned.as_deref(),
+                        base_owned.as_deref(),
+                        draft,
+                    )
+                })
+                .await
+                .context("git_create_pr local fallback failed")?
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+
+    pub async fn git_merge_pr(
+        &self,
+        session_id: &str,
+        method: Option<&str>,
+        delete_branch: bool,
+    ) -> Result<GitMergePrResponse> {
+        let body = serde_json::json!({
+            "method": method,
+            "delete_branch": delete_branch,
+        });
+        let path = format!("/api/sessions/{}/git/pr/merge", url_encode(session_id));
+        match self
+            .request_json_checked::<GitMergePrResponse, _>(Method::POST, &path, Some(&body))
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let repo = self.resolve_local_session_project_path(session_id).await?;
+                let method_owned = method.map(str::to_string);
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::git_merge_pr_local(&repo, method_owned.as_deref(), delete_branch)
+                })
+                .await
+                .context("git_merge_pr local fallback failed")?
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+
+    // ========================================================================
+    // Desktop Control Center, Settings, Sounds, Caffeinate, Meta & Hibernate
+    // ========================================================================
+
+    pub async fn get_settings_schema(&self) -> Result<serde_json::Value> {
+        match self
+            .get_json::<serde_json::Value>("/api/settings/schema")
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                tracing::debug!(error = %err, "Daemon /api/settings/schema unavailable; returning empty list");
+                Ok(serde_json::json!([]))
+            }
+        }
+    }
+
+    pub async fn update_setting(&self, key: &str, value: serde_json::Value) -> Result<OkResponse> {
+        let patch = workspace_ops::build_settings_patch_json(key, value.clone())?;
+        match self
+            .request_json_checked::<serde_json::Value, _>(
+                Method::PATCH,
+                "/api/settings",
+                Some(&patch),
+            )
+            .await
+        {
+            Ok(_) => Ok(OkResponse { ok: true }),
+            Err(err) if should_fallback_route_or_offline(&err) => {
+                let app_dir = self.app_dir.clone();
+                let key_owned = key.to_string();
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::update_local_config_toml_setting(&app_dir, &key_owned, &value)
+                })
+                .await
+                .context("local config.toml update failed")??;
+                Ok(OkResponse { ok: true })
+            }
+            Err(err) => Err(err.into_anyhow(&Method::PATCH, "/api/settings")),
+        }
+    }
+
+    pub async fn list_mcp_servers(&self) -> Result<serde_json::Value> {
+        match self.get_json::<serde_json::Value>("/api/mcp/servers").await {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                tracing::debug!(error = %err, "Daemon /api/mcp/servers unavailable");
+                Ok(serde_json::json!({
+                    "effective": [],
+                    "keptOnRemoval": [],
+                    "conflicts": [],
+                    "offline": true
+                }))
+            }
+        }
+    }
+
+    pub async fn list_skills(&self) -> Result<serde_json::Value> {
+        match self.get_json::<serde_json::Value>("/api/skills").await {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                tracing::debug!(error = %err, "Daemon /api/skills unavailable");
+                Ok(serde_json::json!({
+                    "skills": [],
+                    "roots": [],
+                    "offline": true
+                }))
+            }
+        }
+    }
+
+    pub async fn list_plugins(&self) -> Result<serde_json::Value> {
+        match self.get_json::<serde_json::Value>("/api/plugins").await {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                tracing::debug!(error = %err, "Daemon /api/plugins unavailable");
+                Ok(serde_json::json!({
+                    "plugins": [],
+                    "load_errors": [],
+                    "offline": true
+                }))
+            }
+        }
+    }
+
+    pub async fn get_fleet_status(&self) -> Result<serde_json::Value> {
+        match self.get_json::<serde_json::Value>("/api/fleet").await {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                tracing::debug!(error = %err, "Daemon /api/fleet unavailable");
+                Ok(serde_json::json!({
+                    "conflicts": [],
+                    "sessions": [],
+                    "offline": true
+                }))
+            }
+        }
+    }
+
+    pub async fn get_caffeinate_status(
+        &self,
+        desktop_caffeinate: &DesktopCaffeinate,
+    ) -> Result<CaffeinateStatus> {
+        let local_active = desktop_caffeinate.is_active();
+        if let Ok(about) = self.get_json::<serde_json::Value>("/api/about").await {
+            if let Some(si) = about.get("sleep_inhibit") {
+                let enabled = si
+                    .get("prevent_sleep_enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || local_active;
+                let active = si
+                    .get("currently_held")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || local_active;
+                return Ok(CaffeinateStatus { enabled, active });
+            }
+        }
+        let app_dir = self.app_dir.clone();
+        let cfg_enabled =
+            tokio::task::spawn_blocking(move || workspace_ops::read_local_prevent_sleep(&app_dir))
+                .await
+                .unwrap_or(false);
+        Ok(CaffeinateStatus {
+            enabled: cfg_enabled || local_active,
+            active: local_active,
+        })
+    }
+
+    pub async fn set_caffeinate_enabled(
+        &self,
+        enabled: bool,
+        desktop_caffeinate: &DesktopCaffeinate,
+    ) -> Result<CaffeinateStatus> {
+        let _ = self
+            .update_setting(
+                "session.prevent_sleep_when_active",
+                serde_json::json!(enabled),
+            )
+            .await;
+        let local_active = desktop_caffeinate.set_enabled(enabled);
+        Ok(CaffeinateStatus {
+            enabled,
+            active: enabled && local_active,
+        })
+    }
+
+    pub async fn list_notification_sounds(&self) -> Result<NotificationSoundsResponse> {
+        let app_dir = self.app_dir.clone();
+        let mut local = tokio::task::spawn_blocking(move || {
+            workspace_ops::list_notification_sounds_local(&app_dir)
+        })
+        .await
+        .unwrap_or_default();
+        if let Ok(daemon_sounds) = self.get_json::<Vec<String>>("/api/sounds").await {
+            if !daemon_sounds.is_empty() {
+                for s in daemon_sounds {
+                    if !local.sounds.contains(&s) {
+                        local.sounds.push(s);
+                    }
+                }
+                local.sounds.sort();
+                if local.selected.is_empty() {
+                    local.selected = local.sounds.first().cloned().unwrap_or_default();
+                }
+            }
+        }
+        Ok(local)
+    }
+
+    pub async fn set_session_checkpoint_meta(
+        &self,
+        session_id: &str,
+        comment: Option<&str>,
+        workspace_status: Option<&str>,
+    ) -> Result<OkResponse> {
+        let body = serde_json::json!({
+            "comment": comment,
+            "workspace_status": workspace_status,
+        });
+        let path = format!("/api/sessions/{}/checkpoint-meta", url_encode(session_id));
+        match self
+            .send_empty_ok_checked(Method::PATCH, &path, Some(&body))
+            .await
+        {
+            Ok(()) => Ok(OkResponse { ok: true }),
+            Err(err)
+                if parse_remote_session_id(session_id).is_none()
+                    && should_fallback_route_or_offline(&err) =>
+            {
+                let app_dir = self.app_dir.clone();
+                let sid = session_id.to_string();
+                let comment_owned = comment.map(str::to_string);
+                let status_owned = workspace_status.map(str::to_string);
+                tokio::task::spawn_blocking(move || {
+                    update_local_session_checkpoint_meta_on_disk(
+                        &app_dir,
+                        &sid,
+                        comment_owned.as_deref(),
+                        status_owned.as_deref(),
+                    )
+                })
+                .await
+                .context("local checkpoint-meta fallback failed")??;
+                Ok(OkResponse { ok: true })
+            }
+            Err(err) => Err(err.into_anyhow(&Method::PATCH, &path)),
+        }
+    }
+
+    pub async fn hibernate_session(&self, session_id: &str) -> Result<OkResponse> {
+        let path = format!("/api/sessions/{}/hibernate", url_encode(session_id));
+        match self
+            .send_empty_ok_checked::<()>(Method::POST, &path, None)
+            .await
+        {
+            Ok(()) => Ok(OkResponse { ok: true }),
+            Err(err) if should_fallback_route_or_offline(&err) => {
+                // Older daemon or offline fallback: gracefully stop the session while
+                // preserving captured agent_session_id for instant resume on next click.
+                let _ = self.stop_session(session_id).await;
+                Ok(OkResponse { ok: true })
+            }
+            Err(err) => Err(err.into_anyhow(&Method::POST, &path)),
+        }
+    }
+}
+
+/// Build an ACP attachment JSON object supporting `"image"`, `"resource"`, and `"audio"`.
+pub(crate) fn build_acp_attachment_payload(img: &AcpPromptImage) -> Option<serde_json::Value> {
+    let (data_url_mime, stripped) = uploads::strip_data_url_base64(&img.data_base64);
+    if stripped.is_empty() {
+        return None;
+    }
+
+    let raw_mime = img.mime_type.trim();
+    let mime = if !raw_mime.is_empty() {
+        raw_mime.to_ascii_lowercase()
+    } else if let Some(m) = data_url_mime {
+        m.to_ascii_lowercase()
+    } else if let Some(ref name) = img.name {
+        uploads::infer_mime_and_is_image(name, None, None).0
+    } else {
+        "image/png".to_string()
+    };
+
+    let kind = match img
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("image") => "image",
+        Some("audio") => "audio",
+        Some("resource") => "resource",
+        _ => {
+            if mime.starts_with("image/") {
+                "image"
+            } else if mime.starts_with("audio/") {
+                "audio"
+            } else {
+                "resource"
+            }
+        }
+    };
+
+    Some(serde_json::json!({
+        "kind": kind,
+        "mime_type": mime,
+        "data": stripped,
+        "name": img.name,
+    }))
+}
+
+fn should_fallback_route_or_offline(err: &BridgeHttpError) -> bool {
+    match err {
+        BridgeHttpError::Transport(inner) => !is_post_send_reqwest_timeout(inner),
+        BridgeHttpError::Api {
+            status, error_code, ..
+        } => {
+            matches!(
+                *status,
+                StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+                    | StatusCode::NOT_IMPLEMENTED
+            ) || (error_code.is_none()
+                && matches!(
+                    *status,
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                ))
+        }
+    }
+}
+
+fn expand_local_tilde_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return dirs::home_dir();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return dirs::home_dir().map(|h| h.join(rest));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn update_local_session_checkpoint_meta_on_disk(
+    app_dir: &Path,
+    session_id: &str,
+    comment: Option<&str>,
+    workspace_status: Option<&str>,
+) -> Result<()> {
+    let profiles_dir = app_dir.join("profiles");
+    let entries = fs::read_dir(&profiles_dir).context("Cannot open profiles directory")?;
+    for entry in entries.flatten() {
+        let sess_path = entry.path().join("sessions.json");
+        let Ok(raw) = fs::read_to_string(&sess_path) else {
+            continue;
+        };
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(arr) = val.as_array_mut() else {
+            continue;
+        };
+        let mut updated = false;
+        for item in arr.iter_mut() {
+            if item.get("id").and_then(|v| v.as_str()) == Some(session_id) {
+                if let Some(obj) = item.as_object_mut() {
+                    match comment {
+                        Some(c) if !c.trim().is_empty() => {
+                            obj.insert("comment".to_string(), serde_json::json!(c));
+                        }
+                        _ => {
+                            obj.remove("comment");
+                        }
+                    }
+                    match workspace_status {
+                        Some(ws) if !ws.trim().is_empty() => {
+                            obj.insert("workspace_status".to_string(), serde_json::json!(ws));
+                        }
+                        _ => {
+                            obj.remove("workspace_status");
+                        }
+                    }
+                    updated = true;
+                    break;
+                }
+            }
+        }
+        if updated {
+            let serialized = serde_json::to_string_pretty(&val)?;
+            fs::write(&sess_path, serialized)?;
+            return Ok(());
+        }
+    }
+    bail!("Session '{session_id}' not found on disk")
 }
 
 /// Strictly check whether a JSON body returned by `GET /api/about` belongs to a
@@ -4797,5 +6181,82 @@ localhost\thttp://127.0.0.1:8080/?token=secret123
         assert!(ok);
         assert_eq!(out, "line1\nline2");
         assert!(err.is_empty());
+    }
+
+    #[test]
+    fn acp_attachment_payload_supports_image_resource_and_audio_kinds() {
+        let img = AcpPromptImage {
+            data_base64: "data:image/png;base64,iVBORw0KGgo=".into(),
+            mime_type: "image/png".into(),
+            name: Some("screen.png".into()),
+            kind: None,
+        };
+        let v = build_acp_attachment_payload(&img).expect("image payload");
+        assert_eq!(v["kind"], "image");
+        assert_eq!(v["mime_type"], "image/png");
+        assert_eq!(v["data"], "iVBORw0KGgo=");
+        assert_eq!(v["name"], "screen.png");
+
+        let pdf = AcpPromptImage {
+            data_base64: "JVBERi0xLjc=".into(),
+            mime_type: "application/pdf".into(),
+            name: Some("spec.pdf".into()),
+            kind: None,
+        };
+        let pv = build_acp_attachment_payload(&pdf).expect("resource payload");
+        assert_eq!(pv["kind"], "resource");
+        assert_eq!(pv["mime_type"], "application/pdf");
+
+        let explicit_res = AcpPromptImage {
+            data_base64: "aGVsbG8=".into(),
+            mime_type: "text/plain".into(),
+            name: Some("notes.txt".into()),
+            kind: Some("resource".into()),
+        };
+        let ev = build_acp_attachment_payload(&explicit_res).expect("explicit resource");
+        assert_eq!(ev["kind"], "resource");
+
+        let audio = AcpPromptImage {
+            data_base64: "UklGRg==".into(),
+            mime_type: "audio/wav".into(),
+            name: Some("clip.wav".into()),
+            kind: None,
+        };
+        assert_eq!(
+            build_acp_attachment_payload(&audio).unwrap()["kind"],
+            "audio"
+        );
+
+        let empty = AcpPromptImage {
+            data_base64: "   ".into(),
+            mime_type: "image/png".into(),
+            name: None,
+            kind: None,
+        };
+        assert!(build_acp_attachment_payload(&empty).is_none());
+    }
+
+    #[test]
+    fn route_or_offline_fallback_handles_501_and_bare_404_only() {
+        assert!(should_fallback_route_or_offline(&BridgeHttpError::Api {
+            status: StatusCode::NOT_IMPLEMENTED,
+            error_code: None,
+            message: String::new(),
+        }));
+        assert!(should_fallback_route_or_offline(&BridgeHttpError::Api {
+            status: StatusCode::NOT_FOUND,
+            error_code: None,
+            message: String::new(),
+        }));
+        assert!(!should_fallback_route_or_offline(&BridgeHttpError::Api {
+            status: StatusCode::CONFLICT,
+            error_code: Some("capabilities_unknown".into()),
+            message: "Conflict".into(),
+        }));
+        assert!(!should_fallback_route_or_offline(&BridgeHttpError::Api {
+            status: StatusCode::BAD_REQUEST,
+            error_code: Some("invalid_patch".into()),
+            message: "Bad hunk".into(),
+        }));
     }
 }

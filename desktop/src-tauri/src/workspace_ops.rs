@@ -6,16 +6,25 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::env_path;
+use crate::models::{
+    CreateCheckpointResponse, GitCommitResponse, GitConflictsResponse, GitCreatePrResponse,
+    GitFailedCheckLogsResponse, GitMergePrResponse, GitPrChecksResponse, GitPushResponse,
+    NotificationSoundsResponse, OkResponse, PrCheckItem, RestoreCheckpointResponse,
+    WorkspaceCheckpoint, WorkspaceCheckpointsResponse,
+};
+use crate::remote_machines::format_unix_secs_iso8601;
+use crate::session_snapshots::DESKTOP_STATE_DIR;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GitPrSummary {
@@ -1325,6 +1334,1290 @@ pub fn send_native_notification(title: &str, body: &str, tool: Option<&str>) -> 
     }
 }
 
+// ============================================================================
+// 5. Direct Local Git Write, PR/CI & Workspace File Checkpoints Fallback
+// ============================================================================
+
+const GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+const GH_WRITE_TIMEOUT: Duration = Duration::from_secs(25);
+const MAX_CHECKPOINTS_PER_SESSION: usize = 50;
+const MAX_FAILED_LOGS_BYTES: usize = 200 * 1024;
+static LOCAL_OP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct CommandOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_command_full_with_timeout(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<CommandOutput> {
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().context("failed to spawn subprocess")?;
+
+    let stdin_writer = if let (Some(mut pipe), Some(data)) = (child.stdin.take(), stdin_bytes) {
+        let payload = data.to_vec();
+        Some(std::thread::spawn(move || {
+            let _ = pipe.write_all(&payload);
+            let _ = pipe.flush();
+        }))
+    } else {
+        None
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stdout_pipe {
+            let _ = p.take(MAX_CMD_STDOUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stderr_pipe {
+            let _ = p.take(256 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(stdin_writer);
+                    drop(stdout_reader);
+                    drop(stderr_reader);
+                    bail!("Command timed out after {}ms", timeout.as_millis());
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e).context("failed waiting for subprocess");
+            }
+        }
+    };
+
+    if let Some(w) = stdin_writer {
+        let _ = w.join();
+    }
+    let out_bytes = stdout_reader.join().unwrap_or_default();
+    let err_bytes = stderr_reader.join().unwrap_or_default();
+
+    Ok(CommandOutput {
+        success: status.success(),
+        stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+    })
+}
+
+fn run_git_full(
+    repo: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    extra_env: &[(&str, &str)],
+) -> Result<CommandOutput> {
+    if !repo.is_dir() {
+        bail!("Repository path does not exist: {}", repo.display());
+    }
+    let mut cmd = Command::new(resolve_git_binary());
+    cmd.env("PATH", env_path::enriched_path_os())
+        .arg("-C")
+        .arg(repo)
+        .args(args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    run_command_full_with_timeout(&mut cmd, stdin_bytes, GIT_WRITE_TIMEOUT)
+}
+
+fn run_gh_full(repo: &Path, args: &[&str]) -> Result<CommandOutput> {
+    let gh = resolve_gh_binary().ok_or_else(|| {
+        anyhow!("GitHub CLI (`gh`) not found in PATH. Install `gh` to use PR/CI actions.")
+    })?;
+    if !repo.is_dir() {
+        bail!("Repository path does not exist: {}", repo.display());
+    }
+    let mut cmd = Command::new(gh);
+    cmd.env("PATH", env_path::enriched_path_os())
+        .current_dir(repo)
+        .args(args);
+    run_command_full_with_timeout(&mut cmd, None, GH_WRITE_TIMEOUT)
+}
+
+/// Validate a repo-relative file path against absolute paths, parent traversal (`..`),
+/// and control characters.
+pub fn validate_repo_relative_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("File path cannot be empty");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        bail!("File path contains control characters");
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        bail!("Expected a repository-relative path, got absolute path");
+    }
+    for comp in p.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            bail!("Invalid relative path '{trimmed}': traversal is not allowed");
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn format_cmd_error(prefix: &str, out: &CommandOutput) -> anyhow::Error {
+    let detail = if !out.stderr.trim().is_empty() {
+        out.stderr.trim()
+    } else if !out.stdout.trim().is_empty() {
+        out.stdout.trim()
+    } else {
+        "command exited with non-zero status"
+    };
+    anyhow!("{prefix}: {detail}")
+}
+
+pub fn git_stage_local(
+    repo: &Path,
+    path: Option<&str>,
+    hunk_patch: Option<&str>,
+    all: bool,
+) -> Result<OkResponse> {
+    if let Some(patch) = hunk_patch.filter(|s| !s.trim().is_empty()) {
+        let out = run_git_full(
+            repo,
+            &[
+                "apply",
+                "--cached",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+                "-",
+            ],
+            Some(patch.as_bytes()),
+            &[],
+        )?;
+        if !out.success {
+            return Err(format_cmd_error("git stage hunk failed", &out));
+        }
+        return Ok(OkResponse { ok: true });
+    }
+    if all {
+        let out = run_git_full(repo, &["add", "-A"], None, &[])?;
+        if !out.success {
+            return Err(format_cmd_error("git add -A failed", &out));
+        }
+        return Ok(OkResponse { ok: true });
+    }
+    let rel = validate_repo_relative_path(
+        path.ok_or_else(|| anyhow!("Specify `path`, `hunkPatch`, or `all: true`"))?,
+    )?;
+    let out = run_git_full(repo, &["add", "--", &rel], None, &[])?;
+    if !out.success {
+        return Err(format_cmd_error("git stage failed", &out));
+    }
+    Ok(OkResponse { ok: true })
+}
+
+pub fn git_unstage_local(
+    repo: &Path,
+    path: Option<&str>,
+    hunk_patch: Option<&str>,
+    all: bool,
+) -> Result<OkResponse> {
+    if let Some(patch) = hunk_patch.filter(|s| !s.trim().is_empty()) {
+        let out = run_git_full(
+            repo,
+            &[
+                "apply",
+                "--cached",
+                "--reverse",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+                "-",
+            ],
+            Some(patch.as_bytes()),
+            &[],
+        )?;
+        if !out.success {
+            return Err(format_cmd_error("git unstage hunk failed", &out));
+        }
+        return Ok(OkResponse { ok: true });
+    }
+    if all {
+        let out = run_git_full(repo, &["reset", "HEAD"], None, &[])?;
+        if !out.success {
+            // Unborn HEAD fallback (initial commit with no HEAD yet).
+            let fallback =
+                run_git_full(repo, &["rm", "-r", "--cached", "--quiet", "."], None, &[])?;
+            if !fallback.success {
+                return Err(format_cmd_error("git unstage all failed", &out));
+            }
+        }
+        return Ok(OkResponse { ok: true });
+    }
+    let rel = validate_repo_relative_path(
+        path.ok_or_else(|| anyhow!("Specify `path`, `hunkPatch`, or `all: true`"))?,
+    )?;
+    let out = run_git_full(repo, &["reset", "HEAD", "--", &rel], None, &[])?;
+    if !out.success {
+        let fallback = run_git_full(repo, &["rm", "--cached", "--quiet", "--", &rel], None, &[])?;
+        if !fallback.success {
+            return Err(format_cmd_error("git unstage failed", &out));
+        }
+    }
+    Ok(OkResponse { ok: true })
+}
+
+pub fn git_discard_local(repo: &Path, path: &str, hunk_patch: Option<&str>) -> Result<OkResponse> {
+    if let Some(patch) = hunk_patch.filter(|s| !s.trim().is_empty()) {
+        let out = run_git_full(
+            repo,
+            &[
+                "apply",
+                "--reverse",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+                "-",
+            ],
+            Some(patch.as_bytes()),
+            &[],
+        )?;
+        if !out.success {
+            return Err(format_cmd_error("git discard hunk failed", &out));
+        }
+        return Ok(OkResponse { ok: true });
+    }
+
+    let rel = validate_repo_relative_path(path)?;
+    let tracked = run_git_full(
+        repo,
+        &["ls-files", "--error-unmatch", "--", &rel],
+        None,
+        &[],
+    )?
+    .success;
+    if tracked {
+        let out = run_git_full(repo, &["checkout", "--", &rel], None, &[])?;
+        if !out.success {
+            return Err(format_cmd_error("git discard failed", &out));
+        }
+    } else {
+        let target = repo.join(&rel);
+        if target.exists() {
+            let canon_repo = fs::canonicalize(repo)?;
+            let canon_target = fs::canonicalize(&target)?;
+            if !canon_target.starts_with(&canon_repo) || canon_target == canon_repo {
+                bail!("Refusing to remove path outside repository");
+            }
+            if canon_target.is_dir() {
+                fs::remove_dir_all(&canon_target)?;
+            } else {
+                fs::remove_file(&canon_target)?;
+            }
+        }
+    }
+    Ok(OkResponse { ok: true })
+}
+
+pub fn git_commit_local(repo: &Path, message: &str, amend: bool) -> Result<GitCommitResponse> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() && !amend {
+        bail!("Commit message cannot be empty");
+    }
+    let mut args: Vec<&str> = vec!["commit"];
+    if amend {
+        args.push("--amend");
+        if trimmed.is_empty() {
+            args.push("--no-edit");
+        } else {
+            args.push("-m");
+            args.push(trimmed);
+        }
+    } else {
+        args.push("-m");
+        args.push(trimmed);
+    }
+    let out = run_git_full(repo, &args, None, &[])?;
+    if !out.success {
+        return Err(format_cmd_error("git commit failed", &out));
+    }
+    let sha = run_git_full(repo, &["rev-parse", "--short", "HEAD"], None, &[])
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| o.stdout.trim().to_string())
+        .unwrap_or_default();
+    let summary = run_git_full(repo, &["log", "-1", "--pretty=%s"], None, &[])
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| trimmed.lines().next().unwrap_or("").to_string());
+    Ok(GitCommitResponse { sha, summary })
+}
+
+pub fn git_push_local(
+    repo: &Path,
+    force_with_lease: bool,
+    set_upstream: bool,
+) -> Result<GitPushResponse> {
+    let mut owned_args: Vec<String> = vec!["push".to_string()];
+    if force_with_lease {
+        owned_args.push("--force-with-lease".to_string());
+    }
+    if set_upstream {
+        let branch_out = run_git_full(repo, &["rev-parse", "--abbrev-ref", "HEAD"], None, &[])?;
+        let branch = branch_out.stdout.trim();
+        if branch_out.success && !branch.is_empty() && branch != "HEAD" {
+            owned_args.push("-u".to_string());
+            owned_args.push("origin".to_string());
+            owned_args.push(branch.to_string());
+        }
+    }
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let out = run_git_full(repo, &arg_refs, None, &[])?;
+    let combined = combine_stdout_stderr(&out);
+    if !out.success {
+        bail!("git push failed: {combined}");
+    }
+    Ok(GitPushResponse {
+        ok: true,
+        output: combined,
+    })
+}
+
+pub fn git_get_conflicts_local(repo: &Path) -> Result<GitConflictsResponse> {
+    let out = run_git_full(repo, &["diff", "--name-only", "--diff-filter=U"], None, &[])?;
+    if !out.success {
+        return Ok(GitConflictsResponse::default());
+    }
+    let files = out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    Ok(GitConflictsResponse { files })
+}
+
+fn parse_github_run_id_from_url(url: &str) -> Option<u64> {
+    let idx = url.find("/actions/runs/")?;
+    let rest = &url[idx + "/actions/runs/".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+pub fn git_get_pr_checks_local(repo: &Path) -> Result<GitPrChecksResponse> {
+    let out = match run_gh_full(
+        repo,
+        &[
+            "pr",
+            "view",
+            "--json",
+            "number,title,url,state,statusCheckRollup",
+        ],
+    ) {
+        Ok(o) => o,
+        Err(_) => return Ok(GitPrChecksResponse::default()),
+    };
+    if !out.success {
+        return Ok(GitPrChecksResponse::default());
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&out.stdout) else {
+        return Ok(GitPrChecksResponse::default());
+    };
+    let pr_number = v.get("number").and_then(|x| x.as_u64());
+    let pr_url = v.get("url").and_then(|x| x.as_str()).map(str::to_string);
+    let pr_title = v.get("title").and_then(|x| x.as_str()).map(str::to_string);
+    let state = v.get("state").and_then(|x| x.as_str()).map(str::to_string);
+
+    let mut checks = Vec::new();
+    if let Some(arr) = v.get("statusCheckRollup").and_then(|x| x.as_array()) {
+        for item in arr {
+            let name = item
+                .get("name")
+                .or_else(|| item.get("context"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("check")
+                .to_string();
+            let status = item
+                .get("status")
+                .or_else(|| item.get("state"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            let conclusion = item
+                .get("conclusion")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    item.get("state")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .map(|s| s.to_ascii_lowercase());
+            let url = item
+                .get("detailsUrl")
+                .or_else(|| item.get("targetUrl"))
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let run_id = url.as_deref().and_then(parse_github_run_id_from_url);
+            checks.push(PrCheckItem {
+                name,
+                status,
+                conclusion,
+                run_id,
+                url,
+            });
+        }
+    }
+
+    Ok(GitPrChecksResponse {
+        pr_number,
+        pr_url,
+        pr_title,
+        state,
+        checks,
+    })
+}
+
+pub fn git_get_failed_check_logs_local(
+    repo: &Path,
+    run_id: Option<u64>,
+) -> Result<GitFailedCheckLogsResponse> {
+    let resolved_run_id = match run_id {
+        Some(id) => id,
+        None => {
+            // 1. Inspect current PR's failing checks for a workflow run_id.
+            let pr = git_get_pr_checks_local(repo)?;
+            let from_pr = pr.checks.iter().find_map(|c| {
+                let failed = matches!(
+                    c.conclusion.as_deref(),
+                    Some("failure" | "timed_out" | "cancelled" | "action_required" | "error")
+                );
+                if failed {
+                    c.run_id
+                } else {
+                    None
+                }
+            });
+            if let Some(id) = from_pr {
+                id
+            } else {
+                // 2. Fallback: latest failed GitHub Actions run on the current branch.
+                let branch = run_git_full(repo, &["rev-parse", "--abbrev-ref", "HEAD"], None, &[])
+                    .ok()
+                    .filter(|o| o.success)
+                    .map(|o| o.stdout.trim().to_string())
+                    .filter(|b| !b.is_empty() && b != "HEAD");
+                let mut list_args = vec![
+                    "run",
+                    "list",
+                    "--status",
+                    "failure",
+                    "--limit",
+                    "1",
+                    "--json",
+                    "databaseId",
+                ];
+                let branch_ref;
+                if let Some(ref b) = branch {
+                    branch_ref = b.as_str();
+                    list_args.push("--branch");
+                    list_args.push(branch_ref);
+                }
+                let list_out = run_gh_full(repo, &list_args)?;
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&list_out.stdout).unwrap_or_default();
+                parsed
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|row| row.get("databaseId"))
+                    .and_then(|id| id.as_u64())
+                    .ok_or_else(|| anyhow!("No failed GitHub Actions run found for this branch"))?
+            }
+        }
+    };
+
+    let run_id_str = resolved_run_id.to_string();
+    let out = run_gh_full(repo, &["run", "view", &run_id_str, "--log-failed"])?;
+    if !out.success {
+        return Err(format_cmd_error("gh run view --log-failed failed", &out));
+    }
+
+    let mut logs = out.stdout;
+    if logs.len() > MAX_FAILED_LOGS_BYTES {
+        let mut start = logs.len() - MAX_FAILED_LOGS_BYTES;
+        while start < logs.len() && !logs.is_char_boundary(start) {
+            start += 1;
+        }
+        logs = format!("...[truncated earlier log lines]...\n{}", &logs[start..]);
+    }
+    let summary = format!("Failed check logs for GitHub Actions run #{resolved_run_id}");
+    Ok(GitFailedCheckLogsResponse { logs, summary })
+}
+
+pub fn git_create_pr_local(
+    repo: &Path,
+    title: &str,
+    body: Option<&str>,
+    base: Option<&str>,
+    draft: bool,
+) -> Result<GitCreatePrResponse> {
+    let trimmed_title = title.trim();
+    if trimmed_title.is_empty() {
+        bail!("Pull request title cannot be empty");
+    }
+    let body_str = body.unwrap_or("");
+    let mut args = vec!["pr", "create", "--title", trimmed_title, "--body", body_str];
+    let base_clean = base.and_then(validate_git_ref_arg);
+    if let Some(b) = base_clean {
+        args.push("--base");
+        args.push(b);
+    }
+    if draft {
+        args.push("--draft");
+    }
+    let out = run_gh_full(repo, &args)?;
+    if !out.success {
+        return Err(format_cmd_error("gh pr create failed", &out));
+    }
+    let url = out
+        .stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("http://") || l.starts_with("https://"))
+        .unwrap_or_else(|| out.stdout.trim())
+        .to_string();
+    let number = url
+        .rsplit('/')
+        .next()
+        .and_then(|seg| seg.parse::<u64>().ok());
+    Ok(GitCreatePrResponse { url, number })
+}
+
+pub fn git_merge_pr_local(
+    repo: &Path,
+    method: Option<&str>,
+    delete_branch: bool,
+) -> Result<GitMergePrResponse> {
+    let method_flag = match method
+        .map(str::trim)
+        .unwrap_or("squash")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "merge" => "--merge",
+        "rebase" => "--rebase",
+        "squash" | "" => "--squash",
+        other => bail!("Unsupported PR merge method '{other}' (expected squash, merge, or rebase)"),
+    };
+    let mut args = vec!["pr", "merge", method_flag];
+    if delete_branch {
+        args.push("--delete-branch");
+    }
+    let out = run_gh_full(repo, &args)?;
+    let combined = combine_stdout_stderr(&out);
+    if !out.success {
+        bail!("gh pr merge failed: {combined}");
+    }
+    Ok(GitMergePrResponse {
+        ok: true,
+        output: combined,
+    })
+}
+
+fn combine_stdout_stderr(out: &CommandOutput) -> String {
+    let s = out.stdout.trim();
+    let e = out.stderr.trim();
+    match (s.is_empty(), e.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => s.to_string(),
+        (true, false) => e.to_string(),
+        (false, false) => format!("{s}\n{e}"),
+    }
+}
+
+// ============================================================================
+// 6. Local Workspace File Checkpoints (`git write-tree` with temp index)
+// ============================================================================
+
+fn checkpoint_store_path(app_dir: &Path, session_id: &str) -> PathBuf {
+    let safe_id: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(120)
+        .collect();
+    app_dir
+        .join(DESKTOP_STATE_DIR)
+        .join("checkpoints")
+        .join(format!("{safe_id}.json"))
+}
+
+pub fn list_workspace_checkpoints_local(
+    app_dir: &Path,
+    session_id: &str,
+) -> WorkspaceCheckpointsResponse {
+    let path = checkpoint_store_path(app_dir, session_id);
+    let checkpoints = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<WorkspaceCheckpoint>>(&raw).ok())
+        .unwrap_or_default();
+    WorkspaceCheckpointsResponse { checkpoints }
+}
+
+fn save_workspace_checkpoints_local(
+    app_dir: &Path,
+    session_id: &str,
+    checkpoints: &[WorkspaceCheckpoint],
+) -> Result<()> {
+    let path = checkpoint_store_path(app_dir, session_id);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(checkpoints)?;
+    fs::write(&path, json)?;
+    Ok(())
+}
+
+pub fn create_workspace_checkpoint_local(
+    app_dir: &Path,
+    session_id: &str,
+    repo: &Path,
+    label: Option<&str>,
+) -> Result<CreateCheckpointResponse> {
+    if !repo.is_dir() {
+        bail!("Workspace directory does not exist: {}", repo.display());
+    }
+    let seq = LOCAL_OP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_index =
+        std::env::temp_dir().join(format!("gato-ckpt-idx-{}-{seq}", std::process::id()));
+    struct RemoveTmpIndex(PathBuf);
+    impl Drop for RemoveTmpIndex {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = RemoveTmpIndex(tmp_index.clone());
+    let tmp_index_str = tmp_index.to_string_lossy().into_owned();
+    let idx_env = [("GIT_INDEX_FILE", tmp_index_str.as_str())];
+
+    // Seed temporary index from HEAD (if it exists) without touching real `.git/index`.
+    let _ = run_git_full(repo, &["read-tree", "HEAD"], None, &idx_env);
+    let add_out = run_git_full(repo, &["add", "-A"], None, &idx_env)?;
+    if !add_out.success {
+        return Err(format_cmd_error("checkpoint git add failed", &add_out));
+    }
+    let tree_out = run_git_full(repo, &["write-tree"], None, &idx_env)?;
+    if !tree_out.success {
+        return Err(format_cmd_error(
+            "checkpoint git write-tree failed",
+            &tree_out,
+        ));
+    }
+    let tree_sha = tree_out.stdout.trim().to_string();
+    if tree_sha.is_empty() {
+        bail!("git write-tree returned empty SHA");
+    }
+
+    let dirty_files = run_git_full(repo, &["status", "--porcelain"], None, &[])
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| o.stdout.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0);
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let created_at = format_unix_secs_iso8601(now_secs);
+    let id = format!("ckpt-{now_secs}-{seq}");
+    let label_str = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Checkpoint ({dirty_files} dirty)"));
+
+    let checkpoint = WorkspaceCheckpoint {
+        id,
+        tree_sha,
+        label: label_str,
+        created_at,
+        dirty_files,
+    };
+
+    let mut list = list_workspace_checkpoints_local(app_dir, session_id).checkpoints;
+    list.push(checkpoint.clone());
+    if list.len() > MAX_CHECKPOINTS_PER_SESSION {
+        let excess = list.len() - MAX_CHECKPOINTS_PER_SESSION;
+        list.drain(0..excess);
+    }
+    save_workspace_checkpoints_local(app_dir, session_id, &list)?;
+
+    Ok(CreateCheckpointResponse { checkpoint })
+}
+
+pub fn restore_workspace_checkpoint_local(
+    app_dir: &Path,
+    session_id: &str,
+    repo: &Path,
+    checkpoint_id: &str,
+) -> Result<RestoreCheckpointResponse> {
+    let list = list_workspace_checkpoints_local(app_dir, session_id).checkpoints;
+    let ckpt = list
+        .iter()
+        .find(|c| c.id == checkpoint_id)
+        .ok_or_else(|| anyhow!("Workspace checkpoint '{checkpoint_id}' not found"))?;
+    let tree_sha = validate_git_ref_arg(&ckpt.tree_sha)
+        .ok_or_else(|| anyhow!("Invalid checkpoint tree SHA"))?;
+
+    let seq = LOCAL_OP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_index =
+        std::env::temp_dir().join(format!("gato-ckpt-restore-{}-{seq}", std::process::id()));
+    struct RemoveTmpIndex(PathBuf);
+    impl Drop for RemoveTmpIndex {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = RemoveTmpIndex(tmp_index.clone());
+    let tmp_index_str = tmp_index.to_string_lossy().into_owned();
+    let idx_env = [("GIT_INDEX_FILE", tmp_index_str.as_str())];
+
+    // Snapshot current workspace paths to remove files added after the checkpoint.
+    let _ = run_git_full(repo, &["read-tree", "HEAD"], None, &idx_env);
+    let _ = run_git_full(repo, &["add", "-A"], None, &idx_env);
+    let cur_tree = run_git_full(repo, &["write-tree"], None, &idx_env)
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| o.stdout.trim().to_string())
+        .unwrap_or_default();
+
+    let mut files_to_remove: Vec<String> = Vec::new();
+    let mut restored_files = 0usize;
+    if !cur_tree.is_empty() && cur_tree != tree_sha {
+        if let Ok(diff) = run_git_full(
+            repo,
+            &["diff-tree", "-r", "--name-status", tree_sha, &cur_tree],
+            None,
+            &[],
+        ) {
+            if diff.success {
+                for line in diff.stdout.lines() {
+                    let mut parts = line.split('\t');
+                    let Some(status) = parts.next() else {
+                        continue;
+                    };
+                    let Some(rel) = parts.next() else {
+                        continue;
+                    };
+                    restored_files += 1;
+                    // File was added AFTER the checkpoint -> remove on restore.
+                    if status.starts_with('A') && !rel.starts_with(".aoe-uploads/") {
+                        files_to_remove.push(rel.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Load checkpoint tree into temporary index and write all files back to worktree.
+    let read_out = run_git_full(repo, &["read-tree", "--empty"], None, &idx_env)?;
+    if !read_out.success {
+        return Err(format_cmd_error(
+            "checkpoint read-tree empty failed",
+            &read_out,
+        ));
+    }
+    let load_out = run_git_full(repo, &["read-tree", tree_sha], None, &idx_env)?;
+    if !load_out.success {
+        return Err(format_cmd_error("checkpoint read-tree failed", &load_out));
+    }
+    let co_out = run_git_full(repo, &["checkout-index", "-a", "-f"], None, &idx_env)?;
+    if !co_out.success {
+        return Err(format_cmd_error(
+            "checkpoint checkout-index failed",
+            &co_out,
+        ));
+    }
+
+    let canon_repo = fs::canonicalize(repo).ok();
+    for rel in files_to_remove {
+        if let Ok(safe_rel) = validate_repo_relative_path(&rel) {
+            let p = repo.join(&safe_rel);
+            if let (Some(ref root), Ok(canon_p)) = (&canon_repo, fs::canonicalize(&p)) {
+                if canon_p.starts_with(root) && canon_p != *root && canon_p.is_file() {
+                    let _ = fs::remove_file(&canon_p);
+                }
+            }
+        }
+    }
+
+    Ok(RestoreCheckpointResponse {
+        ok: true,
+        restored_files,
+    })
+}
+
+// ============================================================================
+// 7. Notification Sounds, Local Config Update & Desktop Caffeinate Fallback
+// ============================================================================
+
+const MAX_CONCURRENT_SOUNDS: usize = 4;
+static ACTIVE_SOUND_PLAYS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "macos")]
+const MACOS_BUILTIN_SOUNDS: &[&str] = &[
+    "Glass.aiff",
+    "Ping.aiff",
+    "Pop.aiff",
+    "Submarine.aiff",
+    "Hero.aiff",
+    "Funk.aiff",
+    "Purr.aiff",
+    "Tink.aiff",
+];
+
+fn is_safe_sound_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains("..") {
+        return false;
+    }
+    let mut comps = Path::new(trimmed).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn read_selected_sound_from_config(app_dir: &Path) -> String {
+    let raw = match fs::read_to_string(app_dir.join("config.toml")) {
+        Ok(s) => s,
+        Err(_) => return String::new(),
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+        return String::new();
+    };
+    doc.get("sound")
+        .and_then(|s| s.as_table())
+        .and_then(|t| {
+            t.get("on_waiting")
+                .or_else(|| t.get("on_idle"))
+                .or_else(|| t.get("selected"))
+        })
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn list_notification_sounds_local(app_dir: &Path) -> NotificationSoundsResponse {
+    let mut sounds = Vec::new();
+    let sounds_dir = app_dir.join("sounds");
+    if let Ok(entries) = fs::read_dir(&sounds_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "wav" | "ogg" | "aiff" | "mp3" | "m4a") {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    sounds.push(name.to_string());
+                }
+            }
+        }
+    }
+    sounds.sort();
+
+    #[cfg(target_os = "macos")]
+    if sounds.is_empty() {
+        for name in MACOS_BUILTIN_SOUNDS {
+            if Path::new("/System/Library/Sounds").join(name).is_file() {
+                sounds.push((*name).to_string());
+            }
+        }
+    }
+
+    let mut selected = read_selected_sound_from_config(app_dir);
+    if selected.is_empty() {
+        selected = sounds.first().cloned().unwrap_or_default();
+    }
+    NotificationSoundsResponse { sounds, selected }
+}
+
+pub fn resolve_sound_file_path(app_dir: &Path, requested: Option<&str>) -> Option<PathBuf> {
+    let candidate = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let info = list_notification_sounds_local(app_dir);
+            if !info.selected.is_empty() {
+                Some(info.selected)
+            } else {
+                info.sounds.into_iter().next()
+            }
+        })?;
+
+    if !is_safe_sound_filename(&candidate) {
+        return None;
+    }
+
+    let sounds_dir = app_dir.join("sounds");
+    let direct = sounds_dir.join(&candidate);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    for ext in ["wav", "ogg", "aiff", "mp3"] {
+        let with_ext = sounds_dir.join(format!("{candidate}.{ext}"));
+        if with_ext.is_file() {
+            return Some(with_ext);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let sys_dir = Path::new("/System/Library/Sounds");
+        let direct_sys = sys_dir.join(&candidate);
+        if direct_sys.is_file() {
+            return Some(direct_sys);
+        }
+        let with_aiff = sys_dir.join(format!("{candidate}.aiff"));
+        if with_aiff.is_file() {
+            return Some(with_aiff);
+        }
+    }
+
+    None
+}
+
+/// Play a notification sound asynchronously without blocking the caller or UI thread.
+pub fn play_notification_sound_local(app_dir: &Path, sound: Option<&str>) -> Result<OkResponse> {
+    let Some(path) = resolve_sound_file_path(app_dir, sound) else {
+        return Ok(OkResponse { ok: false });
+    };
+
+    if ACTIVE_SOUND_PLAYS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < MAX_CONCURRENT_SOUNDS).then_some(cur + 1)
+        })
+        .is_err()
+    {
+        return Ok(OkResponse { ok: true });
+    }
+
+    let path_str = path.to_string_lossy().into_owned();
+    std::thread::spawn(move || {
+        struct SlotDrop;
+        impl Drop for SlotDrop {
+            fn drop(&mut self) {
+                ACTIVE_SOUND_PLAYS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _guard = SlotDrop;
+
+        #[cfg(target_os = "macos")]
+        let child_res = Command::new("afplay")
+            .arg(&path_str)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+
+        #[cfg(target_os = "linux")]
+        let child_res = {
+            let ext = Path::new(&path_str)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("wav");
+            if ext.eq_ignore_ascii_case("ogg") {
+                if let Some(bin) = env_path::resolve_binary("paplay") {
+                    Command::new(bin)
+                        .arg(&path_str)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                } else if let Some(bin) = env_path::resolve_binary("aplay") {
+                    Command::new(bin)
+                        .arg(&path_str)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                } else {
+                    return;
+                }
+            } else if let Some(bin) =
+                env_path::resolve_binary("paplay").or_else(|| env_path::resolve_binary("aplay"))
+            {
+                Command::new(bin)
+                    .arg(&path_str)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            } else {
+                return;
+            }
+        };
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let child_res: std::io::Result<Child> = {
+            let _ = path_str;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unsupported OS",
+            ))
+        };
+
+        if let Ok(mut ch) = child_res {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                match ch.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                }
+            }
+        }
+    });
+
+    Ok(OkResponse { ok: true })
+}
+
+/// Convert a dotted setting key (e.g. `"session.prevent_sleep_when_active"`) and JSON value
+/// into a nested JSON object suitable for `PATCH /api/settings`.
+pub fn build_settings_patch_json(key: &str, value: serde_json::Value) -> Result<serde_json::Value> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        bail!("Setting key cannot be empty");
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.iter().any(|p| p.trim().is_empty()) {
+        bail!("Invalid setting key '{key}'");
+    }
+    let mut cur = value;
+    for seg in parts.into_iter().rev() {
+        let mut obj = serde_json::Map::new();
+        obj.insert(seg.trim().to_string(), cur);
+        cur = serde_json::Value::Object(obj);
+    }
+    Ok(cur)
+}
+
+/// Local fallback: update a dotted key inside `<app_dir>/config.toml` when `gato serve` is offline.
+pub fn update_local_config_toml_setting(
+    app_dir: &Path,
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<()> {
+    let parts: Vec<&str> = key.trim().split('.').collect();
+    if parts.is_empty() || parts.iter().any(|p| p.trim().is_empty()) {
+        bail!("Invalid setting key '{key}'");
+    }
+    let toml_val = json_to_toml_value(value)
+        .ok_or_else(|| anyhow!("Cannot encode setting value for '{key}' as TOML"))?;
+
+    let config_path = app_dir.join("config.toml");
+    let mut doc: toml::Value = fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|raw| toml::from_str(&raw).ok())
+        .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
+
+    let mut cursor = &mut doc;
+    for &seg in &parts[..parts.len() - 1] {
+        let tbl = cursor
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("Config path conflict at '{seg}'"))?;
+        cursor = tbl
+            .entry(seg.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    }
+    let last = parts[parts.len() - 1];
+    let tbl = cursor
+        .as_table_mut()
+        .ok_or_else(|| anyhow!("Config parent for '{last}' is not a table"))?;
+    tbl.insert(last.to_string(), toml_val);
+
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let rendered = toml::to_string_pretty(&doc)?;
+    fs::write(&config_path, rendered)?;
+    Ok(())
+}
+
+fn json_to_toml_value(v: &serde_json::Value) -> Option<toml::Value> {
+    match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(b) => Some(toml::Value::Boolean(*b)),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(toml::Value::Integer(i))
+            } else {
+                n.as_f64().map(toml::Value::Float)
+            }
+        }
+        serde_json::Value::String(s) => Some(toml::Value::String(s.clone())),
+        serde_json::Value::Array(arr) => {
+            let items: Option<Vec<toml::Value>> = arr.iter().map(json_to_toml_value).collect();
+            items.map(toml::Value::Array)
+        }
+        serde_json::Value::Object(map) => {
+            let mut tbl = toml::map::Map::new();
+            for (k, val) in map {
+                if let Some(tv) = json_to_toml_value(val) {
+                    tbl.insert(k.clone(), tv);
+                }
+            }
+            Some(toml::Value::Table(tbl))
+        }
+    }
+}
+
+pub fn read_local_prevent_sleep(app_dir: &Path) -> bool {
+    fs::read_to_string(app_dir.join("config.toml"))
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+        .and_then(|doc| {
+            doc.get("session")
+                .and_then(|s| s.get("prevent_sleep_when_active"))
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(false)
+}
+
+/// Optional desktop-owned sleep-inhibitor process (`caffeinate -i -w <pid>` on macOS,
+/// `systemd-inhibit` on Linux) used as fallback when `gato serve` isn't holding one.
+pub struct DesktopCaffeinate {
+    child: Mutex<Option<Child>>,
+}
+
+impl Default for DesktopCaffeinate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopCaffeinate {
+    pub fn new() -> Self {
+        Self {
+            child: Mutex::new(None),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        let Ok(mut guard) = self.child.lock() else {
+            return false;
+        };
+        if let Some(ref mut ch) = *guard {
+            match ch.try_wait() {
+                Ok(None) => return true,
+                _ => *guard = None,
+            }
+        }
+        false
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> bool {
+        let Ok(mut guard) = self.child.lock() else {
+            return false;
+        };
+        if !enabled {
+            if let Some(mut ch) = guard.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            return false;
+        }
+        if let Some(ref mut ch) = *guard {
+            if matches!(ch.try_wait(), Ok(None)) {
+                return true;
+            }
+            *guard = None;
+        }
+
+        #[cfg(target_os = "macos")]
+        let spawned = Command::new("caffeinate")
+            .args(["-i", "-w", &std::process::id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok();
+
+        #[cfg(target_os = "linux")]
+        let spawned = env_path::resolve_binary("systemd-inhibit").and_then(|bin| {
+            Command::new(bin)
+                .args([
+                    "--what=idle:sleep",
+                    "--who=Gato Desktop",
+                    "--why=Keep awake while AI agents are active",
+                    "cat",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        });
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let spawned: Option<Child> = None;
+
+        *guard = spawned;
+        guard.is_some()
+    }
+
+    pub fn stop_sync(&self) {
+        let _ = self.set_enabled(false);
+    }
+}
+
+impl Drop for DesktopCaffeinate {
+    fn drop(&mut self) {
+        self.stop_sync();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1620,5 +2913,149 @@ mod tests {
         );
         assert_eq!(sanitize_notification_subtitle(Some("   ")), None);
         assert_eq!(sanitize_notification_subtitle(None), None);
+    }
+
+    #[test]
+    fn validates_repo_relative_paths_and_parses_gh_run_ids() {
+        assert_eq!(
+            validate_repo_relative_path("src/lib.rs").unwrap(),
+            "src/lib.rs"
+        );
+        assert!(validate_repo_relative_path("../secret").is_err());
+        assert!(validate_repo_relative_path("/etc/passwd").is_err());
+        assert!(validate_repo_relative_path("  ").is_err());
+
+        assert_eq!(
+            parse_github_run_id_from_url(
+                "https://github.com/org/repo/actions/runs/9876543210/job/12345"
+            ),
+            Some(9876543210)
+        );
+        assert_eq!(
+            parse_github_run_id_from_url("https://github.com/org/repo/pull/42"),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_settings_patch_json_and_updates_local_config_toml() {
+        let patch =
+            build_settings_patch_json("session.prevent_sleep_when_active", serde_json::json!(true))
+                .unwrap();
+        assert_eq!(
+            patch,
+            serde_json::json!({ "session": { "prevent_sleep_when_active": true } })
+        );
+        assert!(build_settings_patch_json("", serde_json::json!(1)).is_err());
+        assert!(build_settings_patch_json("a..b", serde_json::json!(1)).is_err());
+
+        let app_dir = TempDir::new().unwrap();
+        assert!(!read_local_prevent_sleep(app_dir.path()));
+        update_local_config_toml_setting(
+            app_dir.path(),
+            "session.prevent_sleep_when_active",
+            &serde_json::json!(true),
+        )
+        .unwrap();
+        assert!(read_local_prevent_sleep(app_dir.path()));
+    }
+
+    #[test]
+    fn discovers_local_sounds_and_blocks_path_traversal() {
+        let app_dir = TempDir::new().unwrap();
+        let sounds_dir = app_dir.path().join("sounds");
+        fs::create_dir_all(&sounds_dir).unwrap();
+        fs::write(sounds_dir.join("wololo.wav"), b"RIFF").unwrap();
+        fs::write(sounds_dir.join("rogan.ogg"), b"OggS").unwrap();
+        fs::write(app_dir.path().join("outside.wav"), b"RIFF").unwrap();
+
+        let listed = list_notification_sounds_local(app_dir.path());
+        assert_eq!(listed.sounds, vec!["rogan.ogg", "wololo.wav"]);
+        assert_eq!(listed.selected, "rogan.ogg");
+
+        assert_eq!(
+            resolve_sound_file_path(app_dir.path(), Some("wololo.wav")),
+            Some(sounds_dir.join("wololo.wav"))
+        );
+        assert_eq!(
+            resolve_sound_file_path(app_dir.path(), Some("wololo")),
+            Some(sounds_dir.join("wololo.wav"))
+        );
+        assert_eq!(
+            resolve_sound_file_path(app_dir.path(), Some("../outside.wav")),
+            None
+        );
+        assert_eq!(
+            resolve_sound_file_path(app_dir.path(), Some("/etc/passwd")),
+            None
+        );
+    }
+
+    #[test]
+    fn local_git_stage_unstage_discard_commit_and_checkpoints_work_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let app_dir = tmp.path().join("app");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+
+        assert!(run_git_full(&repo, &["init"], None, &[]).unwrap().success);
+        assert!(
+            run_git_full(
+                &repo,
+                &["config", "user.email", "gato@example.com"],
+                None,
+                &[]
+            )
+            .unwrap()
+            .success
+        );
+        assert!(
+            run_git_full(&repo, &["config", "user.name", "Gato Test"], None, &[])
+                .unwrap()
+                .success
+        );
+
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        git_stage_local(&repo, Some("a.txt"), None, false).unwrap();
+        let commit1 = git_commit_local(&repo, "initial commit", false).unwrap();
+        assert!(!commit1.sha.is_empty());
+        assert_eq!(commit1.summary, "initial commit");
+
+        // Edit tracked file + stage + unstage + discard
+        fs::write(repo.join("a.txt"), "v2-dirty\n").unwrap();
+        git_stage_local(&repo, Some("a.txt"), None, false).unwrap();
+        git_unstage_local(&repo, Some("a.txt"), None, false).unwrap();
+        git_discard_local(&repo, "a.txt", None).unwrap();
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "v1\n");
+
+        // Create checkpoint with dirty change, then mutate & add extra file, then restore!
+        fs::write(repo.join("a.txt"), "checkpoint-state\n").unwrap();
+        let created =
+            create_workspace_checkpoint_local(&app_dir, "sess-1", &repo, Some("before turn"))
+                .unwrap();
+        assert_eq!(created.checkpoint.label, "before turn");
+        assert_eq!(created.checkpoint.dirty_files, 1);
+
+        // Verify real git index is still clean (staged nothing).
+        let cached = run_git_full(&repo, &["diff", "--cached", "--name-only"], None, &[]).unwrap();
+        assert!(cached.stdout.trim().is_empty());
+
+        fs::write(repo.join("a.txt"), "after-turn-edit\n").unwrap();
+        fs::write(repo.join("extra.txt"), "new file\n").unwrap();
+
+        let restored =
+            restore_workspace_checkpoint_local(&app_dir, "sess-1", &repo, &created.checkpoint.id)
+                .unwrap();
+        assert!(restored.ok);
+        assert!(restored.restored_files >= 1);
+        assert_eq!(
+            fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "checkpoint-state\n"
+        );
+        assert!(!repo.join("extra.txt").exists());
+
+        let conflicts = git_get_conflicts_local(&repo).unwrap();
+        assert!(conflicts.files.is_empty());
     }
 }

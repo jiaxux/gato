@@ -159,6 +159,12 @@ pub struct GatoSession {
     pub chat_active: bool,
     #[serde(default)]
     pub swarm_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_status: Option<String>,
+    #[serde(default)]
+    pub hibernated: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -845,7 +851,7 @@ pub struct SessionChatTimeline {
     pub saved_at_ms: Option<u64>,
 }
 
-/// Base64 image attachment uploaded via `send_acp_prompt`.
+/// Base64 image or file resource attachment uploaded via `send_acp_prompt`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpPromptImage {
@@ -855,6 +861,208 @@ pub struct AcpPromptImage {
     pub mime_type: String,
     #[serde(default)]
     pub name: Option<String>,
+    /// Optional explicit ACP attachment kind (`"image"`, `"resource"`, or `"audio"`).
+    /// When omitted, inferred from `mime_type` (`image/*` -> `"image"`, `audio/*` -> `"audio"`,
+    /// everything else -> `"resource"`).
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+// ============================================================================
+// File Uploads, Prompt Queue, Usage, Checkpoints, Git Write & Hub Models (#13)
+// ============================================================================
+
+/// Generic `{ ok: boolean }` IPC response.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OkResponse {
+    pub ok: bool,
+}
+
+/// Staged file metadata returned by `stage_local_files` and `upload_session_file`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedFileResult {
+    pub path: String,
+    pub relative_path: String,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    pub is_image: bool,
+}
+
+/// Normalized response from `paste_session_image`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasteImageResponse {
+    pub path: String,
+}
+
+/// Single queued prompt item returned by `list_prompt_queue` / `enqueue_prompt`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptQueueItem {
+    pub id: String,
+    #[serde(alias = "text")]
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptQueueResponse {
+    #[serde(default)]
+    pub items: Vec<PromptQueueItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnqueuePromptResponse {
+    pub item: PromptQueueItem,
+}
+
+/// Token & context-window usage summary returned by `get_session_usage`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SessionUsageResponse {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Workspace file checkpoint snapshot metadata (`git write-tree`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceCheckpoint {
+    pub id: String,
+    pub tree_sha: String,
+    pub label: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub dirty_files: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceCheckpointsResponse {
+    #[serde(default)]
+    pub checkpoints: Vec<WorkspaceCheckpoint>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateCheckpointResponse {
+    pub checkpoint: WorkspaceCheckpoint,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestoreCheckpointResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub restored_files: usize,
+}
+
+/// Git commit result returned by `git_commit`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitCommitResponse {
+    pub sha: String,
+    pub summary: String,
+}
+
+/// Git push result returned by `git_push`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitPushResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub output: String,
+}
+
+/// Unmerged / conflicted files list returned by `git_get_conflicts`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitConflictsResponse {
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+/// Individual PR check item returned inside `GitPrChecksResponse`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrCheckItem {
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// PR metadata + CI checks list returned by `git_get_pr_checks`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitPrChecksResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub checks: Vec<PrCheckItem>,
+}
+
+/// Failed CI check logs returned by `git_get_failed_check_logs`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitFailedCheckLogsResponse {
+    #[serde(default)]
+    pub logs: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
+/// PR creation result returned by `git_create_pr`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitCreatePrResponse {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+}
+
+/// PR merge result returned by `git_merge_pr`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitMergePrResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub output: String,
+}
+
+/// Dynamic SSH port forward info returned by `forward_remote_port`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForwardedPortInfo {
+    pub local_port: u16,
+    pub url: String,
+}
+
+/// Caffeinate / keep-awake status returned by `get_caffeinate_status` / `set_caffeinate_enabled`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CaffeinateStatus {
+    pub enabled: bool,
+    pub active: bool,
+}
+
+/// Notification sounds list + currently selected sound returned by `list_notification_sounds`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationSoundsResponse {
+    #[serde(default)]
+    pub sounds: Vec<String>,
+    #[serde(default)]
+    pub selected: String,
 }
 
 // ============================================================================

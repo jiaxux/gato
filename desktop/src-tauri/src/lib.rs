@@ -14,6 +14,7 @@ pub mod media_protocol;
 pub mod models;
 pub mod mux_native;
 pub mod notif_icons;
+pub mod preview_webview;
 pub mod pty_pool;
 pub mod remote_machines;
 pub mod resume_state;
@@ -21,6 +22,7 @@ pub mod session_snapshots;
 pub mod side_question;
 pub mod slash_commands;
 pub mod transcript_reader;
+pub mod uploads;
 pub mod watcher;
 pub mod workspace_ops;
 
@@ -31,26 +33,32 @@ use tauri::{Emitter, Manager, RunEvent, State};
 
 use crate::bridge::{GatoBridge, SharedBridge};
 use crate::models::{
-    AcpPromptImage, AgentInfo, AppBootstrapInfo, ChatMessagesResponse, ChatPeersResponse,
-    CreateSessionPayload, DeleteSessionOptions, DiffFileContent, DiffFilesResponse, GatoSession,
-    InstructChatPayload, InstructChatResponse, LocalMediaInfo, ProfileInfo, PtyAttachResult,
-    PtyEvent, PtyPaneKind, RemoteMachineStatus, SendChatPayload, SendChatResponse,
+    AcpPromptImage, AgentInfo, AppBootstrapInfo, CaffeinateStatus, ChatMessagesResponse,
+    ChatPeersResponse, CreateCheckpointResponse, CreateSessionPayload, DeleteSessionOptions,
+    DiffFileContent, DiffFilesResponse, EnqueuePromptResponse, ForwardedPortInfo, GatoSession,
+    GitCommitResponse, GitConflictsResponse, GitCreatePrResponse, GitFailedCheckLogsResponse,
+    GitMergePrResponse, GitPrChecksResponse, GitPushResponse, InstructChatPayload,
+    InstructChatResponse, LocalMediaInfo, NotificationSoundsResponse, OkResponse,
+    PasteImageResponse, ProfileInfo, PromptQueueResponse, PtyAttachResult, PtyEvent, PtyPaneKind,
+    RemoteMachineStatus, RestoreCheckpointResponse, SendChatPayload, SendChatResponse,
     SessionChatTimeline, SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse,
-    SessionsEnvelope, SideQuestionEvent, SideQuestionRequest, SshHostEntry, ThemePalette,
-    ThemeSummary, WorkspaceMediaEntry,
+    SessionUsageResponse, SessionsEnvelope, SideQuestionEvent, SideQuestionRequest, SshHostEntry,
+    StagedFileResult, ThemePalette, ThemeSummary, WorkspaceCheckpointsResponse,
+    WorkspaceMediaEntry,
 };
 use crate::pty_pool::{AttachMode, AttachRequest, PtyPool, SharedPtyPool};
 use crate::remote_machines::{
     build_remote_pty_command, parse_remote_session_id, RemoteMachineManager,
 };
 use crate::side_question::SideQuestionManager;
-use crate::workspace_ops::{GitQuickStatus, ProjectAction};
+use crate::workspace_ops::{DesktopCaffeinate, GitQuickStatus, ProjectAction};
 
 pub struct DesktopState {
     pub bridge: SharedBridge,
     pub pty_pool: SharedPtyPool,
     pub remote_machines: Arc<RemoteMachineManager>,
     pub side_questions: Arc<SideQuestionManager>,
+    pub caffeinate: Arc<DesktopCaffeinate>,
     pub media_server: Option<media_protocol::MediaServerInfo>,
     _watcher: std::sync::Mutex<Option<watcher::WatcherGuard>>,
 }
@@ -619,11 +627,47 @@ async fn paste_session_image(
     id: String,
     data_base64: String,
     mime: Option<String>,
-) -> Result<serde_json::Value, String> {
+) -> Result<PasteImageResponse, String> {
     state
         .bridge
         .paste_session_image(&id, &data_base64, mime.as_deref().unwrap_or("image/png"))
         .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn stage_local_files(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    paths: Vec<String>,
+) -> Result<Vec<StagedFileResult>, String> {
+    state
+        .bridge
+        .stage_local_files(&session_id, &paths)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn upload_session_file(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    filename: String,
+    mime: Option<String>,
+    data_base64: String,
+) -> Result<StagedFileResult, String> {
+    state
+        .bridge
+        .upload_session_file(&session_id, &filename, mime.as_deref(), &data_base64)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pick_upload_files() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(uploads::pick_upload_files)
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -1444,6 +1488,488 @@ async fn cancel_side_question(
 }
 
 // ============================================================================
+// Prompt Queue, Session Usage & Workspace File Checkpoints (#13)
+// ============================================================================
+
+#[tauri::command]
+async fn list_prompt_queue(
+    state: State<'_, DesktopState>,
+    session_id: String,
+) -> Result<PromptQueueResponse, String> {
+    state
+        .bridge
+        .list_prompt_queue(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn enqueue_prompt(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    prompt: String,
+) -> Result<EnqueuePromptResponse, String> {
+    state
+        .bridge
+        .enqueue_prompt(&session_id, &prompt)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_queued_prompt(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    item_id: String,
+    prompt: String,
+) -> Result<OkResponse, String> {
+    state
+        .bridge
+        .update_queued_prompt(&session_id, &item_id, &prompt)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_queued_prompt(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    item_id: String,
+) -> Result<OkResponse, String> {
+    state
+        .bridge
+        .delete_queued_prompt(&session_id, &item_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn merge_send_prompt_queue(
+    state: State<'_, DesktopState>,
+    session_id: String,
+) -> Result<OkResponse, String> {
+    state
+        .bridge
+        .merge_send_prompt_queue(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_session_usage(
+    state: State<'_, DesktopState>,
+    session_id: String,
+) -> Result<SessionUsageResponse, String> {
+    state
+        .bridge
+        .get_session_usage(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_workspace_checkpoints(
+    state: State<'_, DesktopState>,
+    session_id: String,
+) -> Result<WorkspaceCheckpointsResponse, String> {
+    state
+        .bridge
+        .list_workspace_checkpoints(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_workspace_checkpoint(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    label: Option<String>,
+) -> Result<CreateCheckpointResponse, String> {
+    state
+        .bridge
+        .create_workspace_checkpoint(&session_id, label.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restore_workspace_checkpoint(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    checkpoint_id: String,
+) -> Result<RestoreCheckpointResponse, String> {
+    state
+        .bridge
+        .restore_workspace_checkpoint(&session_id, &checkpoint_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ============================================================================
+// Git Write, PR/CI, Remote SSH Port Forwarding & Native Child Webview Preview
+// ============================================================================
+
+#[tauri::command]
+async fn git_stage(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    path: Option<String>,
+    hunk_patch: Option<String>,
+    all: Option<bool>,
+) -> Result<OkResponse, String> {
+    state
+        .bridge
+        .git_stage(
+            &session_id,
+            path.as_deref(),
+            hunk_patch.as_deref(),
+            all.unwrap_or(false),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn git_unstage(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    path: Option<String>,
+    hunk_patch: Option<String>,
+    all: Option<bool>,
+) -> Result<OkResponse, String> {
+    state
+        .bridge
+        .git_unstage(
+            &session_id,
+            path.as_deref(),
+            hunk_patch.as_deref(),
+            all.unwrap_or(false),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn git_discard(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    path: String,
+    hunk_patch: Option<String>,
+) -> Result<OkResponse, String> {
+    state
+        .bridge
+        .git_discard(&session_id, &path, hunk_patch.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn git_commit(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    message: String,
+    amend: Option<bool>,
+) -> Result<GitCommitResponse, String> {
+    state
+        .bridge
+        .git_commit(&session_id, &message, amend.unwrap_or(false))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn git_push(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    force_with_lease: Option<bool>,
+    set_upstream: Option<bool>,
+) -> Result<GitPushResponse, String> {
+    state
+        .bridge
+        .git_push(
+            &session_id,
+            force_with_lease.unwrap_or(false),
+            set_upstream.unwrap_or(false),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn git_get_conflicts(
+    state: State<'_, DesktopState>,
+    session_id: String,
+) -> Result<GitConflictsResponse, String> {
+    state
+        .bridge
+        .git_get_conflicts(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn git_get_pr_checks(
+    state: State<'_, DesktopState>,
+    session_id: String,
+) -> Result<GitPrChecksResponse, String> {
+    state
+        .bridge
+        .git_get_pr_checks(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn git_get_failed_check_logs(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    run_id: Option<u64>,
+) -> Result<GitFailedCheckLogsResponse, String> {
+    state
+        .bridge
+        .git_get_failed_check_logs(&session_id, run_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn git_create_pr(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    title: String,
+    body: Option<String>,
+    base: Option<String>,
+    draft: Option<bool>,
+) -> Result<GitCreatePrResponse, String> {
+    state
+        .bridge
+        .git_create_pr(
+            &session_id,
+            &title,
+            body.as_deref(),
+            base.as_deref(),
+            draft.unwrap_or(false),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn git_merge_pr(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    method: Option<String>,
+    delete_branch: Option<bool>,
+) -> Result<GitMergePrResponse, String> {
+    state
+        .bridge
+        .git_merge_pr(
+            &session_id,
+            method.as_deref(),
+            delete_branch.unwrap_or(false),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn forward_remote_port(
+    state: State<'_, DesktopState>,
+    host: String,
+    remote_port: u16,
+) -> Result<ForwardedPortInfo, String> {
+    state
+        .remote_machines
+        .forward_remote_port(&host, remote_port)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_webview_open(
+    app: tauri::AppHandle,
+    label: String,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<OkResponse, String> {
+    preview_webview::open(&app, &label, &url, x, y, width, height).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_webview_bounds(
+    app: tauri::AppHandle,
+    label: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<OkResponse, String> {
+    preview_webview::set_bounds(&app, &label, x, y, width, height).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_webview_navigate(
+    app: tauri::AppHandle,
+    label: String,
+    url: String,
+) -> Result<OkResponse, String> {
+    preview_webview::navigate(&app, &label, &url).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_webview_eval(
+    app: tauri::AppHandle,
+    label: String,
+    script: String,
+) -> Result<OkResponse, String> {
+    preview_webview::eval(&app, &label, &script).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_webview_close(app: tauri::AppHandle, label: String) -> Result<OkResponse, String> {
+    preview_webview::close(&app, &label).map_err(|e| e.to_string())
+}
+
+// ============================================================================
+// Desktop Hub, Settings, Sounds, Caffeinate, Worktree Meta & Hibernation (#13)
+// ============================================================================
+
+#[tauri::command]
+async fn get_settings_schema(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    state
+        .bridge
+        .get_settings_schema()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_setting(
+    state: State<'_, DesktopState>,
+    key: String,
+    value: serde_json::Value,
+) -> Result<OkResponse, String> {
+    state
+        .bridge
+        .update_setting(&key, value)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_mcp_servers(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    state
+        .bridge
+        .list_mcp_servers()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_skills(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    state.bridge.list_skills().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_plugins(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    state.bridge.list_plugins().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_fleet_status(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    state
+        .bridge
+        .get_fleet_status()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_caffeinate_status(state: State<'_, DesktopState>) -> Result<CaffeinateStatus, String> {
+    state
+        .bridge
+        .get_caffeinate_status(&state.caffeinate)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_caffeinate_enabled(
+    state: State<'_, DesktopState>,
+    enabled: bool,
+) -> Result<CaffeinateStatus, String> {
+    state
+        .bridge
+        .set_caffeinate_enabled(enabled, &state.caffeinate)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_notification_sounds(
+    state: State<'_, DesktopState>,
+) -> Result<NotificationSoundsResponse, String> {
+    state
+        .bridge
+        .list_notification_sounds()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn play_notification_sound(
+    state: State<'_, DesktopState>,
+    sound: Option<String>,
+) -> Result<OkResponse, String> {
+    let app_dir = state.bridge.app_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        workspace_ops::play_notification_sound_local(&app_dir, sound.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_session_checkpoint_meta(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    comment: Option<String>,
+    workspace_status: Option<String>,
+) -> Result<OkResponse, String> {
+    state
+        .bridge
+        .set_session_checkpoint_meta(&session_id, comment.as_deref(), workspace_status.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn hibernate_session(
+    state: State<'_, DesktopState>,
+    session_id: String,
+) -> Result<OkResponse, String> {
+    let pool_for_snap = Arc::clone(&state.pty_pool);
+    let sid_for_snap = session_id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        pool_for_snap.capture_and_save_live_snapshot(&sid_for_snap, PtyPaneKind::Agent);
+        pool_for_snap.capture_and_save_live_snapshot(&sid_for_snap, PtyPaneKind::Terminal);
+    })
+    .await;
+    state
+        .pty_pool
+        .terminate_direct_for_session(&session_id, &[PtyPaneKind::Agent]);
+    state
+        .bridge
+        .hibernate_session(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ============================================================================
 // Window Chrome & App Entrypoint
 // ============================================================================
 
@@ -1513,6 +2039,8 @@ pub fn run() {
     let pty_pool_for_exit = Arc::clone(&pty_pool);
     let side_questions = Arc::new(SideQuestionManager::new());
     let side_questions_for_exit = Arc::clone(&side_questions);
+    let caffeinate = Arc::new(DesktopCaffeinate::new());
+    let caffeinate_for_exit = Arc::clone(&caffeinate);
 
     // Bind the authenticated loopback HTTP/1.1 Range media server synchronously
     // BEFORE `setup()` so `bootstrap()` always returns url+token with zero race.
@@ -1533,6 +2061,7 @@ pub fn run() {
         pty_pool,
         remote_machines,
         side_questions,
+        caffeinate,
         media_server: media_server_info,
         _watcher: std::sync::Mutex::new(None),
     };
@@ -1623,6 +2152,9 @@ pub fn run() {
             set_session_color,
             send_session_input,
             paste_session_image,
+            stage_local_files,
+            upload_session_file,
+            pick_upload_files,
             list_session_files,
             read_session_file,
             set_diff_base,
@@ -1662,6 +2194,43 @@ pub fn run() {
             send_slash_command,
             ask_side_question,
             cancel_side_question,
+            list_prompt_queue,
+            enqueue_prompt,
+            update_queued_prompt,
+            delete_queued_prompt,
+            merge_send_prompt_queue,
+            get_session_usage,
+            list_workspace_checkpoints,
+            create_workspace_checkpoint,
+            restore_workspace_checkpoint,
+            git_stage,
+            git_unstage,
+            git_discard,
+            git_commit,
+            git_push,
+            git_get_conflicts,
+            git_get_pr_checks,
+            git_get_failed_check_logs,
+            git_create_pr,
+            git_merge_pr,
+            forward_remote_port,
+            preview_webview_open,
+            preview_webview_bounds,
+            preview_webview_navigate,
+            preview_webview_eval,
+            preview_webview_close,
+            get_settings_schema,
+            update_setting,
+            list_mcp_servers,
+            list_skills,
+            list_plugins,
+            get_fleet_status,
+            get_caffeinate_status,
+            set_caffeinate_enabled,
+            list_notification_sounds,
+            play_notification_sound,
+            set_session_checkpoint_meta,
+            hibernate_session,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Gato Desktop");
@@ -1683,6 +2252,7 @@ pub fn run() {
             pty_pool_for_exit.detach_all();
             remote_machines_for_exit.disconnect_all_sync();
             side_questions_for_exit.cancel_all_sync();
+            caffeinate_for_exit.stop_sync();
         }
         _ => {}
     });
