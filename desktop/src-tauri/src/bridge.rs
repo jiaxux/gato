@@ -30,14 +30,16 @@ use crate::models::{
     GitPrChecksResponse, GitPushResponse, InstructChatPayload, InstructChatResponse,
     NotificationSoundsResponse, OkResponse, PasteImageResponse, ProfileInfo, PromptQueueItem,
     PromptQueueResponse, RestoreCheckpointResponse, SendChatPayload, SendChatResponse,
-    SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse, SessionUsageResponse,
-    SessionsEnvelope, StagedFileResult, WorkspaceCheckpointsResponse, WorkspaceRepoSummary,
+    SessionDirResponse, SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse,
+    SessionUsageResponse, SessionsEnvelope, StagedFileResult, WorkspaceCheckpointsResponse,
+    WorkspaceRepoSummary,
 };
 use crate::mux_native::PaneStatusMeta;
 use crate::pty_pool::{CONTAINER_TERMINAL_PREFIX, SESSION_PREFIX, TERMINAL_PREFIX, TOOL_PREFIX};
 use crate::remote_machines::{
     format_unix_secs_iso8601, parse_remote_session_id, rewrite_remote_session_api_path,
-    tag_remote_session_with_group, RemoteMachineManager, RemoteTranscriptResult,
+    ssh_list_remote_dir, ssh_read_remote_file, tag_remote_session_with_group, RemoteMachineManager,
+    RemoteTranscriptResult,
 };
 use crate::uploads;
 use crate::workspace_ops::{self, DesktopCaffeinate};
@@ -1139,6 +1141,96 @@ impl GatoBridge {
             .filter(|p| !p.trim().is_empty())
     }
 
+    async fn resolve_session_location(&self, id: &str) -> Result<SessionLocation> {
+        if let Some((host, _remote_id)) = parse_remote_session_id(id) {
+            let project_path = self
+                .resolve_remote_session_project_path(id)
+                .await
+                .ok_or_else(|| {
+                    anyhow!("Could not resolve remote workspace path for session '{id}'")
+                })?;
+            let has_daemon_tunnel = match self.remote_machines.as_ref() {
+                Some(mgr) => mgr.get_endpoint_for_host(&host).await.is_some(),
+                None => false,
+            };
+            return Ok(SessionLocation::RemoteSynced {
+                host,
+                project_path,
+                has_daemon_tunnel,
+            });
+        }
+
+        let dir = self.app_dir.clone();
+        let id_owned = id.to_string();
+        let disk_sess = tokio::task::spawn_blocking(move || {
+            read_sessions_from_disk(&dir)
+                .sessions
+                .into_iter()
+                .find(|s| s.id == id_owned)
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let sess = if let Some(s) = disk_sess {
+            Some(s)
+        } else if let Ok(env) = self.list_local_sessions(Some("all")).await {
+            env.sessions.into_iter().find(|s| s.id == id)
+        } else {
+            None
+        };
+
+        let Some(sess) = sess else {
+            bail!("Could not resolve session '{id}'");
+        };
+
+        if let Some(ssh_host) = sess
+            .ssh_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(SessionLocation::UnmanagedSsh {
+                host: ssh_host.to_string(),
+                project_path: sess.project_path,
+            });
+        }
+
+        let expanded = expand_local_tilde_path(&sess.project_path)
+            .ok_or_else(|| anyhow!("Session '{id}' has no workspace project_path"))?;
+        Ok(SessionLocation::Local {
+            project_path: expanded,
+        })
+    }
+
+    pub async fn list_session_dir(
+        &self,
+        id: &str,
+        rel_path: Option<&str>,
+        show_hidden: bool,
+    ) -> Result<SessionDirResponse> {
+        match self.resolve_session_location(id).await? {
+            SessionLocation::Local { project_path } => {
+                let rel_owned = rel_path.map(str::to_string);
+                tokio::task::spawn_blocking(move || {
+                    workspace_ops::list_local_session_dir(
+                        &project_path,
+                        rel_owned.as_deref(),
+                        show_hidden,
+                    )
+                })
+                .await
+                .context("list_local_session_dir task join failed")?
+            }
+            SessionLocation::RemoteSynced {
+                host, project_path, ..
+            }
+            | SessionLocation::UnmanagedSsh { host, project_path } => {
+                ssh_list_remote_dir(&host, &project_path, rel_path, show_hidden).await
+            }
+        }
+    }
+
     pub async fn list_session_files(&self, id: &str) -> Result<SessionFilesResponse> {
         self.get_json(&format!("/api/sessions/{}/acp/files", url_encode(id)))
             .await
@@ -1149,12 +1241,61 @@ impl GatoBridge {
         id: &str,
         rel_path: &str,
     ) -> Result<SessionFileContentResponse> {
-        self.get_json(&format!(
+        let daemon_url = format!(
             "/api/sessions/{}/file?path={}",
             url_encode(id),
             url_encode(rel_path)
-        ))
-        .await
+        );
+
+        match self.resolve_session_location(id).await {
+            Ok(SessionLocation::Local { project_path }) => {
+                match self
+                    .get_json::<SessionFileContentResponse>(&daemon_url)
+                    .await
+                {
+                    Ok(resp) => Ok(resp),
+                    Err(daemon_err) => {
+                        let rel_owned = rel_path.to_string();
+                        match tokio::task::spawn_blocking(move || {
+                            workspace_ops::read_local_session_file(&project_path, &rel_owned)
+                        })
+                        .await
+                        {
+                            Ok(Ok(local_resp)) => Ok(local_resp),
+                            Ok(Err(local_err)) => {
+                                tracing::debug!(
+                                    session_id = %id,
+                                    daemon_err = %daemon_err,
+                                    local_err = %local_err,
+                                    "Both daemon and confined local read_session_file failed"
+                                );
+                                Err(local_err)
+                            }
+                            Err(_) => Err(daemon_err),
+                        }
+                    }
+                }
+            }
+            Ok(SessionLocation::RemoteSynced {
+                host,
+                project_path,
+                has_daemon_tunnel,
+            }) => {
+                if has_daemon_tunnel {
+                    if let Ok(resp) = self
+                        .get_json::<SessionFileContentResponse>(&daemon_url)
+                        .await
+                    {
+                        return Ok(resp);
+                    }
+                }
+                ssh_read_remote_file(&host, &project_path, rel_path).await
+            }
+            Ok(SessionLocation::UnmanagedSsh { host, project_path }) => {
+                ssh_read_remote_file(&host, &project_path, rel_path).await
+            }
+            Err(_) => self.get_json(&daemon_url).await,
+        }
     }
 
     pub async fn set_diff_base(
@@ -1331,21 +1472,72 @@ impl GatoBridge {
     }
 
     pub async fn open_terminal(&self, id: &str, index: u32) -> Result<serde_json::Value> {
-        let path = if index == 0 {
+        self.open_terminal_with_size(id, index, None, None).await
+    }
+
+    pub async fn open_terminal_with_size(
+        &self,
+        id: &str,
+        index: u32,
+        cols: Option<u16>,
+        rows: Option<u16>,
+    ) -> Result<serde_json::Value> {
+        let mut params = Vec::new();
+        if index > 0 {
+            params.push(format!("index={index}"));
+        }
+        if let (Some(c), Some(r)) = (cols, rows) {
+            if c > 0 && r > 0 {
+                params.push(format!("cols={c}"));
+                params.push(format!("rows={r}"));
+            }
+        }
+        let path = if params.is_empty() {
             format!("/api/sessions/{}/terminal", url_encode(id))
         } else {
-            format!("/api/sessions/{}/terminal?index={index}", url_encode(id))
+            format!(
+                "/api/sessions/{}/terminal?{}",
+                url_encode(id),
+                params.join("&")
+            )
         };
         self.post_empty_json(&path).await
     }
 
+    pub async fn close_terminal(&self, id: &str, index: u32) -> Result<serde_json::Value> {
+        let path = format!("/api/sessions/{}/terminal?index={index}", url_encode(id));
+        self.request_json(Method::DELETE, &path, None::<&()>).await
+    }
+
     pub async fn open_container_terminal(&self, id: &str, index: u32) -> Result<serde_json::Value> {
-        let path = if index == 0 {
+        self.open_container_terminal_with_size(id, index, None, None)
+            .await
+    }
+
+    pub async fn open_container_terminal_with_size(
+        &self,
+        id: &str,
+        index: u32,
+        cols: Option<u16>,
+        rows: Option<u16>,
+    ) -> Result<serde_json::Value> {
+        let mut params = Vec::new();
+        if index > 0 {
+            params.push(format!("index={index}"));
+        }
+        if let (Some(c), Some(r)) = (cols, rows) {
+            if c > 0 && r > 0 {
+                params.push(format!("cols={c}"));
+                params.push(format!("rows={r}"));
+            }
+        }
+        let path = if params.is_empty() {
             format!("/api/sessions/{}/container-terminal", url_encode(id))
         } else {
             format!(
-                "/api/sessions/{}/container-terminal?index={index}",
-                url_encode(id)
+                "/api/sessions/{}/container-terminal?{}",
+                url_encode(id),
+                params.join("&")
             )
         };
         self.post_empty_json(&path).await
@@ -1528,8 +1720,17 @@ impl GatoBridge {
     }
 
     pub async fn send_chat_message(&self, req: &SendChatPayload) -> Result<SendChatResponse> {
+        let mut stamped = req.clone();
+        if stamped
+            .source_tool
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            stamped.source_tool = Some("desktop".to_string());
+        }
         match self
-            .request_json_checked(Method::POST, "/api/chat/send", Some(req))
+            .request_json_checked(Method::POST, "/api/chat/send", Some(&stamped))
             .await
         {
             Ok(res) => Ok(res),
@@ -1539,7 +1740,7 @@ impl GatoBridge {
                     error = %err_detail,
                     "Daemon send_chat_message unavailable; falling back to `gato chat` CLI"
                 );
-                self.send_chat_message_via_cli(req).await
+                self.send_chat_message_via_cli(&stamped).await
             }
             Err(err) => Err(err.into_anyhow(&Method::POST, "/api/chat/send")),
         }
@@ -1549,8 +1750,17 @@ impl GatoBridge {
         &self,
         req: &InstructChatPayload,
     ) -> Result<InstructChatResponse> {
+        let mut stamped = req.clone();
+        if stamped
+            .source_tool
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            stamped.source_tool = Some("desktop".to_string());
+        }
         match self
-            .request_json_checked(Method::POST, "/api/chat/instruct", Some(req))
+            .request_json_checked(Method::POST, "/api/chat/instruct", Some(&stamped))
             .await
         {
             Ok(res) => Ok(res),
@@ -1560,7 +1770,7 @@ impl GatoBridge {
                     error = %err_detail,
                     "Daemon instruct_chat_agent unavailable; falling back to `gato chat` CLI"
                 );
-                self.instruct_chat_agent_via_cli(req).await
+                self.instruct_chat_agent_via_cli(&stamped).await
             }
             Err(err) => Err(err.into_anyhow(&Method::POST, "/api/chat/instruct")),
         }
@@ -2914,6 +3124,21 @@ fn should_fallback_route_or_offline(err: &BridgeHttpError) -> bool {
                 ))
         }
     }
+}
+
+enum SessionLocation {
+    Local {
+        project_path: PathBuf,
+    },
+    RemoteSynced {
+        host: String,
+        project_path: String,
+        has_daemon_tunnel: bool,
+    },
+    UnmanagedSsh {
+        host: String,
+        project_path: String,
+    },
 }
 
 fn expand_local_tilde_path(raw: &str) -> Option<PathBuf> {
@@ -5956,6 +6181,7 @@ localhost\thttp://127.0.0.1:8080/?token=secret123
             deliver: false,
             revive: false,
             profile: Some("main".into()),
+            source_tool: None,
         };
         assert_eq!(
             build_cli_send_chat_args("main", &reply_req).unwrap(),
@@ -5986,6 +6212,7 @@ localhost\thttp://127.0.0.1:8080/?token=secret123
             deliver: true,
             revive: true,
             profile: None,
+            source_tool: Some("desktop".into()),
         };
         assert_eq!(
             build_cli_send_chat_args("main", &ask_req).unwrap(),
@@ -6015,6 +6242,7 @@ localhost\thttp://127.0.0.1:8080/?token=secret123
             deliver: true,
             revive: false,
             profile: None,
+            source_tool: None,
         };
         assert_eq!(
             build_cli_send_chat_args("main", &send_req).unwrap(),
@@ -6044,6 +6272,7 @@ localhost\thttp://127.0.0.1:8080/?token=secret123
             deliver: false,
             revive: true,
             profile: None,
+            source_tool: None,
         };
         assert_eq!(
             build_cli_send_chat_args("main", &bc_req).unwrap(),

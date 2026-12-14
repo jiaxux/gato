@@ -164,6 +164,8 @@ pub struct AttachRequest {
     pub title: String,
     pub working_dir: String,
     pub pane_kind: PtyPaneKind,
+    /// Terminal tab index (0 = primary shell, 1..N = additional shell tabs).
+    pub terminal_index: u32,
     pub cols: u16,
     pub rows: u16,
     pub tool: Option<String>,
@@ -312,6 +314,17 @@ pub fn id_suffix(session_id: &str) -> String {
     format!("_{short}")
 }
 
+/// Short ID suffix with optional `_t<index>` tail for additional paired terminals
+/// (matching `src/tmux/terminal_session.rs::PairedTerminal::name_suffix`).
+pub fn id_suffix_indexed(session_id: &str, terminal_index: u32) -> String {
+    let base = id_suffix(session_id);
+    if terminal_index == 0 {
+        base
+    } else {
+        format!("{base}_t{terminal_index}")
+    }
+}
+
 /// Sanitize a session title into mux/tmux-safe characters (max 20 chars),
 /// matching `src/tmux/session.rs::sanitize_session_name`.
 pub fn sanitize_session_name(title: &str) -> String {
@@ -333,15 +346,30 @@ pub fn sanitize_session_name(title: &str) -> String {
     }
 }
 
-/// Match a live mux/tmux session name against a Gato session ID and pane kind.
-/// Works identically for both `gato __muxd` and `tmux`, even after renames
-/// because `_<id8>` is immutable.
+/// Match a live mux/tmux session name against a Gato session ID and pane kind
+/// (index 0 for terminals).
 pub fn match_live_tmux_session<'a>(
     live_names: impl IntoIterator<Item = &'a str>,
     session_id: &str,
     pane_kind: PtyPaneKind,
 ) -> Option<String> {
-    let suffix = id_suffix(session_id);
+    match_live_tmux_session_indexed(live_names, session_id, pane_kind, 0)
+}
+
+/// Match a live mux/tmux session name against a Gato session ID, pane kind, and
+/// `terminal_index` (`_{id8}` for index 0, `_{id8}_t{index}` for index >= 1).
+pub fn match_live_tmux_session_indexed<'a>(
+    live_names: impl IntoIterator<Item = &'a str>,
+    session_id: &str,
+    pane_kind: PtyPaneKind,
+    terminal_index: u32,
+) -> Option<String> {
+    let suffix = match pane_kind {
+        PtyPaneKind::Terminal | PtyPaneKind::ContainerTerminal => {
+            id_suffix_indexed(session_id, terminal_index)
+        }
+        PtyPaneKind::Agent | PtyPaneKind::Lazygit => id_suffix(session_id),
+    };
     for name in live_names {
         let matched = match pane_kind {
             PtyPaneKind::Agent => {
@@ -411,62 +439,6 @@ fn tmux_session_has_live_pane(socket: &TmuxSocket, tmux_session: &str) -> bool {
         .any(|line| line.trim() == "0")
 }
 
-fn ensure_lazygit_tmux_session(
-    socket: &TmuxSocket,
-    session_id: &str,
-    title: &str,
-    working_dir: &str,
-) -> Result<String> {
-    let tmux_bin =
-        resolve_tmux_binary().ok_or_else(|| anyhow!("tmux binary not found on this machine"))?;
-    let live = list_live_tmux_sessions_uncached(socket);
-    if let Some(existing) = match_live_tmux_session(
-        live.iter().map(String::as_str),
-        session_id,
-        PtyPaneKind::Lazygit,
-    ) {
-        return Ok(existing);
-    }
-
-    let safe_title = sanitize_session_name(title);
-    let short_id: String = session_id.chars().take(8).collect();
-    let name = format!("{TOOL_PREFIX}lazygit_{safe_title}_{short_id}");
-    let lazygit_prog = resolve_cmd_program("lazygit");
-
-    let mut cmd = Command::new(&tmux_bin);
-    socket.apply_to_command(&mut cmd);
-    cmd.env("PATH", env_path::enriched_path_os())
-        .env_remove("TMUX")
-        .args([
-            "new-session",
-            "-d",
-            "-s",
-            &name,
-            "-c",
-            if working_dir.trim().is_empty() {
-                "."
-            } else {
-                working_dir
-            },
-            &lazygit_prog,
-        ]);
-    let out = cmd
-        .output()
-        .context("failed to spawn lazygit tmux session")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("Failed to start lazygit session: {}", stderr.trim());
-    }
-    let mut opt = Command::new(&tmux_bin);
-    socket.apply_to_command(&mut opt);
-    let _ = opt
-        .env_remove("TMUX")
-        .args(["set-option", "-t", &format!("={name}"), "status", "off"])
-        .output();
-
-    Ok(name)
-}
-
 fn send_tmux_refresh_client_async(socket: TmuxSocket, tmux_session: String) {
     let Some(tmux_bin) = resolve_tmux_binary() else {
         return;
@@ -482,11 +454,35 @@ fn send_tmux_refresh_client_async(socket: TmuxSocket, tmux_session: String) {
 }
 
 pub fn make_pty_key(session_id: &str, pane_kind: PtyPaneKind) -> String {
-    format!("{session_id}:{}", pane_kind.as_str())
+    make_pty_key_indexed(session_id, pane_kind, 0)
+}
+
+pub fn make_pty_key_indexed(
+    session_id: &str,
+    pane_kind: PtyPaneKind,
+    terminal_index: u32,
+) -> String {
+    if matches!(
+        pane_kind,
+        PtyPaneKind::Terminal | PtyPaneKind::ContainerTerminal
+    ) && terminal_index > 0
+    {
+        format!("{session_id}:{}:t{terminal_index}", pane_kind.as_str())
+    } else {
+        format!("{session_id}:{}", pane_kind.as_str())
+    }
 }
 
 pub fn parse_pty_key(key: &str) -> Option<(&str, &str)> {
-    key.rsplit_once(':')
+    let (prefix, last) = key.rsplit_once(':')?;
+    if last.starts_with('t') && last.len() > 1 && last[1..].bytes().all(|b| b.is_ascii_digit()) {
+        if let Some((sid, kind_part)) = prefix.rsplit_once(':') {
+            if matches!(kind_part, "terminal" | "container_terminal") {
+                return Some((sid, &key[sid.len() + 1..]));
+            }
+        }
+    }
+    Some((prefix, last))
 }
 
 // ============================================================================
@@ -1410,7 +1406,7 @@ impl PtyPool {
         rt_handle: Option<TokioHandle>,
         mode: AttachMode,
     ) -> Result<PtyAttachResult> {
-        let key = make_pty_key(&req.session_id, req.pane_kind);
+        let key = make_pty_key_indexed(&req.session_id, req.pane_kind, req.terminal_index);
         let cols = req.cols.max(20);
         let rows = req.rows.max(5);
 
@@ -1479,7 +1475,10 @@ impl PtyPool {
         let pref = resolve_mux_preference(&cfg);
         let native_sock = mux_native::resolve_native_mux_socket(&self.app_dir);
 
-        if req.remote_attach_cmd.is_some() || pref == MuxPreference::Direct {
+        if req.remote_attach_cmd.is_some()
+            || pref == MuxPreference::Direct
+            || req.pane_kind == PtyPaneKind::Lazygit
+        {
             return self.spawn_direct_pty(&req, &key, cols, rows, on_event, rt_handle);
         }
 
@@ -1503,10 +1502,11 @@ impl PtyPool {
                     panes
                         .iter()
                         .find(|p| {
-                            match_live_tmux_session(
+                            match_live_tmux_session_indexed(
                                 [p.name.as_str()],
                                 &req.session_id,
                                 req.pane_kind,
+                                req.terminal_index,
                             )
                             .is_some()
                         })
@@ -1550,86 +1550,22 @@ impl PtyPool {
                         .map(Some);
                 }
 
-                // For Lazygit when `gato __muxd` is running, host it in muxd so TUI & Desktop share it.
-                if req.pane_kind == PtyPaneKind::Lazygit {
-                    let safe_title = sanitize_session_name(&req.title);
-                    let short_id: String = req.session_id.chars().take(8).collect();
-                    let name = format!("{TOOL_PREFIX}lazygit_{safe_title}_{short_id}");
-                    let wd = resolve_local_working_dir(&req.working_dir);
-                    let lazygit_cmd = env_path::resolve_binary("lazygit")
-                        .map(|p| shell_quote(&p.to_string_lossy()))
-                        .unwrap_or_else(|| "lazygit".to_string());
-                    let mut spawn_env = HashMap::new();
-                    spawn_env.insert(
-                        "PATH".to_string(),
-                        env_path::enriched_path_os().to_string_lossy().into_owned(),
-                    );
-                    let spawn_res = mux_native::spawn_session(
-                        &native_sock,
-                        mux_native::SpawnRequest {
-                            name: name.clone(),
-                            working_dir: wd,
-                            command: Some(lazygit_cmd),
-                            env: spawn_env,
-                            cols,
-                            rows,
-                            scrollback_lines: cfg.mux_scrollback_lines,
-                        },
-                    );
-                    if spawn_res.is_ok()
-                        || spawn_res
-                            .as_ref()
-                            .is_err_and(|e| e.to_string().contains("duplicate"))
-                    {
-                        return pool
-                            .attach_native_mux(
-                                &native_sock,
-                                &name,
-                                &key,
-                                cols,
-                                rows,
-                                on_event.clone(),
-                                rt_handle.clone(),
-                            )
-                            .map(Some);
-                    }
-                }
                 Ok(None)
             }
         };
 
-        let try_tmux = |pool: &Self,
-                        allow_create_lazygit: bool|
-         -> Result<Option<PtyAttachResult>> {
+        let try_tmux = |pool: &Self| -> Result<Option<PtyAttachResult>> {
             if !tmux_available() {
                 return Ok(None);
             }
             let socket = pool.resolve_tmux_socket_cached(Some(&cfg));
-            if req.pane_kind == PtyPaneKind::Lazygit && allow_create_lazygit {
-                let name = ensure_lazygit_tmux_session(
-                    &socket,
-                    &req.session_id,
-                    &req.title,
-                    &req.working_dir,
-                )?;
-                return pool
-                    .attach_tmux(
-                        socket,
-                        &name,
-                        &key,
-                        cols,
-                        rows,
-                        on_event.clone(),
-                        rt_handle.clone(),
-                    )
-                    .map(Some);
-            }
 
             let live = pool.list_live_tmux_sessions_cached(&socket, force_fresh_caches);
-            let matched = match_live_tmux_session(
+            let matched = match_live_tmux_session_indexed(
                 live.iter().map(String::as_str),
                 &req.session_id,
                 req.pane_kind,
+                req.terminal_index,
             )
             .or_else(|| {
                 if force_fresh_caches {
@@ -1637,10 +1573,11 @@ impl PtyPool {
                 }
                 // Cache miss bypass: re-query live tmux once in case the session just started.
                 let fresh = pool.list_live_tmux_sessions_cached(&socket, true);
-                match_live_tmux_session(
+                match_live_tmux_session_indexed(
                     fresh.iter().map(String::as_str),
                     &req.session_id,
                     req.pane_kind,
+                    req.terminal_index,
                 )
             });
 
@@ -1669,10 +1606,11 @@ impl PtyPool {
                 || cfg.tmux_socket_name.is_some();
             if let Some(alt_socket) = alternate_standard_socket(&socket, has_explicit_override) {
                 let alt_live = list_live_tmux_sessions_uncached(&alt_socket);
-                if let Some(tmux_session) = match_live_tmux_session(
+                if let Some(tmux_session) = match_live_tmux_session_indexed(
                     alt_live.iter().map(String::as_str),
                     &req.session_id,
                     req.pane_kind,
+                    req.terminal_index,
                 ) {
                     if !live_only || tmux_session_has_live_pane(&alt_socket, &tmux_session) {
                         if let Ok(mut guard) = pool.tmux_socket_cache.lock() {
@@ -1701,7 +1639,7 @@ impl PtyPool {
         let mut backend_errors: Vec<String> = Vec::new();
         match pref {
             MuxPreference::Tmux => {
-                match try_tmux(self, true) {
+                match try_tmux(self) {
                     Ok(Some(res)) => return Ok(res),
                     Ok(None) => {}
                     Err(e) => {
@@ -1717,9 +1655,15 @@ impl PtyPool {
                         backend_errors.push(format!("native mux: {e}"));
                     }
                 }
-                // Fallback to DirectPty when tmux isn't installed at all (only in Full mode
-                // or for Lazygit, so LiveOnly still lets daemon ensure start muxd first).
-                if !tmux_available() && (!live_only || req.pane_kind == PtyPaneKind::Lazygit) {
+                // Allow clean DirectPty fallback in Full mode for Terminal shells
+                // (even when tmux is installed, e.g. when `gato serve` is offline/stale)
+                // or whenever tmux is not installed at all.
+                if !live_only
+                    && (matches!(
+                        req.pane_kind,
+                        PtyPaneKind::Terminal | PtyPaneKind::ContainerTerminal
+                    ) || !tmux_available())
+                {
                     return self.spawn_direct_pty(&req, &key, cols, rows, on_event, rt_handle);
                 }
             }
@@ -1740,9 +1684,7 @@ impl PtyPool {
                         backend_errors.push(format!("native mux: {e}"));
                     }
                 }
-                // For Lazygit under Auto/Native: attach to existing tmux lazygit if already live,
-                // otherwise spawn directly in `DirectPty` (ZERO tmux required!).
-                match try_tmux(self, false) {
+                match try_tmux(self) {
                     Ok(Some(res)) => return Ok(res),
                     Ok(None) => {}
                     Err(e) => {
@@ -1751,8 +1693,10 @@ impl PtyPool {
                     }
                 }
                 // If neither muxd nor tmux had a live pane, still attach a dead
-                // `remain-on-exit` muxd pane in Full mode so its final output & exit code display.
-                if !live_only && native_skipped_dead {
+                // `remain-on-exit` muxd pane in Full mode for Agent panes so its
+                // final output & exit code display. For Terminal shells, spawn a fresh
+                // DirectPty login shell instead of sticking on a dead/missing daemon shell.
+                if !live_only && native_skipped_dead && req.pane_kind == PtyPaneKind::Agent {
                     match try_native(self, true, None, &mut native_daemon_present) {
                         Ok(Some(res)) => return Ok(res),
                         Ok(None) => {}
@@ -1762,7 +1706,12 @@ impl PtyPool {
                         }
                     }
                 }
-                if req.pane_kind == PtyPaneKind::Lazygit || (!live_only && !tmux_available()) {
+                if !live_only
+                    && (matches!(
+                        req.pane_kind,
+                        PtyPaneKind::Terminal | PtyPaneKind::ContainerTerminal
+                    ) || !tmux_available())
+                {
                     return self.spawn_direct_pty(&req, &key, cols, rows, on_event, rt_handle);
                 }
             }
@@ -2102,8 +2051,21 @@ impl PtyPool {
             })
             .context("openpty failed")?;
 
-        let cmd = build_direct_command(req)?;
-        let label = format!("direct:{}:{}", req.pane_kind.as_str(), req.session_id);
+        let cmd = build_direct_command_with_app_dir(&self.app_dir, req)?;
+        let label = if matches!(
+            req.pane_kind,
+            PtyPaneKind::Terminal | PtyPaneKind::ContainerTerminal
+        ) && req.terminal_index > 0
+        {
+            format!(
+                "direct:{}:{}:t{}",
+                req.pane_kind.as_str(),
+                req.session_id,
+                req.terminal_index
+            )
+        } else {
+            format!("direct:{}:{}", req.pane_kind.as_str(), req.session_id)
+        };
 
         let child = pair
             .slave
@@ -2472,6 +2434,46 @@ impl PtyPool {
         }
     }
 
+    /// Explicitly detach an attach client OR kill an owned `DirectPty` for an
+    /// exact PTY key (e.g. closing an individual terminal tab `sid:terminal:t2`).
+    pub fn terminate_pty_key(&self, key: &str, save_snapshot: bool) {
+        let (attach_target, direct_target) = {
+            let mut pool = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            pool.lru.retain(|k| k != key);
+            let attach = pool.entries.remove(key).map(|pty| {
+                if !save_snapshot {
+                    pty.suppress_snapshot_save.store(true, Ordering::Release);
+                }
+                pty
+            });
+            let direct = pool.direct_entries.remove(key).map(|pty| {
+                if !save_snapshot {
+                    pty.suppress_snapshot_save.store(true, Ordering::Release);
+                }
+                pty
+            });
+            (attach, direct)
+        };
+
+        if attach_target.is_some() || direct_target.is_some() {
+            let app_dir_owned = self.app_dir.clone();
+            thread::spawn(move || {
+                if let Some(pty) = attach_target {
+                    if save_snapshot {
+                        pty.save_snapshot_async_if_enabled(&app_dir_owned, true);
+                    }
+                    pty.detach_client();
+                }
+                if let Some(direct) = direct_target {
+                    if save_snapshot {
+                        direct.save_snapshot_async_if_enabled(&app_dir_owned, false);
+                    }
+                    direct.terminate_owned();
+                }
+            });
+        }
+    }
+
     fn terminate_for_session_inner(
         &self,
         session_id: &str,
@@ -2483,19 +2485,47 @@ impl PtyPool {
         {
             let mut pool = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for &kind in pane_kinds {
-                let key = make_pty_key(session_id, kind);
-                pool.lru.retain(|k| k != &key);
-                if let Some(pty) = pool.entries.remove(&key) {
-                    if !save_snapshots {
-                        pty.suppress_snapshot_save.store(true, Ordering::Release);
+                let exact_key = make_pty_key(session_id, kind);
+                let indexed_prefix =
+                    matches!(kind, PtyPaneKind::Terminal | PtyPaneKind::ContainerTerminal)
+                        .then(|| format!("{exact_key}:t"));
+
+                let matches_kind = |k: &str| {
+                    k == exact_key
+                        || indexed_prefix
+                            .as_deref()
+                            .is_some_and(|pref| k.starts_with(pref))
+                };
+
+                let attach_keys: Vec<String> = pool
+                    .entries
+                    .keys()
+                    .filter(|k| matches_kind(k))
+                    .cloned()
+                    .collect();
+                for k in attach_keys {
+                    pool.lru.retain(|x| x != &k);
+                    if let Some(pty) = pool.entries.remove(&k) {
+                        if !save_snapshots {
+                            pty.suppress_snapshot_save.store(true, Ordering::Release);
+                        }
+                        to_detach.push(pty);
                     }
-                    to_detach.push(pty);
                 }
-                if let Some(direct) = pool.direct_entries.remove(&key) {
-                    if !save_snapshots {
-                        direct.suppress_snapshot_save.store(true, Ordering::Release);
+
+                let direct_keys: Vec<String> = pool
+                    .direct_entries
+                    .keys()
+                    .filter(|k| matches_kind(k))
+                    .cloned()
+                    .collect();
+                for k in direct_keys {
+                    if let Some(direct) = pool.direct_entries.remove(&k) {
+                        if !save_snapshots {
+                            direct.suppress_snapshot_save.store(true, Ordering::Release);
+                        }
+                        to_terminate.push(direct);
                     }
-                    to_terminate.push(direct);
                 }
             }
         }
@@ -2714,10 +2744,25 @@ fn user_shell() -> String {
         .unwrap_or_else(|| "/bin/sh".to_string())
 }
 
-fn resolve_local_working_dir(raw: &str) -> String {
+pub fn expand_local_tilde(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
-    if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
-        return trimmed.to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" || trimmed == "~/" {
+        return dirs::home_dir();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return dirs::home_dir().map(|h| h.join(rest));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn resolve_local_working_dir(raw: &str) -> String {
+    if let Some(expanded) = expand_local_tilde(raw) {
+        if expanded.is_dir() {
+            return expanded.to_string_lossy().into_owned();
+        }
     }
     if let Some(home) = dirs::home_dir() {
         if home.is_dir() {
@@ -2750,49 +2795,163 @@ fn resolve_cmd_program(name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
+fn build_ssh_pty_command(host: &str, remote_cmd: Option<&str>) -> Result<CommandBuilder> {
+    let (dest, port) = parse_ssh_destination(host)?;
+    let mut b = CommandBuilder::new("ssh");
+    b.arg("-t");
+    b.arg("-o");
+    b.arg("ServerAliveInterval=15");
+    b.arg("-o");
+    b.arg("ServerAliveCountMax=3");
+    b.arg("-o");
+    b.arg("ConnectTimeout=10");
+    b.arg("-o");
+    b.arg("IPQoS=none");
+    b.arg("-o");
+    b.arg("Compression=no");
+    b.arg("-o");
+    b.arg("SendEnv=COLORTERM");
+    if let Some(cp) = crate::remote_machines::ssh_control_path() {
+        b.arg("-o");
+        b.arg("ControlMaster=auto");
+        b.arg("-o");
+        b.arg(format!("ControlPath={cp}"));
+        b.arg("-o");
+        b.arg("ControlPersist=600");
+    } else {
+        b.arg("-o");
+        b.arg("ControlMaster=no");
+        b.arg("-o");
+        b.arg("ControlPath=none");
+    }
+    if let Some(p) = port {
+        b.arg("-p");
+        b.arg(p.to_string());
+    }
+    b.arg("--");
+    b.arg(dest);
+    if let Some(cmd) = remote_cmd.map(str::trim).filter(|s| !s.is_empty()) {
+        b.arg(cmd);
+    }
+    b.env("PATH", env_path::enriched_path_os());
+    ensure_utf8_locale(&mut b);
+    b.env_remove("TMUX");
+    b.env_remove("TMUX_PANE");
+    b.env("TERM", "xterm-256color");
+    b.env("COLORTERM", "truecolor");
+    Ok(b)
+}
+
+fn build_local_lazygit_command(app_dir: &Path, working_dir: &str) -> CommandBuilder {
+    // If an explicit working_dir was given and doesn't exist locally, emit the
+    // crisp non-git sentinel instead of silently falling back to `$HOME`.
+    let trimmed = working_dir.trim();
+    if !trimmed.is_empty() && expand_local_tilde(trimmed).is_none_or(|p| !p.is_dir()) {
+        let mut b = CommandBuilder::new("/bin/sh");
+        b.arg("-c");
+        b.arg("printf 'GATO_LG_NOT_GIT_REPO\\r\\n'; exit 2");
+        return b;
+    }
+
+    let ucf = crate::workspace_ops::prepare_local_lazygit_ucf(app_dir);
+    let resolved_lg = env_path::resolve_binary("lazygit");
+    let lg_exec = match &resolved_lg {
+        Some(p) => shell_quote(&p.to_string_lossy()),
+        None => "lazygit".to_string(),
+    };
+    let check_lg = if resolved_lg.is_some() {
+        String::new()
+    } else {
+        "if ! command -v lazygit >/dev/null 2>&1; then printf 'GATO_LG_NOT_INSTALLED\\r\\n'; exit 127; fi; ".to_string()
+    };
+    let exec_stmt = match ucf {
+        Some(ref ucf_arg) => format!("exec {lg_exec} -ucf {}", shell_quote(ucf_arg)),
+        None => format!("exec {lg_exec}"),
+    };
+    let script = format!(
+        "{check_lg}\
+lg_top=$(git rev-parse --show-toplevel 2>/dev/null) || lg_top=\"\"; \
+if [ -z \"$lg_top\" ] || [ \"$(git rev-parse --is-inside-work-tree 2>/dev/null)\" != \"true\" ]; then \
+printf 'GATO_LG_NOT_GIT_REPO\\r\\n'; exit 2; \
+fi; \
+cd \"$lg_top\" 2>/dev/null || true; \
+{exec_stmt}"
+    );
+    let mut b = CommandBuilder::new("/bin/sh");
+    b.arg("-c");
+    b.arg(script);
+    b
+}
+
+#[cfg(test)]
 fn build_direct_command(req: &AttachRequest) -> Result<CommandBuilder> {
-    // Synced remote-machine sessions always attach over SSH PTY directly
-    // (Agent -> `gato session attach`, Terminal -> remote shell, Lazygit -> remote lazygit).
+    let fallback_app_dir = std::env::temp_dir().join("gato-desktop-test-app");
+    build_direct_command_with_app_dir(&fallback_app_dir, req)
+}
+
+fn build_direct_command_with_app_dir(
+    app_dir: &Path,
+    req: &AttachRequest,
+) -> Result<CommandBuilder> {
+    let ssh_host = req
+        .ssh_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // 1. Synced remote-machine sessions always attach over SSH PTY directly
+    //    (Agent -> `gato session attach`, Terminal -> remote shell, Lazygit -> remote lazygit).
     if let (Some(host), Some(remote_cmd)) = (
-        req.ssh_host
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
+        ssh_host,
         req.remote_attach_cmd
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty()),
     ) {
-        let (dest, port) = parse_ssh_destination(host)?;
-        let mut b = CommandBuilder::new("ssh");
-        b.arg("-t");
-        b.arg("-o");
-        b.arg("ServerAliveInterval=15");
-        b.arg("-o");
-        b.arg("ServerAliveCountMax=3");
-        b.arg("-o");
-        b.arg("ControlMaster=no");
-        b.arg("-o");
-        b.arg("ControlPath=none");
-        if let Some(p) = port {
-            b.arg("-p");
-            b.arg(p.to_string());
-        }
-        b.arg("--");
-        b.arg(dest);
-        b.arg(remote_cmd);
-        b.env("PATH", env_path::enriched_path_os());
-        ensure_utf8_locale(&mut b);
-        b.env_remove("TMUX");
-        b.env_remove("TMUX_PANE");
-        b.env("TERM", "xterm-256color");
-        b.env("COLORTERM", "truecolor");
-        return Ok(b);
+        return build_ssh_pty_command(host, Some(remote_cmd));
     }
 
+    // 2. Unmanaged SSH sessions (`ssh_host` without `remote_attach_cmd`): honor
+    //    `req.ssh_host` across Agent, Terminal, ContainerTerminal, AND Lazygit so
+    //    shells & Lazygit spawn on the remote host instead of locally in `$HOME`!
+    if let Some(host) = ssh_host {
+        let remote_cmd = match req.pane_kind {
+            PtyPaneKind::Terminal | PtyPaneKind::ContainerTerminal => {
+                crate::remote_machines::build_remote_shell_command(&req.working_dir)
+            }
+            PtyPaneKind::Lazygit => {
+                let theme_pair = crate::workspace_ops::load_lazygit_theme_for_remote(app_dir);
+                crate::remote_machines::build_remote_lazygit_command(
+                    &req.working_dir,
+                    theme_pair.as_ref().map(|(yaml, _)| yaml.as_str()),
+                    theme_pair.as_ref().is_some_and(|(_, is_light)| *is_light),
+                )
+            }
+            PtyPaneKind::Agent => {
+                let tool = req.tool.as_deref().unwrap_or("shell").trim();
+                let mut inner_parts: Vec<String> = vec![
+                    crate::remote_machines::REMOTE_PATH_EXPORT.to_string(),
+                    crate::remote_machines::REMOTE_TERM_PREAMBLE.to_string(),
+                ];
+                if let Some(cd) = crate::remote_machines::build_remote_cd_fallback(&req.working_dir)
+                {
+                    inner_parts.push(cd);
+                }
+                if !tool.is_empty() && !tool.eq_ignore_ascii_case("shell") {
+                    inner_parts.push(format!("exec {}", direct_tool_cmdline(tool, req.yolo_mode)));
+                } else {
+                    inner_parts.push("exec \"${SHELL:-/bin/sh}\" -l".to_string());
+                }
+                crate::remote_machines::wrap_posix_sh(&inner_parts.join("; "))
+            }
+        };
+        return build_ssh_pty_command(host, Some(&remote_cmd));
+    }
+
+    // 3. Local session (`DirectPty`)
     let local_cwd = resolve_local_working_dir(&req.working_dir);
     let mut cmd = match req.pane_kind {
-        PtyPaneKind::Lazygit => CommandBuilder::new(resolve_cmd_program("lazygit")),
+        PtyPaneKind::Lazygit => build_local_lazygit_command(app_dir, &req.working_dir),
         PtyPaneKind::Terminal | PtyPaneKind::ContainerTerminal => {
             let shell = user_shell();
             let mut b = CommandBuilder::new(shell);
@@ -2800,40 +2959,8 @@ fn build_direct_command(req: &AttachRequest) -> Result<CommandBuilder> {
             b
         }
         PtyPaneKind::Agent => {
-            if let Some(host) = req
-                .ssh_host
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let (dest, port) = parse_ssh_destination(host)?;
-                let mut b = CommandBuilder::new("ssh");
-                b.arg("-t");
-                if let Some(p) = port {
-                    b.arg("-p");
-                    b.arg(p.to_string());
-                }
-                b.arg("--");
-                b.arg(dest);
-                let tool = req.tool.as_deref().unwrap_or("shell").trim();
-                let remote_dir = req.working_dir.trim();
-                let mut remote_parts = Vec::new();
-                if !remote_dir.is_empty() && remote_dir != "~" {
-                    remote_parts.push(format!("cd {}", shell_quote(remote_dir)));
-                }
-                if !tool.is_empty() && !tool.eq_ignore_ascii_case("shell") {
-                    remote_parts.push(format!("exec {}", direct_tool_cmdline(tool, req.yolo_mode)));
-                } else if !remote_parts.is_empty() {
-                    remote_parts.push("exec \"${SHELL:-/bin/sh}\" -l".to_string());
-                }
-                if !remote_parts.is_empty() {
-                    b.arg(remote_parts.join(" && "));
-                }
-                b
-            } else {
-                let tool = req.tool.as_deref().unwrap_or("shell").trim();
-                build_local_tool_command(tool, req.yolo_mode)
-            }
+            let tool = req.tool.as_deref().unwrap_or("shell").trim();
+            build_local_tool_command(tool, req.yolo_mode)
         }
     };
 
@@ -3022,6 +3149,7 @@ mod tests {
             title: "direct-shell".into(),
             working_dir: tmp.path().to_string_lossy().into_owned(),
             pane_kind: PtyPaneKind::Terminal,
+            terminal_index: 0,
             cols: 80,
             rows: 24,
             tool: Some("shell".into()),
@@ -3169,6 +3297,7 @@ mod tests {
             title: "gpu".into(),
             working_dir: "~/work".into(),
             pane_kind: PtyPaneKind::Agent,
+            terminal_index: 0,
             cols: 80,
             rows: 24,
             tool: Some("custom;id".into()),
@@ -3185,12 +3314,49 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(argv[0], "ssh");
-        assert_eq!(argv[1], "-t");
-        assert_eq!(argv[2], "-p");
-        assert_eq!(argv[3], "2222");
-        assert_eq!(argv[4], "--");
-        assert_eq!(argv[5], "ubuntu@gpu-box");
-        assert!(argv[6].contains("exec 'custom;id'"));
+        assert!(argv.contains(&"-t".to_string()));
+        assert!(argv.contains(&"-p".to_string()));
+        assert!(argv.contains(&"2222".to_string()));
+        assert_eq!(argv[argv.len() - 3], "--");
+        assert_eq!(argv[argv.len() - 2], "ubuntu@gpu-box");
+        let agent_script = &argv[argv.len() - 1];
+        assert!(agent_script.contains("custom;id"));
+        assert!(!agent_script.contains("'~/work'"));
+        assert!(agent_script.contains("${HOME}"));
+
+        // Unmanaged SSH Terminal & Lazygit MUST also spawn on the remote host (never locally!).
+        let ssh_term = AttachRequest {
+            pane_kind: PtyPaneKind::Terminal,
+            ..req.clone()
+        };
+        let term_cmd = build_direct_command(&ssh_term).expect("unmanaged ssh terminal cmd");
+        let term_argv: Vec<String> = term_cmd
+            .get_argv()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(term_argv[0], "ssh");
+        assert_eq!(term_argv[term_argv.len() - 3], "--");
+        assert_eq!(term_argv[term_argv.len() - 2], "ubuntu@gpu-box");
+        assert!(term_argv[term_argv.len() - 1].contains("${SHELL:-/bin/sh}"));
+        assert!(!term_argv[term_argv.len() - 1].contains("'~/work'"));
+
+        let ssh_lg = AttachRequest {
+            pane_kind: PtyPaneKind::Lazygit,
+            ..req.clone()
+        };
+        let lg_cmd = build_direct_command(&ssh_lg).expect("unmanaged ssh lazygit cmd");
+        let lg_argv: Vec<String> = lg_cmd
+            .get_argv()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(lg_argv[0], "ssh");
+        assert_eq!(lg_argv[lg_argv.len() - 2], "ubuntu@gpu-box");
+        assert!(lg_argv[lg_argv.len() - 1].contains("GATO_LG_NOT_INSTALLED"));
+        assert!(lg_argv[lg_argv.len() - 1].contains("GATO_LG_NOT_GIT_REPO"));
+        assert!(lg_argv[lg_argv.len() - 1].contains("exec lazygit"));
+        assert!(!lg_argv[lg_argv.len() - 1].contains("'~/work'"));
 
         // Option injection fails `build_direct_command`.
         let bad = AttachRequest {
@@ -3237,6 +3403,7 @@ mod tests {
             title: "short".into(),
             working_dir: tmp.path().to_string_lossy().into_owned(),
             pane_kind: PtyPaneKind::Agent,
+            terminal_index: 0,
             cols: 80,
             rows: 24,
             tool: Some("true".into()),
@@ -3346,6 +3513,7 @@ mod tests {
             title: "demo".into(),
             working_dir: ".".into(),
             pane_kind: PtyPaneKind::Terminal,
+            terminal_index: 0,
             cols: 80,
             rows: 24,
             tool: Some("shell".into()),
@@ -3532,6 +3700,7 @@ mod tests {
             title: "live".into(),
             working_dir: tmp.path().to_string_lossy().into_owned(),
             pane_kind: PtyPaneKind::Agent,
+            terminal_index: 0,
             cols: 120,
             rows: 40,
             tool: Some("antigravity".into()),
@@ -3629,6 +3798,7 @@ mod tests {
             title: "direct".into(),
             working_dir: tmp.path().to_string_lossy().into_owned(),
             pane_kind: PtyPaneKind::Terminal,
+            terminal_index: 0,
             cols: 80,
             rows: 24,
             tool: Some("shell".into()),
@@ -3654,6 +3824,7 @@ mod tests {
                 title: "missing".into(),
                 working_dir: empty_dir.path().to_string_lossy().into_owned(),
                 pane_kind: PtyPaneKind::Agent,
+                terminal_index: 0,
                 cols: 80,
                 rows: 24,
                 tool: Some("shell".into()),
@@ -3738,5 +3909,181 @@ mod tests {
                 .is_none(),
             "discarded session snapshot must be removed and not re-saved on EOF"
         );
+    }
+
+    #[test]
+    fn pty_keys_and_live_tmux_matching_isolate_terminal_indices() {
+        assert_eq!(
+            make_pty_key_indexed("abc12345", PtyPaneKind::Terminal, 0),
+            "abc12345:terminal"
+        );
+        assert_eq!(
+            make_pty_key_indexed("abc12345", PtyPaneKind::Terminal, 1),
+            "abc12345:terminal:t1"
+        );
+        assert_eq!(
+            make_pty_key_indexed("remote::gpu::abc12345", PtyPaneKind::Terminal, 2),
+            "remote::gpu::abc12345:terminal:t2"
+        );
+        assert_eq!(
+            make_pty_key_indexed("abc12345", PtyPaneKind::Agent, 3),
+            "abc12345:agent"
+        );
+
+        assert_eq!(parse_pty_key("abc12345:agent"), Some(("abc12345", "agent")));
+        assert_eq!(
+            parse_pty_key("abc12345:terminal:t2"),
+            Some(("abc12345", "terminal:t2"))
+        );
+        assert_eq!(
+            parse_pty_key("remote::gpu::abc12345:terminal:t3"),
+            Some(("remote::gpu::abc12345", "terminal:t3"))
+        );
+
+        let live = [
+            "aoe_term_demo_abc12345",
+            "aoe_term_demo_abc12345_t1",
+            "aoe_term_demo_abc12345_t10",
+            "aoe_cterm_demo_abc12345_t2",
+        ];
+        assert_eq!(
+            match_live_tmux_session_indexed(live, "abc12345dead", PtyPaneKind::Terminal, 0)
+                .as_deref(),
+            Some("aoe_term_demo_abc12345")
+        );
+        assert_eq!(
+            match_live_tmux_session_indexed(live, "abc12345dead", PtyPaneKind::Terminal, 1)
+                .as_deref(),
+            Some("aoe_term_demo_abc12345_t1")
+        );
+        assert_eq!(
+            match_live_tmux_session_indexed(live, "abc12345dead", PtyPaneKind::Terminal, 10)
+                .as_deref(),
+            Some("aoe_term_demo_abc12345_t10")
+        );
+        assert_eq!(
+            match_live_tmux_session_indexed(live, "abc12345dead", PtyPaneKind::Terminal, 2),
+            None
+        );
+        assert_eq!(
+            match_live_tmux_session_indexed(
+                live,
+                "abc12345dead",
+                PtyPaneKind::ContainerTerminal,
+                2
+            )
+            .as_deref(),
+            Some("aoe_cterm_demo_abc12345_t2")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_full_attach_falls_back_to_direct_pty_even_when_tmux_installed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pool = PtyPool::new(tmp.path().to_path_buf());
+        let req0 = AttachRequest {
+            session_id: "fallback99dead".into(),
+            title: "fallback".into(),
+            working_dir: tmp.path().to_string_lossy().into_owned(),
+            pane_kind: PtyPaneKind::Terminal,
+            terminal_index: 0,
+            cols: 90,
+            rows: 28,
+            tool: None,
+            yolo_mode: false,
+            ssh_host: None,
+            ssh_remote_tmux: false,
+            profile: None,
+            remote_attach_cmd: None,
+        };
+        let req1 = AttachRequest {
+            terminal_index: 1,
+            ..req0.clone()
+        };
+
+        let r0 = pool
+            .attach_with_mode(req0, Channel::new(|_| Ok(())), None, AttachMode::Full)
+            .expect("terminal index 0 should fall back to DirectPty");
+        let r1 = pool
+            .attach_with_mode(req1, Channel::new(|_| Ok(())), None, AttachMode::Full)
+            .expect("terminal index 1 should spawn independent DirectPty");
+        assert_eq!(r0.backend, MuxBackendKind::Direct);
+        assert_eq!(r1.backend, MuxBackendKind::Direct);
+        assert_ne!(r0.key, r1.key);
+        assert!(pool.is_warm_alive(&r0.key));
+        assert!(pool.is_warm_alive(&r1.key));
+
+        // Closing index 1 leaves index 0 alive.
+        pool.terminate_pty_key(&r1.key, false);
+        assert!(!pool.is_warm_alive(&r1.key));
+        assert!(pool.is_warm_alive(&r0.key));
+
+        // Terminating the session cleans up all terminal indices cleanly.
+        pool.terminate_direct_for_session("fallback99dead", &[PtyPaneKind::Terminal]);
+        assert!(!pool.is_warm_alive(&r0.key));
+        pool.detach_all();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_lazygit_in_non_git_dir_emits_sentinel_via_direct_pty() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let non_git = tmp.path().join("plain-folder");
+        std::fs::create_dir_all(&non_git).unwrap();
+        let pool = PtyPool::new(tmp.path().to_path_buf());
+
+        let captured = Arc::new(Mutex::new(String::new()));
+        let cap_ref = Arc::clone(&captured);
+        let ch = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                if let Ok(PtyEvent::Data { data }) = serde_json::from_str::<PtyEvent>(&s) {
+                    if let Ok(bytes) = BASE64.decode(data) {
+                        cap_ref
+                            .lock()
+                            .unwrap()
+                            .push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let req = AttachRequest {
+            session_id: "lgtest01".into(),
+            title: "non-git".into(),
+            working_dir: non_git.to_string_lossy().into_owned(),
+            pane_kind: PtyPaneKind::Lazygit,
+            terminal_index: 0,
+            cols: 80,
+            rows: 24,
+            tool: None,
+            yolo_mode: false,
+            ssh_host: None,
+            ssh_remote_tmux: false,
+            profile: None,
+            remote_attach_cmd: None,
+        };
+        let attached = pool
+            .attach_with_mode(req, ch, None, AttachMode::LiveOnly)
+            .expect("lazygit attaches via DirectPty");
+        assert_eq!(attached.backend, MuxBackendKind::Direct);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_sentinel = false;
+        while Instant::now() < deadline {
+            let text = captured.lock().unwrap().clone();
+            if text.contains("GATO_LG_NOT_GIT_REPO") || text.contains("GATO_LG_NOT_INSTALLED") {
+                saw_sentinel = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_sentinel,
+            "expected GATO_LG_NOT_GIT_REPO or GATO_LG_NOT_INSTALLED sentinel, got: {:?}",
+            captured.lock().unwrap()
+        );
+        pool.detach_all();
     }
 }

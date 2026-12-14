@@ -130,6 +130,8 @@ pub struct SendChatRequest {
     pub revive: bool,
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default, alias = "sourceTool")]
+    pub source_tool: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -151,6 +153,22 @@ pub struct InstructChatRequest {
     pub revive: Option<bool>,
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default, alias = "sourceTool")]
+    pub source_tool: Option<String>,
+}
+
+fn resolve_human_source_tool(requested: Option<&str>) -> String {
+    let cleaned = requested.map(str::trim).unwrap_or("");
+    if cleaned.is_empty()
+        || cleaned.len() > 32
+        || !cleaned
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        "web".to_string()
+    } else {
+        cleaned.to_ascii_lowercase()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -337,7 +355,8 @@ pub async fn send_chat_message(
         .or(group_from_to);
     let tool_clean = req.tool.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    let actor = ChatActor::human("web");
+    let source_tool = resolve_human_source_tool(req.source_tool.as_deref());
+    let actor = ChatActor::human(&source_tool);
 
     let is_broadcast = req.kind == Some(ChatKind::Broadcast)
         || to_clean.is_some_and(|t| {
@@ -539,7 +558,8 @@ pub async fn instruct_chat_message(
         );
     }
 
-    let actor = ChatActor::human("web");
+    let source_tool = resolve_human_source_tool(req.source_tool.as_deref());
+    let actor = ChatActor::human(&source_tool);
     match chat::instruct_agent_chat(
         &profile,
         &actor,
@@ -1090,5 +1110,87 @@ mod tests {
         assert_eq!(value["message"]["to_id"], "peer-alpha-1111");
         assert_eq!(value["delivery"]["delivered"], true);
         assert_eq!(value["delivery"]["woke_waiter"], false);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn chat_send_honors_optional_source_tool_and_defaults_to_web() {
+        let _app = isolate_app_dir();
+        let storage = Storage::new_unwatched("test").unwrap();
+        let a = make_instance("peer-alpha-1111", "Alpha", "claude", "/repo/alpha");
+        storage
+            .update(|instances, _| {
+                instances.push(a.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        let state = test_support::build_test_app_state(vec![a]);
+        let app = test_support::build_router_for_test(state);
+
+        // Explicit snake_case `source_tool: "desktop"` stamps `from_tool = "desktop"`.
+        let resp = app
+            .clone()
+            .oneshot(build_request(
+                Method::POST,
+                "/api/chat/send",
+                Some(
+                    serde_json::json!({
+                        "to": "Alpha",
+                        "body": "Hello from desktop",
+                        "deliver": false,
+                        "source_tool": "desktop"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sent = read_json(resp).await;
+        assert_eq!(sent["message"]["from_tool"], "desktop");
+
+        // camelCase alias `sourceTool: "Desktop"` also works and normalizes to lowercase.
+        let resp = app
+            .clone()
+            .oneshot(build_request(
+                Method::POST,
+                "/api/chat/send",
+                Some(
+                    serde_json::json!({
+                        "to": "Alpha",
+                        "body": "Hello via alias",
+                        "deliver": false,
+                        "sourceTool": "Desktop"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sent = read_json(resp).await;
+        assert_eq!(sent["message"]["from_tool"], "desktop");
+
+        // Invalid/blank `source_tool` safely falls back to `"web"`.
+        let resp = app
+            .oneshot(build_request(
+                Method::POST,
+                "/api/chat/send",
+                Some(
+                    serde_json::json!({
+                        "to": "Alpha",
+                        "body": "Hello invalid source",
+                        "deliver": false,
+                        "source_tool": "bad source\n!"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sent = read_json(resp).await;
+        assert_eq!(sent["message"]["from_tool"], "web");
     }
 }

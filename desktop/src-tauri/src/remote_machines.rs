@@ -30,12 +30,17 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use crate::bridge::DaemonEndpoint;
 use crate::models::{
-    ForwardedPortInfo, GatoSession, RemoteMachineConfig, RemoteMachineStatus,
-    SessionOutputResponse, SessionsEnvelope, StagedFileResult,
+    ForwardedPortInfo, GatoSession, RemoteMachineConfig, RemoteMachineStatus, SessionDirEntry,
+    SessionDirResponse, SessionFileContentResponse, SessionOutputResponse, SessionsEnvelope,
+    StagedFileResult,
 };
 use crate::session_snapshots::DESKTOP_STATE_DIR;
 use crate::uploads::{
     infer_mime_and_is_image, sanitize_upload_filename, MAX_UPLOAD_FILE_BYTES, UPLOADS_DIR_NAME,
+};
+use crate::workspace_ops::{
+    decode_bounded_file_bytes, validate_session_rel_path, MAX_SESSION_DIR_ENTRIES,
+    MAX_SESSION_FILE_BYTES,
 };
 
 pub const REMOTE_MACHINES_FILENAME: &str = "remote-machines.json";
@@ -62,15 +67,157 @@ const TRANSCRIPT_SENTINEL_DATA: &str = "GATO_TR_DATA";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const REMOTE_PATH_EXPORT: &str =
-    r#"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH""#;
+pub const REMOTE_PATH_EXPORT: &str = r#"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH""#;
+
+pub const REMOTE_TERM_PREAMBLE: &str = r#"infocmp "${TERM:-}" >/dev/null 2>&1 || export TERM=xterm-256color; export COLORTERM="${COLORTERM:-truecolor}""#;
+
+const DIR_SENTINEL_JSON: &str = "GATO_DIR_JSON";
+const DIR_SENTINEL_LS: &str = "GATO_DIR_LS";
+const FILE_SENTINEL_JSON: &str = "GATO_FILE_JSON";
+const FILE_SENTINEL_B64: &str = "GATO_FILE_B64";
+
+const REMOTE_LIST_DIR_PY: &str = r#"
+import json, os, sys
+
+req = json.loads(sys.stdin.read() or "{}")
+root_raw = (req.get("root") or "").strip()
+rel = (req.get("rel") or "").strip().strip("/")
+show_hidden = bool(req.get("show_hidden"))
+max_entries = int(req.get("max_entries") or 1000)
+
+if not root_raw or "\x00" in root_raw or "\x00" in rel:
+    sys.stderr.write("invalid path\n")
+    sys.exit(2)
+
+root_real = os.path.realpath(os.path.expanduser(root_raw))
+if not os.path.isdir(root_real):
+    sys.stderr.write("workspace directory not found\n")
+    sys.exit(3)
+
+if rel:
+    parts = [p for p in rel.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        sys.stderr.write("path traversal rejected\n")
+        sys.exit(4)
+    target = os.path.join(root_real, *parts)
+    norm_rel = "/".join(parts)
+else:
+    target = root_real
+    norm_rel = ""
+
+target_real = os.path.realpath(target)
+if target_real != root_real and not target_real.startswith(root_real + os.sep):
+    sys.stderr.write("path escapes workspace root\n")
+    sys.exit(4)
+if not os.path.isdir(target_real):
+    sys.stderr.write("not a directory\n")
+    sys.exit(5)
+
+entries = []
+try:
+    with os.scandir(target_real) as it:
+        for e in it:
+            name = e.name
+            if not show_hidden and name.startswith("."):
+                continue
+            try:
+                is_sym = e.is_symlink()
+                if is_sym:
+                    ep_real = os.path.realpath(e.path)
+                    confined = (ep_real == root_real or ep_real.startswith(root_real + os.sep))
+                    is_dir = confined and os.path.isdir(ep_real)
+                    st = os.stat(ep_real) if confined and os.path.exists(ep_real) else e.stat(follow_symlinks=False)
+                else:
+                    is_dir = e.is_dir(follow_symlinks=False)
+                    st = e.stat(follow_symlinks=False)
+                item = {
+                    "name": name,
+                    "path": (norm_rel + "/" + name) if norm_rel else name,
+                    "is_dir": bool(is_dir),
+                    "is_symlink": bool(is_sym),
+                }
+                if not is_dir:
+                    item["size"] = int(st.st_size)
+                item["modified_ms"] = int(st.st_mtime * 1000)
+                entries.append(item)
+            except OSError:
+                continue
+except OSError as exc:
+    sys.stderr.write(str(exc) + "\n")
+    sys.exit(6)
+
+entries.sort(key=lambda x: (not x["is_dir"], x["name"].lower(), x["name"]))
+truncated = len(entries) > max_entries
+if truncated:
+    entries = entries[:max_entries]
+
+sys.stdout.write("GATO_DIR_JSON\n")
+sys.stdout.write(json.dumps({
+    "dir": norm_rel,
+    "entries": entries,
+    "truncated": truncated,
+    "is_remote": True,
+}))
+"#;
+
+const REMOTE_READ_FILE_PY: &str = r#"
+import json, os, sys
+
+req = json.loads(sys.stdin.read() or "{}")
+root_raw = (req.get("root") or "").strip()
+req_path = (req.get("path") or "").strip()
+max_bytes = int(req.get("max_bytes") or 524288)
+
+if not root_raw or not req_path or "\x00" in root_raw or "\x00" in req_path:
+    sys.stderr.write("invalid path\n")
+    sys.exit(2)
+
+root_real = os.path.realpath(os.path.expanduser(root_raw))
+if not os.path.isdir(root_real):
+    sys.stderr.write("workspace directory not found\n")
+    sys.exit(3)
+
+if os.path.isabs(req_path) or req_path == "~" or req_path.startswith("~/"):
+    candidate = os.path.expanduser(req_path)
+else:
+    parts = [p for p in req_path.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        sys.stderr.write("path traversal rejected\n")
+        sys.exit(4)
+    candidate = os.path.join(root_real, *parts)
+
+target_real = os.path.realpath(candidate)
+if target_real != root_real and not target_real.startswith(root_real + os.sep):
+    sys.stderr.write("path escapes workspace root\n")
+    sys.exit(4)
+if not os.path.isfile(target_real):
+    sys.stderr.write("not a regular file\n")
+    sys.exit(5)
+
+with open(target_real, "rb") as f:
+    raw = f.read(max_bytes + 1)
+
+truncated = len(raw) > max_bytes
+if truncated:
+    raw = raw[:max_bytes]
+
+is_binary = b"\x00" in raw[:8192]
+content = "" if is_binary else raw.decode("utf-8", errors="replace")
+
+sys.stdout.write("GATO_FILE_JSON\n")
+sys.stdout.write(json.dumps({
+    "content": content,
+    "is_binary": is_binary,
+    "truncated": truncated,
+}))
+"#;
 
 /// Resolve a safe, owner-verified `0700` per-user directory for SSH ControlMaster
 /// sockets (`/tmp/gato-cm-<euid>/%C`, ~62 bytes total, well under macOS's 104B
 /// `sun_path` limit). Returns `None` on non-Unix or if the path is unsafe (e.g.
 /// symlink or foreign-owned), cleanly falling back to `ControlMaster=no`.
 #[cfg(unix)]
-fn ssh_control_path() -> Option<String> {
+pub(crate) fn ssh_control_path() -> Option<String> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     let euid = unsafe { libc::geteuid() };
@@ -93,7 +240,7 @@ fn ssh_control_path() -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn ssh_control_path() -> Option<String> {
+pub(crate) fn ssh_control_path() -> Option<String> {
     None
 }
 
@@ -772,6 +919,10 @@ pub fn parse_ssh_destination(raw: &str) -> Result<(String, Option<u16>)> {
     Ok((dest, port))
 }
 
+pub fn shell_quote_posix(raw: &str) -> String {
+    shell_quote(raw)
+}
+
 fn shell_quote(raw: &str) -> String {
     if raw.is_empty() {
         return "''".to_string();
@@ -789,9 +940,50 @@ fn shell_quote(raw: &str) -> String {
     out
 }
 
+/// Build a tilde-safe POSIX `cd` expression that NEVER single-quotes a leading
+/// `~` (`~/foo` -> `cd "${HOME}"/'foo'`, `~` -> `cd "${HOME}"`, `/a/b` -> `cd '/a/b'`).
+/// Returns `None` if `remote_path` is blank or contains control characters.
+pub fn build_remote_cd_expr(remote_path: &str) -> Option<String> {
+    let trimmed = remote_path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    if trimmed == "~" || trimmed == "~/" {
+        return Some("cd \"${HOME}\"".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let rest = rest.trim_start_matches('/');
+        if rest.is_empty() {
+            return Some("cd \"${HOME}\"".to_string());
+        }
+        return Some(format!("cd \"${{HOME}}\"/{}", shell_quote(rest)));
+    }
+    Some(format!("cd {}", shell_quote(trimmed)))
+}
+
+/// Tilde-safe `cd` that falls back cleanly to `"${HOME}"` if a worktree folder
+/// was deleted so interactive shells still open instead of crashing immediately.
+pub fn build_remote_cd_fallback(remote_path: &str) -> Option<String> {
+    let cd = build_remote_cd_expr(remote_path)?;
+    if cd == "cd \"${HOME}\"" {
+        Some(cd)
+    } else {
+        Some(format!("({cd} 2>/dev/null || cd \"${{HOME}}\")"))
+    }
+}
+
+fn fnv1a64_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
 /// Wrap a single-line POSIX `sh` snippet in `/bin/sh -c <quoted>` so it executes
 /// identically even when the remote user's login shell is `fish` or `tcsh`/`csh`.
-fn wrap_posix_sh(script: &str) -> String {
+pub fn wrap_posix_sh(script: &str) -> String {
     format!("/bin/sh -c {}", shell_quote(script))
 }
 
@@ -824,6 +1016,79 @@ fn build_remote_cli_list_command(remote_bin: Option<&str>) -> String {
     wrap_posix_sh(&inner)
 }
 
+/// Build a POSIX-safe interactive login shell command for remote SSH sessions
+/// (used by both synced remote sessions and unmanaged SSH sessions).
+pub fn build_remote_shell_command(working_dir: &str) -> String {
+    let mut parts: Vec<String> = vec![
+        REMOTE_PATH_EXPORT.to_string(),
+        REMOTE_TERM_PREAMBLE.to_string(),
+    ];
+    if let Some(cd) = build_remote_cd_fallback(working_dir) {
+        parts.push(cd);
+    }
+    parts.push("exec \"${SHELL:-/bin/sh}\" -l".to_string());
+    wrap_posix_sh(&parts.join("; "))
+}
+
+/// Build a POSIX-safe remote Lazygit launcher command with:
+/// - tilde-safe `cd` + `git rev-parse --show-toplevel` fallback
+/// - crisp `GATO_LG_NOT_INSTALLED` / `GATO_LG_NOT_GIT_REPO` sentinels
+/// - base64-written `/tmp/gato-lg-<hash>.yml` theme overlay layered after remote
+///   `$LG_CONFIG_FILE` / `~/.config/lazygit/config.yml`, plus auto `delta` pager
+///   when `delta` is installed on the remote host!
+pub fn build_remote_lazygit_command(
+    working_dir: &str,
+    theme_yaml_base: Option<&str>,
+    is_light: bool,
+) -> String {
+    let mut parts: Vec<String> = vec![
+        REMOTE_PATH_EXPORT.to_string(),
+        REMOTE_TERM_PREAMBLE.to_string(),
+    ];
+    if let Some(cd) = build_remote_cd_expr(working_dir) {
+        parts.push(format!(
+            "if ! {cd} 2>/dev/null; then printf 'GATO_LG_NOT_GIT_REPO\\r\\n'; exit 2; fi"
+        ));
+    }
+    parts.push(
+        "if ! command -v lazygit >/dev/null 2>&1; then printf 'GATO_LG_NOT_INSTALLED\\r\\n'; exit 127; fi"
+            .to_string(),
+    );
+    parts.push(
+        "lg_top=$(git rev-parse --show-toplevel 2>/dev/null) || lg_top=\"\"; if [ -z \"$lg_top\" ] || [ \"$(git rev-parse --is-inside-work-tree 2>/dev/null)\" != \"true\" ]; then printf 'GATO_LG_NOT_GIT_REPO\\r\\n'; exit 2; fi; cd \"$lg_top\" 2>/dev/null || true"
+            .to_string(),
+    );
+
+    if let Some(yaml) = theme_yaml_base.map(str::trim).filter(|s| !s.is_empty()) {
+        let yaml_with_nl = format!("{yaml}\n");
+        let hash = fnv1a64_hex(yaml_with_nl.as_bytes());
+        let short_hash = &hash[..12];
+        let b64 = BASE64.encode(yaml_with_nl.as_bytes());
+        let delta_flag = if is_light { "--light" } else { "--dark" };
+        let overlay_script = format!(
+            "lg_dir=\"/tmp/gato-lg-$(id -u)\"; \
+lg_ov=\"${{lg_dir}}/gato-lg-{short_hash}.yml\"; \
+lg_tmp=\"${{lg_dir}}/gato-lg-{short_hash}.$$.tmp\"; \
+lg_ok=0; \
+if (umask 077 && mkdir -p \"$lg_dir\" && [ ! -L \"$lg_dir\" ] && [ -d \"$lg_dir\" ] && chmod 700 \"$lg_dir\" && [ ! -L \"$lg_ov\" ] && \
+printf '%s' '{b64}' | (base64 -d 2>/dev/null || base64 -D 2>/dev/null || python3 -c 'import base64,sys;sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))' 2>/dev/null) > \"$lg_tmp\" && \
+(if command -v delta >/dev/null 2>&1; then printf '\\ngit:\\n  pagers:\\n    - colorArg: always\\n      pager: delta {delta_flag} --paging=never\\n' >> \"$lg_tmp\"; fi) && \
+mv -f \"$lg_tmp\" \"$lg_ov\") 2>/dev/null; then lg_ok=1; else [ ! -L \"$lg_dir\" ] && rm -f \"$lg_tmp\" 2>/dev/null; fi; \
+lg_ucf=\"\"; \
+if [ -n \"${{LG_CONFIG_FILE:-}}\" ]; then lg_ucf=\"${{LG_CONFIG_FILE}},${{lg_ov}}\"; \
+elif [ -f \"${{XDG_CONFIG_HOME:-$HOME/.config}}/lazygit/config.yml\" ]; then lg_ucf=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/lazygit/config.yml,${{lg_ov}}\"; \
+elif [ -f \"$HOME/.config/lazygit/config.yml\" ]; then lg_ucf=\"$HOME/.config/lazygit/config.yml,${{lg_ov}}\"; \
+else lg_ucf=\"$lg_ov\"; fi; \
+if [ \"$lg_ok\" = 1 ] && [ -s \"$lg_ov\" ]; then exec lazygit -ucf \"$lg_ucf\"; else exec lazygit; fi"
+        );
+        parts.push(overlay_script);
+    } else {
+        parts.push("exec lazygit".to_string());
+    }
+
+    wrap_posix_sh(&parts.join("; "))
+}
+
 /// Build the remote shell command executed inside `ssh -t` when attaching to a
 /// synced remote `gato` session's Agent PTY, Shell, or Lazygit.
 pub fn build_remote_pty_command(
@@ -833,13 +1098,31 @@ pub fn build_remote_pty_command(
     working_dir: &str,
     profile: Option<&str>,
 ) -> String {
-    let bin = clean_remote_bin(remote_bin);
-    let dir = working_dir.trim();
-    let safe_dir =
-        (!dir.is_empty() && dir != "~" && !dir.chars().any(|c| c.is_control())).then_some(dir);
+    build_remote_pty_command_with_theme(
+        pane_kind,
+        remote_bin,
+        remote_session_id,
+        working_dir,
+        profile,
+        None,
+        false,
+    )
+}
 
-    let inner = match pane_kind {
+/// Theme-aware variant of [`build_remote_pty_command`] that ships the active
+/// Desktop Lazygit theme overlay YAML to remote SSH hosts.
+pub fn build_remote_pty_command_with_theme(
+    pane_kind: crate::models::PtyPaneKind,
+    remote_bin: Option<&str>,
+    remote_session_id: &str,
+    working_dir: &str,
+    profile: Option<&str>,
+    lazygit_theme_yaml: Option<&str>,
+    lazygit_is_light: bool,
+) -> String {
+    match pane_kind {
         crate::models::PtyPaneKind::Agent => {
+            let bin = clean_remote_bin(remote_bin);
             let mut attach = String::new();
             attach.push_str(&shell_quote(bin));
             if let Some(p) = clean_remote_profile(profile) {
@@ -847,32 +1130,265 @@ pub fn build_remote_pty_command(
                 attach.push_str(&shell_quote(p));
             }
             let rid = shell_quote(remote_session_id);
-            format!(
-                "{REMOTE_PATH_EXPORT}; ({attach} session attach {rid} || ({attach} session start {rid} && exec {attach} session attach {rid}))"
-            )
+            let inner = format!(
+                "{REMOTE_PATH_EXPORT}; {REMOTE_TERM_PREAMBLE}; ({attach} session attach {rid} || ({attach} session start {rid} && exec {attach} session attach {rid}))"
+            );
+            wrap_posix_sh(&inner)
         }
         crate::models::PtyPaneKind::Lazygit => {
-            if let Some(d) = safe_dir {
-                format!(
-                    "{REMOTE_PATH_EXPORT}; cd {} && exec lazygit",
-                    shell_quote(d)
-                )
-            } else {
-                format!("{REMOTE_PATH_EXPORT}; exec lazygit")
-            }
+            build_remote_lazygit_command(working_dir, lazygit_theme_yaml, lazygit_is_light)
         }
         crate::models::PtyPaneKind::Terminal | crate::models::PtyPaneKind::ContainerTerminal => {
-            if let Some(d) = safe_dir {
-                format!(
-                    "{REMOTE_PATH_EXPORT}; cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
-                    shell_quote(d)
-                )
-            } else {
-                format!("{REMOTE_PATH_EXPORT}; exec \"${{SHELL:-/bin/sh}}\" -l")
-            }
+            build_remote_shell_command(working_dir)
         }
+    }
+}
+
+/// Build the remote SSH command for listing a confined directory via `python3`
+/// (`os.scandir` + `os.path.realpath`), with a clean POSIX `ls -1Ap` + `pwd -P`
+/// fallback if `python3` is missing.
+pub fn build_remote_list_dir_command(project_path: &str, norm_rel: &str) -> Result<String> {
+    let cd_root = build_remote_cd_expr(project_path)
+        .ok_or_else(|| anyhow!("Invalid remote project path '{project_path}'"))?;
+    let b64 = BASE64.encode(REMOTE_LIST_DIR_PY.as_bytes());
+    let cd_sub = if norm_rel.is_empty() {
+        String::new()
+    } else {
+        format!("cd -- {} || exit 5; ", shell_quote(norm_rel))
     };
-    wrap_posix_sh(&inner)
+    let inner = format!(
+        "{REMOTE_PATH_EXPORT}; \
+if command -v python3 >/dev/null 2>&1; then \
+python3 -c 'import base64;exec(base64.b64decode(\"{b64}\"))'; \
+else \
+{cd_root} || exit 3; \
+root_real=$(pwd -P) || exit 3; \
+{cd_sub}\
+target_real=$(pwd -P) || exit 5; \
+case \"$target_real\" in \"$root_real\"|\"$root_real\"/*) ;; *) printf 'path escapes workspace root\\n' >&2; exit 4 ;; esac; \
+printf '{DIR_SENTINEL_LS}\\n'; \
+ls -1Ap; \
+fi"
+    );
+    Ok(wrap_posix_sh(&inner))
+}
+
+/// Parse stdout from [`build_remote_list_dir_command`] (supporting both `python3`
+/// JSON output and the POSIX `ls -1Ap` fallback, ignoring any SSH MOTD prefix).
+pub fn parse_remote_dir_output(
+    stdout: &str,
+    norm_rel: &str,
+    show_hidden: bool,
+) -> Result<SessionDirResponse> {
+    if let Some(idx) = stdout.find(&format!("{DIR_SENTINEL_JSON}\n")) {
+        let json_str = stdout[idx + DIR_SENTINEL_JSON.len() + 1..].trim();
+        let mut resp: SessionDirResponse =
+            serde_json::from_str(json_str).context("failed to parse remote directory JSON")?;
+        resp.is_remote = true;
+        return Ok(resp);
+    }
+
+    if let Some(idx) = stdout.find(&format!("{DIR_SENTINEL_LS}\n")) {
+        let body = &stdout[idx + DIR_SENTINEL_LS.len() + 1..];
+        let mut entries: Vec<SessionDirEntry> = Vec::new();
+        for raw_line in body.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() || line == "." || line == ".." || line == "./" || line == "../" {
+                continue;
+            }
+            let is_dir = line.ends_with('/');
+            let name = line.strip_suffix('/').unwrap_or(line);
+            if name.is_empty() || name == "." || name == ".." {
+                continue;
+            }
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let path = if norm_rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{norm_rel}/{name}")
+            };
+            entries.push(SessionDirEntry {
+                name: name.to_string(),
+                path,
+                is_dir,
+                size: None,
+                modified_ms: None,
+                is_symlink: None,
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let truncated = entries.len() > MAX_SESSION_DIR_ENTRIES;
+        if truncated {
+            entries.truncate(MAX_SESSION_DIR_ENTRIES);
+        }
+        return Ok(SessionDirResponse {
+            dir: norm_rel.to_string(),
+            entries,
+            truncated,
+            is_remote: true,
+        });
+    }
+
+    bail!("Unexpected output while listing remote directory")
+}
+
+/// Build the remote SSH command for confined bounded file reads (512 KiB cap +
+/// binary detection), using `python3` with a POSIX `head`/`base64` fallback.
+pub fn build_remote_read_file_command(project_path: &str, req_path: &str) -> Result<String> {
+    let cd_root = build_remote_cd_expr(project_path)
+        .ok_or_else(|| anyhow!("Invalid remote project path '{project_path}'"))?;
+    let b64 = BASE64.encode(REMOTE_READ_FILE_PY.as_bytes());
+    let max_plus_one = MAX_SESSION_FILE_BYTES + 1;
+
+    // For the POSIX fallback (no python3), handle clean relative paths with `pwd -P` confinement.
+    let posix_fallback = match validate_session_rel_path(Some(req_path), false) {
+        Ok(norm_rel) => {
+            let (parent_part, file_name) = match norm_rel.rsplit_once('/') {
+                Some((p, f)) => (Some(p), f),
+                None => (None, norm_rel.as_str()),
+            };
+            let cd_parent = match parent_part {
+                Some(p) => format!("cd -- {} || exit 5; ", shell_quote(p)),
+                None => String::new(),
+            };
+            let q_file = shell_quote(file_name);
+            format!(
+                "{cd_root} || exit 3; \
+root_real=$(pwd -P) || exit 3; \
+{cd_parent}\
+parent_real=$(pwd -P) || exit 5; \
+case \"$parent_real\" in \"$root_real\"|\"$root_real\"/*) ;; *) printf 'path escapes workspace root\\n' >&2; exit 4 ;; esac; \
+if [ -L {q_file} ]; then printf 'symlink read requires python3\\n' >&2; exit 4; fi; \
+if [ ! -f {q_file} ]; then printf 'not a regular file\\n' >&2; exit 5; fi; \
+printf '{FILE_SENTINEL_B64}\\n'; \
+head -c {max_plus_one} -- {q_file} | base64"
+            )
+        }
+        Err(_) => "printf 'python3 required for non-relative remote file reads\\n' >&2; exit 4"
+            .to_string(),
+    };
+
+    let inner = format!(
+        "{REMOTE_PATH_EXPORT}; \
+if command -v python3 >/dev/null 2>&1; then \
+python3 -c 'import base64;exec(base64.b64decode(\"{b64}\"))'; \
+else \
+{posix_fallback}; \
+fi"
+    );
+    Ok(wrap_posix_sh(&inner))
+}
+
+/// Parse stdout from [`build_remote_read_file_command`].
+pub fn parse_remote_file_output(stdout: &str) -> Result<SessionFileContentResponse> {
+    if let Some(idx) = stdout.find(&format!("{FILE_SENTINEL_JSON}\n")) {
+        let json_str = stdout[idx + FILE_SENTINEL_JSON.len() + 1..].trim();
+        let resp: SessionFileContentResponse =
+            serde_json::from_str(json_str).context("failed to parse remote file JSON")?;
+        return Ok(resp);
+    }
+
+    if let Some(idx) = stdout.find(&format!("{FILE_SENTINEL_B64}\n")) {
+        let b64_compact: String = stdout[idx + FILE_SENTINEL_B64.len() + 1..]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let raw = BASE64
+            .decode(b64_compact.as_bytes())
+            .context("failed to decode remote base64 file content")?;
+        return Ok(decode_bounded_file_bytes(raw, MAX_SESSION_FILE_BYTES));
+    }
+
+    bail!("Unexpected output while reading remote file")
+}
+
+/// List a confined directory on a remote SSH host (works for BOTH synced remote
+/// machines and unmanaged SSH sessions via multiplexed ControlMaster SSH).
+pub async fn ssh_list_remote_dir(
+    host: &str,
+    project_path: &str,
+    rel_path: Option<&str>,
+    show_hidden: bool,
+) -> Result<SessionDirResponse> {
+    let norm_rel = validate_session_rel_path(rel_path, true)?;
+    let trimmed_root = project_path.trim();
+    if trimmed_root.is_empty() {
+        bail!("Remote session has no workspace project_path");
+    }
+    let (dest, port) = parse_ssh_destination(host)?;
+    let remote_cmd = build_remote_list_dir_command(trimmed_root, &norm_rel)?;
+    let payload = serde_json::json!({
+        "root": trimmed_root,
+        "rel": norm_rel,
+        "show_hidden": show_hidden,
+        "max_entries": MAX_SESSION_DIR_ENTRIES,
+    });
+    let payload_bytes = serde_json::to_vec(&payload)?;
+    let stdout = run_remote_ssh_command(
+        &dest,
+        port,
+        &remote_cmd,
+        Some(&payload_bytes),
+        REMOTE_CLI_CMD_TIMEOUT,
+        DEFAULT_SSH_STDOUT_CAP,
+    )
+    .await
+    .with_context(|| format!("Failed to list remote directory on '{host}'"))?;
+    parse_remote_dir_output(&stdout, &norm_rel, show_hidden)
+}
+
+/// Read a confined file on a remote SSH host (512 KiB cap + binary detection;
+/// works for BOTH synced remote machines and unmanaged SSH sessions).
+pub async fn ssh_read_remote_file(
+    host: &str,
+    project_path: &str,
+    req_path: &str,
+) -> Result<SessionFileContentResponse> {
+    let trimmed_root = project_path.trim();
+    let trimmed_path = req_path.trim();
+    if trimmed_root.is_empty() {
+        bail!("Remote session has no workspace project_path");
+    }
+    if trimmed_path.is_empty() {
+        bail!("File path cannot be empty");
+    }
+    if trimmed_path.bytes().any(|b| b == 0 || b < 0x20) {
+        bail!("Invalid control characters in file path");
+    }
+    if !trimmed_path.starts_with('/') && trimmed_path != "~" && !trimmed_path.starts_with("~/") {
+        // Validate relative path locally up front so `..` never even crosses SSH.
+        validate_session_rel_path(Some(trimmed_path), false)?;
+    }
+    let (dest, port) = parse_ssh_destination(host)?;
+    let remote_cmd = build_remote_read_file_command(trimmed_root, trimmed_path)?;
+    let payload = serde_json::json!({
+        "root": trimmed_root,
+        "path": trimmed_path,
+        "max_bytes": MAX_SESSION_FILE_BYTES,
+    });
+    let payload_bytes = serde_json::to_vec(&payload)?;
+    let stdout = run_remote_ssh_command(
+        &dest,
+        port,
+        &remote_cmd,
+        Some(&payload_bytes),
+        REMOTE_CLI_CMD_TIMEOUT,
+        DEFAULT_SSH_STDOUT_CAP,
+    )
+    .await
+    .with_context(|| format!("Failed to read remote file on '{host}'"))?;
+    parse_remote_file_output(&stdout)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4012,5 +4528,209 @@ mod tests {
             Some("/home/dev/repo/.aoe-uploads")
         );
         assert!(parse_remote_upload_dir_output("no sentinel").is_none());
+    }
+
+    #[test]
+    fn tilde_safe_remote_cd_never_single_quotes_leading_tilde() {
+        assert_eq!(build_remote_cd_expr("~").as_deref(), Some("cd \"${HOME}\""));
+        assert_eq!(
+            build_remote_cd_expr("~/").as_deref(),
+            Some("cd \"${HOME}\"")
+        );
+        assert_eq!(
+            build_remote_cd_expr("~/Code/my repo").as_deref(),
+            Some("cd \"${HOME}\"/'Code/my repo'")
+        );
+        assert_eq!(
+            build_remote_cd_expr("~/foo'bar").as_deref(),
+            Some("cd \"${HOME}\"/'foo'\"'\"'bar'")
+        );
+        assert_eq!(
+            build_remote_cd_expr("/srv/app").as_deref(),
+            Some("cd '/srv/app'")
+        );
+        assert!(build_remote_cd_expr("   ").is_none());
+        assert!(build_remote_cd_expr("~/bad\nline").is_none());
+
+        // Remote shell and lazygit commands use tilde-safe cd, COLORTERM, go/bin, and sentinels.
+        let sh = build_remote_shell_command("~/Code/gato");
+        assert!(sh.contains("cd \"${HOME}\"/'\"'\"'Code/gato'\"'\"'"));
+        assert!(!sh.contains("'~/Code/gato'"));
+        assert!(sh.contains("COLORTERM"));
+        assert!(sh.contains("$HOME/go/bin"));
+
+        let lg =
+            build_remote_lazygit_command("~/Code/gato", Some("gui:\n  border: rounded"), false);
+        assert!(lg.contains("GATO_LG_NOT_INSTALLED"));
+        assert!(lg.contains("GATO_LG_NOT_GIT_REPO"));
+        assert!(lg.contains("git rev-parse --show-toplevel"));
+        assert!(lg.contains("/tmp/gato-lg-$(id -u)"));
+        assert!(lg.contains("[ ! -L \"$lg_dir\" ]"));
+        assert!(lg.contains("chmod 700 \"$lg_dir\""));
+        assert!(lg.contains("lg_ok=1"));
+        assert!(lg.contains("if [ \"$lg_ok\" = 1 ] && [ -s \"$lg_ov\" ]; then exec lazygit -ucf"));
+        assert!(lg.contains("delta --dark --paging=never"));
+        assert!(!lg.contains("'~/Code/gato'"));
+
+        #[cfg(unix)]
+        {
+            let syntax = Command::new("/bin/sh")
+                .args(["-n", "-c", &lg])
+                .output()
+                .expect("run /bin/sh -n");
+            assert!(
+                syntax.status.success(),
+                "remote lazygit wrapper failed /bin/sh -n: {}",
+                String::from_utf8_lossy(&syntax.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn parses_remote_dir_json_and_posix_ls_fallback_and_remote_file_outputs() {
+        let json_out = "MOTD banner\nGATO_DIR_JSON\n{\"dir\":\"src\",\"entries\":[{\"name\":\"app\",\"path\":\"src/app\",\"is_dir\":true,\"is_symlink\":false},{\"name\":\"main.rs\",\"path\":\"src/main.rs\",\"is_dir\":false,\"size\":42,\"modified_ms\":1700000000000,\"is_symlink\":false}],\"truncated\":false,\"is_remote\":true}\n";
+        let parsed_json = parse_remote_dir_output(json_out, "src", false).unwrap();
+        assert_eq!(parsed_json.dir, "src");
+        assert!(parsed_json.is_remote);
+        assert_eq!(parsed_json.entries.len(), 2);
+        assert!(parsed_json.entries[0].is_dir);
+        assert_eq!(parsed_json.entries[1].size, Some(42));
+
+        let ls_out = "Banner\nGATO_DIR_LS\n.git/\n.env\nzebra.txt\nalpha/\nBeta/\na.rs\n";
+        let parsed_ls = parse_remote_dir_output(ls_out, "pkg", false).unwrap();
+        let names: Vec<&str> = parsed_ls.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "Beta", "a.rs", "zebra.txt"]);
+        assert!(parsed_ls.entries[0].is_dir);
+        assert_eq!(parsed_ls.entries[0].path, "pkg/alpha");
+        assert!(!parsed_ls.entries[2].is_dir);
+        assert_eq!(parsed_ls.entries[2].path, "pkg/a.rs");
+
+        let parsed_ls_hidden = parse_remote_dir_output(ls_out, "", true).unwrap();
+        let hnames: Vec<&str> = parsed_ls_hidden
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert!(hnames.contains(&".git"));
+        assert!(hnames.contains(&".env"));
+
+        let file_json =
+            "GATO_FILE_JSON\n{\"content\":\"hello\",\"is_binary\":false,\"truncated\":false}";
+        let f1 = parse_remote_file_output(file_json).unwrap();
+        assert_eq!(f1.content, "hello");
+        assert!(!f1.is_binary);
+
+        let b64_text = BASE64.encode(b"remote text\n");
+        let f2 = parse_remote_file_output(&format!("GATO_FILE_B64\n{b64_text}\n")).unwrap();
+        assert_eq!(f2.content, "remote text\n");
+        assert!(!f2.is_binary);
+        assert!(!f2.truncated);
+
+        let b64_bin = BASE64.encode(b"\x00PNG\x01\x02");
+        let f3 = parse_remote_file_output(&format!("GATO_FILE_B64\n{b64_bin}\n")).unwrap();
+        assert!(f3.is_binary);
+        assert!(f3.content.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_list_dir_and_read_file_scripts_execute_cleanly_and_enforce_confinement() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(ws.join(".hidden"), "secret\n").unwrap();
+        fs::write(outside.join("leak.txt"), "nope\n").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("escape")).unwrap();
+
+        let run_script = |script: &str, stdin_payload: &[u8]| -> std::process::Output {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn /bin/sh");
+            if let Some(mut sin) = child.stdin.take() {
+                sin.write_all(stdin_payload).unwrap();
+            }
+            child.wait_with_output().unwrap()
+        };
+
+        // 1. List root with python3/POSIX script
+        let list_cmd = build_remote_list_dir_command(ws.to_str().unwrap(), "").unwrap();
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "root": ws.to_str().unwrap(),
+            "rel": "",
+            "show_hidden": false,
+            "max_entries": 1000,
+        }))
+        .unwrap();
+        let out = run_script(&list_cmd, &payload);
+        assert!(
+            out.status.success(),
+            "list script failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed = parse_remote_dir_output(&String::from_utf8_lossy(&out.stdout), "", false)
+            .expect("parse live remote dir output");
+        assert!(parsed.is_remote);
+        assert!(parsed.entries.iter().any(|e| e.name == "src" && e.is_dir));
+        assert!(!parsed.entries.iter().any(|e| e.name == ".hidden"));
+        // Escaping symlink must NOT be flagged as a directory
+        if let Some(esc) = parsed.entries.iter().find(|e| e.name == "escape") {
+            assert!(!esc.is_dir);
+        }
+
+        // 2. Traversal via symlink escape MUST fail with non-zero exit
+        let esc_cmd = build_remote_list_dir_command(ws.to_str().unwrap(), "escape").unwrap();
+        let esc_payload = serde_json::to_vec(&serde_json::json!({
+            "root": ws.to_str().unwrap(),
+            "rel": "escape",
+            "show_hidden": false,
+            "max_entries": 1000,
+        }))
+        .unwrap();
+        let esc_out = run_script(&esc_cmd, &esc_payload);
+        assert!(
+            !esc_out.status.success(),
+            "symlink escape must be rejected by remote list script"
+        );
+
+        // 3. Read confined file succeeds; reading outside file via symlink fails
+        let read_cmd = build_remote_read_file_command(ws.to_str().unwrap(), "src/lib.rs").unwrap();
+        let read_payload = serde_json::to_vec(&serde_json::json!({
+            "root": ws.to_str().unwrap(),
+            "path": "src/lib.rs",
+            "max_bytes": MAX_SESSION_FILE_BYTES,
+        }))
+        .unwrap();
+        let read_out = run_script(&read_cmd, &read_payload);
+        assert!(
+            read_out.status.success(),
+            "read script failed: stderr={}",
+            String::from_utf8_lossy(&read_out.stderr)
+        );
+        let file_res =
+            parse_remote_file_output(&String::from_utf8_lossy(&read_out.stdout)).unwrap();
+        assert_eq!(file_res.content, "pub fn ok() {}\n");
+        assert!(!file_res.is_binary);
+        assert!(!file_res.truncated);
+
+        let leak_cmd =
+            build_remote_read_file_command(ws.to_str().unwrap(), "escape/leak.txt").unwrap();
+        let leak_payload = serde_json::to_vec(&serde_json::json!({
+            "root": ws.to_str().unwrap(),
+            "path": "escape/leak.txt",
+            "max_bytes": MAX_SESSION_FILE_BYTES,
+        }))
+        .unwrap();
+        let leak_out = run_script(&leak_cmd, &leak_payload);
+        assert!(
+            !leak_out.status.success(),
+            "symlink file escape must be rejected by remote read script"
+        );
     }
 }

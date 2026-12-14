@@ -413,6 +413,8 @@ pub struct SendChatPayload {
     pub revive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, alias = "sourceTool", skip_serializing_if = "Option::is_none")]
+    pub source_tool: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,6 +436,8 @@ pub struct InstructChatPayload {
     pub revive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, alias = "sourceTool", skip_serializing_if = "Option::is_none")]
+    pub source_tool: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,6 +519,46 @@ pub struct SessionFileContentResponse {
     pub is_binary: bool,
     #[serde(default)]
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionDirEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_symlink: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionDirResponse {
+    pub dir: String,
+    pub entries: Vec<SessionDirEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub is_remote: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LazygitThemeSyncResponse {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LazygitThemeInput {
+    pub accent: String,
+    pub border: String,
+    pub waiting: String,
+    pub selection: String,
+    pub session_selection: String,
+    pub diff_delete: String,
+    pub is_light: bool,
+    pub nerd_font: bool,
 }
 
 // ============================================================================

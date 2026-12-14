@@ -7200,10 +7200,44 @@ pub async fn ensure_session(
 
 // --- Paired terminal ---
 
+#[derive(Debug, Default, Deserialize)]
+pub struct EnsureTerminalQuery {
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalLiveState {
+    Missing,
+    Dead,
+    Alive,
+}
+
+fn terminal_live_state(exists: bool, pane_dead: bool) -> TerminalLiveState {
+    if !exists {
+        TerminalLiveState::Missing
+    } else if pane_dead {
+        TerminalLiveState::Dead
+    } else {
+        TerminalLiveState::Alive
+    }
+}
+
+fn resolve_ensure_terminal_size(cols: Option<u16>, rows: Option<u16>) -> Option<(u16, u16)> {
+    match (cols, rows) {
+        (Some(c), Some(r)) if c > 0 && r > 0 => Some((c.clamp(20, 500), r.clamp(5, 200))),
+        _ => None,
+    }
+}
+
 pub async fn ensure_terminal(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    axum::extract::Query(q): axum::extract::Query<crate::server::live_ws::TerminalIndexQuery>,
+    axum::extract::Query(q): axum::extract::Query<EnsureTerminalQuery>,
 ) -> impl IntoResponse {
     if state.read_only {
         return super::read_only_response();
@@ -7212,6 +7246,7 @@ pub async fn ensure_terminal(
         return resp;
     }
     let index = q.index;
+    let initial_size = resolve_ensure_terminal_size(q.cols, q.rows);
     if index > crate::server::pane::MAX_TERMINAL_INDEX {
         return (
             StatusCode::BAD_REQUEST,
@@ -7249,36 +7284,40 @@ pub async fn ensure_terminal(
         Created,
     }
 
-    // Re-check after acquiring the lock; the first caller may have created it.
-    // Index 0 has the in-memory `terminal_info.created` fast path; additional
-    // terminals (index >= 1) are queried straight from tmux. Either way the
-    // pane shell can exit (Ctrl+D, `exit`, SIGHUP from a destroyed tmux client,
-    // etc.) while the session keeps existing (we set `remain-on-exit on`), so a
-    // live-but-dead pane must be respawned the same way the TUI does on attach.
+    // Always verify live pane existence (`session.exists()`) instead of trusting
+    // the cached `terminal_info.created` boolean (`has_terminal()`), which can
+    // stay stale after a reboot, muxd restart, or manually killed shell. Also
+    // respawn any existing-but-dead `remain-on-exit` pane.
     let id_for_log = id.clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<EnsureTerminalOutcome> {
         let session = inst_clone.terminal_tmux_session_indexed(index).ok();
-        let known = if index == 0 {
-            inst_clone.has_terminal()
-        } else {
-            session.as_ref().map(|s| s.exists()).unwrap_or(false)
-        };
-        if known {
-            let pane_dead = session
-                .map(|s| s.exists() && s.is_pane_dead())
-                .unwrap_or(false);
-            if !pane_dead {
+        let exists = session.as_ref().is_some_and(|s| s.exists());
+        let pane_dead = exists && session.as_ref().is_some_and(|s| s.is_pane_dead());
+        match terminal_live_state(exists, pane_dead) {
+            TerminalLiveState::Alive => {
                 return Ok(EnsureTerminalOutcome::Exists);
             }
-            tracing::warn!(
-                target: "terminal.ws",
-                session = %id_for_log,
-                index,
-                "paired terminal pane is dead, respawning"
-            );
+            TerminalLiveState::Dead => {
+                tracing::warn!(
+                    target: "terminal.ws",
+                    session = %id_for_log,
+                    index,
+                    "paired terminal pane is dead, respawning"
+                );
+            }
+            TerminalLiveState::Missing => {
+                if index == 0 && inst_clone.has_terminal() {
+                    tracing::warn!(
+                        target: "terminal.ws",
+                        session = %id_for_log,
+                        index,
+                        "cached has_terminal() was true but live terminal session is missing, recreating"
+                    );
+                }
+            }
         }
         let _ = inst_clone.kill_terminal_if_dead_indexed(index);
-        inst_clone.start_terminal_with_size_indexed(index, None)?;
+        inst_clone.start_terminal_with_size_indexed(index, initial_size)?;
         Ok(EnsureTerminalOutcome::Created)
     })
     .await;
@@ -7325,7 +7364,7 @@ pub async fn ensure_terminal(
 pub async fn ensure_container_terminal(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    axum::extract::Query(q): axum::extract::Query<crate::server::live_ws::TerminalIndexQuery>,
+    axum::extract::Query(q): axum::extract::Query<EnsureTerminalQuery>,
 ) -> impl IntoResponse {
     if state.read_only {
         return super::read_only_response();
@@ -7334,6 +7373,7 @@ pub async fn ensure_container_terminal(
         return resp;
     }
     let index = q.index;
+    let initial_size = resolve_ensure_terminal_size(q.cols, q.rows);
     if index > crate::server::pane::MAX_TERMINAL_INDEX {
         return (
             StatusCode::BAD_REQUEST,
@@ -7376,22 +7416,24 @@ pub async fn ensure_container_terminal(
             let session = inst_clone
                 .container_terminal_tmux_session_indexed(index)
                 .ok();
-            if session.as_ref().map(|s| s.exists()).unwrap_or(false) {
-                let pane_dead = session
-                    .map(|s| s.exists() && s.is_pane_dead())
-                    .unwrap_or(false);
-                if !pane_dead {
+            let exists = session.as_ref().is_some_and(|s| s.exists());
+            let pane_dead = exists && session.as_ref().is_some_and(|s| s.is_pane_dead());
+            match terminal_live_state(exists, pane_dead) {
+                TerminalLiveState::Alive => {
                     return Ok(EnsureContainerTerminalOutcome::Exists);
                 }
-                tracing::warn!(
-                    target: "terminal.ws",
-                    session = %id_for_log,
-                    index,
-                    "container terminal pane is dead, respawning"
-                );
+                TerminalLiveState::Dead => {
+                    tracing::warn!(
+                        target: "terminal.ws",
+                        session = %id_for_log,
+                        index,
+                        "container terminal pane is dead, respawning"
+                    );
+                }
+                TerminalLiveState::Missing => {}
             }
             let _ = inst_clone.kill_container_terminal_if_dead_indexed(index);
-            inst_clone.start_container_terminal_with_size_indexed(index, None)?;
+            inst_clone.start_container_terminal_with_size_indexed(index, initial_size)?;
             Ok(EnsureContainerTerminalOutcome::Created)
         })
         .await;
@@ -14360,7 +14402,7 @@ mod wave2_regression_tests {
         let r = ensure_terminal(
             State(state.clone()),
             AxumPath("missing-term".to_string()),
-            AxumQuery(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
+            AxumQuery(EnsureTerminalQuery::default()),
         )
         .await
         .into_response();
@@ -14369,7 +14411,7 @@ mod wave2_regression_tests {
         let r = ensure_container_terminal(
             State(state.clone()),
             AxumPath("missing-cterm".to_string()),
-            AxumQuery(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
+            AxumQuery(EnsureTerminalQuery::default()),
         )
         .await
         .into_response();
@@ -15004,5 +15046,68 @@ mod wave2_regression_tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["input_tokens"], serde_json::json!(0));
         assert_eq!(body["output_tokens"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn ensure_terminal_live_check_and_size_helpers() {
+        // Missing session must ALWAYS recreate even when cached `has_terminal()` was true.
+        assert_eq!(
+            terminal_live_state(false, false),
+            TerminalLiveState::Missing
+        );
+        assert_eq!(terminal_live_state(false, true), TerminalLiveState::Missing);
+        // Existing dead `remain-on-exit` pane must respawn.
+        assert_eq!(terminal_live_state(true, true), TerminalLiveState::Dead);
+        // Only an actually existing, non-dead pane may return `Exists`.
+        assert_eq!(terminal_live_state(true, false), TerminalLiveState::Alive);
+
+        // Initial (cols, rows) forwarding clamps safely and ignores incomplete/zero pairs.
+        assert_eq!(resolve_ensure_terminal_size(None, None), None);
+        assert_eq!(resolve_ensure_terminal_size(Some(120), None), None);
+        assert_eq!(resolve_ensure_terminal_size(Some(0), Some(40)), None);
+        assert_eq!(
+            resolve_ensure_terminal_size(Some(120), Some(40)),
+            Some((120, 40))
+        );
+        assert_eq!(
+            resolve_ensure_terminal_size(Some(5), Some(2)),
+            Some((20, 5))
+        );
+        assert_eq!(
+            resolve_ensure_terminal_size(Some(999), Some(999)),
+            Some((500, 200))
+        );
+
+        // Query deserialization supports optional `cols` and `rows` alongside `index`.
+        let q: EnsureTerminalQuery =
+            serde_json::from_value(serde_json::json!({ "index": 2, "cols": 132, "rows": 42 }))
+                .unwrap();
+        assert_eq!(q.index, 2);
+        assert_eq!(
+            resolve_ensure_terminal_size(q.cols, q.rows),
+            Some((132, 42))
+        );
+
+        let q_default: EnsureTerminalQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(q_default.index, 0);
+        assert_eq!(
+            resolve_ensure_terminal_size(q_default.cols, q_default.rows),
+            None
+        );
+
+        // Regression check: `ensure_terminal` must verify `s.exists()` unconditionally
+        // (never short-circuit on cached `inst_clone.has_terminal()`) and forward `initial_size`.
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server/api/sessions.rs"),
+        )
+        .unwrap();
+        let start = source.find("pub async fn ensure_terminal(").unwrap();
+        let end = source
+            .find("pub async fn ensure_container_terminal(")
+            .unwrap();
+        let ensure_term_src = &source[start..end];
+        assert!(ensure_term_src.contains("session.as_ref().is_some_and(|s| s.exists())"));
+        assert!(ensure_term_src.contains("start_terminal_with_size_indexed(index, initial_size)"));
+        assert!(!ensure_term_src.contains("let known = if index == 0"));
     }
 }

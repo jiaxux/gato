@@ -38,17 +38,17 @@ use crate::models::{
     DiffFileContent, DiffFilesResponse, EnqueuePromptResponse, ForwardedPortInfo, GatoSession,
     GitCommitResponse, GitConflictsResponse, GitCreatePrResponse, GitFailedCheckLogsResponse,
     GitMergePrResponse, GitPrChecksResponse, GitPushResponse, InstructChatPayload,
-    InstructChatResponse, LocalMediaInfo, NotificationSoundsResponse, OkResponse,
-    PasteImageResponse, ProfileInfo, PromptQueueResponse, PtyAttachResult, PtyEvent, PtyPaneKind,
-    RemoteMachineStatus, RestoreCheckpointResponse, SendChatPayload, SendChatResponse,
-    SessionChatTimeline, SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse,
-    SessionUsageResponse, SessionsEnvelope, SideQuestionEvent, SideQuestionRequest, SshHostEntry,
-    StagedFileResult, ThemePalette, ThemeSummary, WorkspaceCheckpointsResponse,
-    WorkspaceMediaEntry,
+    InstructChatResponse, LazygitThemeInput, LazygitThemeSyncResponse, LocalMediaInfo,
+    NotificationSoundsResponse, OkResponse, PasteImageResponse, ProfileInfo, PromptQueueResponse,
+    PtyAttachResult, PtyEvent, PtyPaneKind, RemoteMachineStatus, RestoreCheckpointResponse,
+    SendChatPayload, SendChatResponse, SessionChatTimeline, SessionDirResponse,
+    SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse, SessionUsageResponse,
+    SessionsEnvelope, SideQuestionEvent, SideQuestionRequest, SshHostEntry, StagedFileResult,
+    ThemePalette, ThemeSummary, WorkspaceCheckpointsResponse, WorkspaceMediaEntry,
 };
 use crate::pty_pool::{AttachMode, AttachRequest, PtyPool, SharedPtyPool};
 use crate::remote_machines::{
-    build_remote_pty_command, parse_remote_session_id, RemoteMachineManager,
+    build_remote_pty_command_with_theme, parse_remote_session_id, RemoteMachineManager,
 };
 use crate::side_question::SideQuestionManager;
 use crate::workspace_ops::{DesktopCaffeinate, GitQuickStatus, ProjectAction};
@@ -672,6 +672,24 @@ async fn pick_upload_files() -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
+async fn list_session_dir(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    rel_path: Option<String>,
+    show_hidden: Option<bool>,
+) -> Result<SessionDirResponse, String> {
+    state
+        .bridge
+        .list_session_dir(
+            &session_id,
+            rel_path.as_deref(),
+            show_hidden.unwrap_or(false),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn list_session_files(
     state: State<'_, DesktopState>,
     id: String,
@@ -686,12 +704,18 @@ async fn list_session_files(
 #[tauri::command]
 async fn read_session_file(
     state: State<'_, DesktopState>,
-    id: String,
+    id: Option<String>,
+    session_id: Option<String>,
     path: String,
 ) -> Result<SessionFileContentResponse, String> {
+    let resolved_id = id
+        .or(session_id)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing session id".to_string())?;
     state
         .bridge
-        .read_session_file(&id, &path)
+        .read_session_file(&resolved_id, &path)
         .await
         .map_err(|e| e.to_string())
 }
@@ -784,6 +808,85 @@ async fn open_terminal(
         .open_terminal(&id, index.unwrap_or(0))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn close_terminal(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    index: u32,
+) -> Result<OkResponse, String> {
+    let term_key = pty_pool::make_pty_key_indexed(&session_id, PtyPaneKind::Terminal, index);
+    let cterm_key =
+        pty_pool::make_pty_key_indexed(&session_id, PtyPaneKind::ContainerTerminal, index);
+    let pool = Arc::clone(&state.pty_pool);
+    let _ = tokio::task::spawn_blocking(move || {
+        pool.terminate_pty_key(&term_key, false);
+        pool.terminate_pty_key(&cterm_key, false);
+    })
+    .await;
+
+    // Kill daemon-managed extra terminal tabs (`index >= 1`). Index 0 is the shared
+    // primary TUI shell (intentionally rejected by `DELETE /api/sessions/{id}/terminal`);
+    // remote CLI-only / unmanaged SSH / offline daemon tabs are already cleaned up above.
+    if index > 0 {
+        let should_call_daemon = if let Some((host, _)) = parse_remote_session_id(&session_id) {
+            state
+                .remote_machines
+                .get_endpoint_for_host(&host)
+                .await
+                .is_some()
+        } else {
+            true
+        };
+        if should_call_daemon {
+            if let Err(err) = state.bridge.close_terminal(&session_id, index).await {
+                tracing::debug!(
+                    session_id = %session_id,
+                    index,
+                    error = %err,
+                    "Daemon close_terminal returned error after local PTY cleanup"
+                );
+            }
+        }
+    }
+
+    Ok(OkResponse { ok: true })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn sync_lazygit_theme(
+    state: State<'_, DesktopState>,
+    accent: String,
+    border: String,
+    waiting: String,
+    selection: String,
+    session_selection: String,
+    diff_delete: String,
+    is_light: bool,
+    nerd_font: Option<bool>,
+) -> Result<LazygitThemeSyncResponse, String> {
+    let app_dir = state.bridge.app_dir().to_path_buf();
+    let input = LazygitThemeInput {
+        accent,
+        border,
+        waiting,
+        selection,
+        session_selection,
+        diff_delete,
+        is_light,
+        nerd_font: nerd_font.unwrap_or(true),
+    };
+    let path = tokio::task::spawn_blocking(move || {
+        workspace_ops::write_lazygit_theme_yaml(&app_dir, &input)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    Ok(LazygitThemeSyncResponse {
+        path: path.to_string_lossy().into_owned(),
+    })
 }
 
 // ============================================================================
@@ -988,8 +1091,18 @@ async fn list_chat_messages(
 #[tauri::command]
 async fn send_chat_message(
     state: State<'_, DesktopState>,
-    payload: SendChatPayload,
+    mut payload: SendChatPayload,
+    source_tool: Option<String>,
 ) -> Result<SendChatResponse, String> {
+    let resolved_source = payload
+        .source_tool
+        .as_deref()
+        .or(source_tool.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("desktop")
+        .to_string();
+    payload.source_tool = Some(resolved_source);
     state
         .bridge
         .send_chat_message(&payload)
@@ -1000,8 +1113,18 @@ async fn send_chat_message(
 #[tauri::command]
 async fn instruct_chat_agent(
     state: State<'_, DesktopState>,
-    payload: InstructChatPayload,
+    mut payload: InstructChatPayload,
+    source_tool: Option<String>,
 ) -> Result<InstructChatResponse, String> {
+    let resolved_source = payload
+        .source_tool
+        .as_deref()
+        .or(source_tool.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("desktop")
+        .to_string();
+    payload.source_tool = Some(resolved_source);
     state
         .bridge
         .instruct_chat_agent(&payload)
@@ -1102,10 +1225,26 @@ async fn ensure_pane_via_daemon(
     bridge: &GatoBridge,
     session_id: &str,
     kind: PtyPaneKind,
+    terminal_index: u32,
+    cols: u16,
+    rows: u16,
 ) -> Option<anyhow::Result<serde_json::Value>> {
     match kind {
-        PtyPaneKind::Terminal => Some(bridge.open_terminal(session_id, 0).await),
-        PtyPaneKind::ContainerTerminal => Some(bridge.open_container_terminal(session_id, 0).await),
+        PtyPaneKind::Terminal => Some(
+            bridge
+                .open_terminal_with_size(session_id, terminal_index, Some(cols), Some(rows))
+                .await,
+        ),
+        PtyPaneKind::ContainerTerminal => Some(
+            bridge
+                .open_container_terminal_with_size(
+                    session_id,
+                    terminal_index,
+                    Some(cols),
+                    Some(rows),
+                )
+                .await,
+        ),
         PtyPaneKind::Agent => Some(bridge.ensure_session(session_id).await),
         PtyPaneKind::Lazygit => None,
     }
@@ -1119,6 +1258,7 @@ async fn pty_attach(
     title: Option<String>,
     working_dir: Option<String>,
     pane_kind: Option<PtyPaneKind>,
+    terminal_index: Option<u32>,
     cols: u16,
     rows: u16,
     tool: Option<String>,
@@ -1129,14 +1269,26 @@ async fn pty_attach(
     on_event: Channel<PtyEvent>,
 ) -> Result<PtyAttachResult, String> {
     let kind = pane_kind.unwrap_or(PtyPaneKind::Agent);
-    let key = pty_pool::make_pty_key(&session_id, kind);
+    let term_idx = terminal_index.unwrap_or(0);
+    let key = pty_pool::make_pty_key_indexed(&session_id, kind, term_idx);
     let rt_handle = tokio::runtime::Handle::current();
 
     let already_warm = state.pty_pool.is_warm_alive(&key);
+    let is_synced_remote = parse_remote_session_id(&session_id).is_some();
 
-    // Avoid spawning a blocking task just to construct `AttachRequest` when the
-    // frontend already supplied `tool` (the 99% common case) or the slot is warm.
-    let mut req = if !already_warm && kind == PtyPaneKind::Agent && tool.is_none() {
+    // Hydrate missing metadata (`ssh_host`, `working_dir`, `tool`, `profile`) from
+    // disk on cold attach across Agent, Terminal, AND Lazygit so unmanaged SSH
+    // sessions always spawn on the remote host instead of locally in `$HOME`.
+    let needs_disk_metadata = !already_warm
+        && !is_synced_remote
+        && ((kind == PtyPaneKind::Agent && tool.is_none())
+            || working_dir
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            || ssh_host.is_none());
+
+    let mut req = if needs_disk_metadata {
         let bridge_for_req = Arc::clone(&state.bridge);
         let sid_for_req = session_id.clone();
         tokio::task::spawn_blocking(move || {
@@ -1149,7 +1301,7 @@ async fn pty_attach(
             let mut resolved_workdir = working_dir.unwrap_or_default();
 
             if let Some(disk) = bridge_for_req.lookup_session_from_disk(&sid_for_req) {
-                if !disk.tool.is_empty() {
+                if resolved_tool.is_none() && !disk.tool.is_empty() {
                     resolved_tool = Some(disk.tool);
                 }
                 if yolo_mode.is_none() {
@@ -1177,6 +1329,7 @@ async fn pty_attach(
                 title: resolved_title,
                 working_dir: resolved_workdir,
                 pane_kind: kind,
+                terminal_index: term_idx,
                 cols,
                 rows,
                 tool: resolved_tool,
@@ -1195,6 +1348,7 @@ async fn pty_attach(
             title: title.unwrap_or_default(),
             working_dir: working_dir.unwrap_or_default(),
             pane_kind: kind,
+            terminal_index: term_idx,
             cols,
             rows,
             tool,
@@ -1208,7 +1362,7 @@ async fn pty_attach(
 
     // Synced remote-machine sessions (`remote::<host>::<remote_id>`): attach
     // directly over SSH PTY to the live `gato` session on that host (and support
-    // remote Shell and remote Lazygit panes in that session's working dir).
+    // independent remote Shell tabs and theme-matched remote Lazygit in that session's working dir).
     if let Some((remote_host, remote_id)) = parse_remote_session_id(&session_id) {
         if !state.remote_machines.is_host_registered(&remote_host).await {
             return Err(format!(
@@ -1240,13 +1394,26 @@ async fn pty_attach(
             .remote_machines
             .get_remote_bin_for_host(&remote_host)
             .await;
+        let lg_theme = if kind == PtyPaneKind::Lazygit {
+            let app_dir = state.bridge.app_dir().to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                workspace_ops::load_lazygit_theme_for_remote(&app_dir)
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
         req.ssh_host = Some(remote_host);
-        req.remote_attach_cmd = Some(build_remote_pty_command(
+        req.remote_attach_cmd = Some(build_remote_pty_command_with_theme(
             kind,
             remote_bin.as_deref(),
             &remote_id,
             &req.working_dir,
             req.profile.as_deref(),
+            lg_theme.as_ref().map(|(y, _)| y.as_str()),
+            lg_theme.as_ref().is_some_and(|(_, is_light)| *is_light),
         ));
     }
 
@@ -1270,13 +1437,16 @@ async fn pty_attach(
             // No live pane exists yet (e.g. Stopped/dead session or unstarted aux shell):
             // ask `gato serve` to start/revive it, then perform a fresh Full attach.
             let mut ensured_ok = false;
-            if let Some(res) = ensure_pane_via_daemon(&state.bridge, &session_id, kind).await {
+            if let Some(res) =
+                ensure_pane_via_daemon(&state.bridge, &session_id, kind, term_idx, cols, rows).await
+            {
                 match res {
                     Ok(_) => ensured_ok = true,
                     Err(e) => {
                         tracing::warn!(
                             session_id = %session_id,
                             pane_kind = kind.as_str(),
+                            terminal_index = term_idx,
                             error = %e,
                             "Daemon ensure/open before PTY attach failed; attempting full fallback attach"
                         );
@@ -1287,20 +1457,24 @@ async fn pty_attach(
 
             let pool_full = Arc::clone(&state.pty_pool);
             tokio::task::spawn_blocking(move || {
-                match pool_full.attach_with_mode(
-                    req.clone(),
-                    on_event.clone(),
-                    Some(rt_handle.clone()),
-                    AttachMode::Full,
-                ) {
-                    Ok(res) => Ok(res),
-                    Err(err) if ensured_ok && err.to_string().contains("No live ") => {
-                        // Newly ensured muxd/tmux panes can take a brief moment to register.
-                        std::thread::sleep(std::time::Duration::from_millis(120));
-                        pool_full.attach_with_mode(req, on_event, Some(rt_handle), AttachMode::Full)
+                // When the daemon just created a new muxd/tmux pane, probe `LiveOnly`
+                // briefly before falling back to `DirectPty` so newly spawned daemon
+                // panes aren't raced by standalone DirectPty shells.
+                if ensured_ok {
+                    match pool_full.attach_with_mode(
+                        req.clone(),
+                        on_event.clone(),
+                        Some(rt_handle.clone()),
+                        AttachMode::LiveOnly,
+                    ) {
+                        Ok(res) => return Ok(res),
+                        Err(err) if err.to_string().contains("No live ") => {
+                            std::thread::sleep(std::time::Duration::from_millis(120));
+                        }
+                        Err(err) => return Err(err),
                     }
-                    Err(err) => Err(err),
                 }
+                pool_full.attach_with_mode(req, on_event, Some(rt_handle), AttachMode::Full)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -2155,6 +2329,7 @@ pub fn run() {
             stage_local_files,
             upload_session_file,
             pick_upload_files,
+            list_session_dir,
             list_session_files,
             read_session_file,
             set_diff_base,
@@ -2164,6 +2339,8 @@ pub fn run() {
             send_native_notification,
             fork_session,
             open_terminal,
+            close_terminal,
+            sync_lazygit_theme,
             list_profiles,
             list_agents,
             list_groups,

@@ -16,11 +16,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::config_reader;
 use crate::env_path;
 use crate::models::{
     CreateCheckpointResponse, GitCommitResponse, GitConflictsResponse, GitCreatePrResponse,
     GitFailedCheckLogsResponse, GitMergePrResponse, GitPrChecksResponse, GitPushResponse,
-    NotificationSoundsResponse, OkResponse, PrCheckItem, RestoreCheckpointResponse,
+    LazygitThemeInput, NotificationSoundsResponse, OkResponse, PrCheckItem,
+    RestoreCheckpointResponse, SessionDirEntry, SessionDirResponse, SessionFileContentResponse,
     WorkspaceCheckpoint, WorkspaceCheckpointsResponse,
 };
 use crate::remote_machines::format_unix_secs_iso8601;
@@ -2618,6 +2620,528 @@ impl Drop for DesktopCaffeinate {
     }
 }
 
+// ============================================================================
+// Theme-Matched Embedded Lazygit Config Overlay (#53 / #56 Section A.2)
+// ============================================================================
+
+pub const LAZYGIT_THEME_FILENAME: &str = "lazygit-theme.yml";
+static LAZYGIT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn lazygit_theme_path(app_dir: &Path) -> PathBuf {
+    app_dir.join(DESKTOP_STATE_DIR).join(LAZYGIT_THEME_FILENAME)
+}
+
+fn sanitize_yaml_hex(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if (hex.len() == 3 || hex.len() == 6) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return format!("#{hex}");
+        }
+    }
+    fallback.to_string()
+}
+
+fn user_lazygit_config_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(cfg) = dirs::config_dir() {
+        candidates.push(cfg.join("lazygit").join("config.yml"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        let p = home.join(".config").join("lazygit").join("config.yml");
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    candidates
+}
+
+fn user_lazygit_config_has_custom_pagers() -> bool {
+    if let Ok(env_val) = std::env::var("LG_CONFIG_FILE") {
+        for entry in env_val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(content) = fs::read_to_string(entry) {
+                if content.lines().any(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with('#') && (t.starts_with("pagers:") || t.starts_with("pager:"))
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    for cand in user_lazygit_config_candidates() {
+        if let Ok(content) = fs::read_to_string(&cand) {
+            if content.lines().any(|l| {
+                let t = l.trim_start();
+                !t.starts_with('#') && (t.starts_with("pagers:") || t.starts_with("pager:"))
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Render Gato Desktop's embedded Lazygit theme overlay YAML cleanly from theme
+/// colors & appearance settings.
+pub fn render_lazygit_theme_yaml(input: &LazygitThemeInput, enable_delta: bool) -> String {
+    let accent = sanitize_yaml_hex(&input.accent, "#7e9cd8");
+    let border = sanitize_yaml_hex(&input.border, "#54546d");
+    let waiting = sanitize_yaml_hex(&input.waiting, "#dca561");
+    let selection = sanitize_yaml_hex(&input.selection, "#2d4f67");
+    let session_selection = sanitize_yaml_hex(&input.session_selection, "#2a2a37");
+    let diff_delete = sanitize_yaml_hex(&input.diff_delete, "#c34043");
+    let appearance = if input.is_light { "light" } else { "dark" };
+    let nerd_ver = if input.nerd_font { "3" } else { "" };
+
+    let mut lines = vec![
+        format!("# gato-lazygit-theme appearance={appearance}"),
+        "gui:".to_string(),
+        "  border: rounded".to_string(),
+        "  mouseEvents: true".to_string(),
+        "  showRandomTip: false".to_string(),
+        "  showCommandLog: false".to_string(),
+        "  showBottomLine: true".to_string(),
+        "  splitDiff: auto".to_string(),
+        "  portraitMode: auto".to_string(),
+        "  scrollOffMargin: 2".to_string(),
+        format!("  nerdFontsVersion: \"{nerd_ver}\""),
+        "  theme:".to_string(),
+        "    activeBorderColor:".to_string(),
+        format!("      - \"{accent}\""),
+        "      - bold".to_string(),
+        "    inactiveBorderColor:".to_string(),
+        format!("      - \"{border}\""),
+        "    searchingActiveBorderColor:".to_string(),
+        format!("      - \"{waiting}\""),
+        "      - bold".to_string(),
+        "    optionsTextColor:".to_string(),
+        format!("      - \"{accent}\""),
+        "    selectedLineBgColor:".to_string(),
+        format!("      - \"{selection}\""),
+        "    inactiveViewSelectedLineBgColor:".to_string(),
+        format!("      - \"{session_selection}\""),
+        "    unstagedChangesColor:".to_string(),
+        format!("      - \"{diff_delete}\""),
+        "    markedBaseCommitBgColor:".to_string(),
+        format!("      - \"{waiting}\""),
+        "    cherryPickedCommitFgColor:".to_string(),
+        format!("      - \"{accent}\""),
+        "    defaultFgColor:".to_string(),
+        "      - default".to_string(),
+        "quitOnTopLevelReturn: false".to_string(),
+        "confirmOnQuit: false".to_string(),
+    ];
+
+    if enable_delta {
+        let delta_flag = if input.is_light { "--light" } else { "--dark" };
+        lines.push("git:".to_string());
+        lines.push("  pagers:".to_string());
+        lines.push("    - colorArg: always".to_string());
+        lines.push(format!("      pager: delta {delta_flag} --paging=never"));
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Atomically write `<app_dir>/desktop-state/lazygit-theme.yml`.
+pub fn write_lazygit_theme_yaml(app_dir: &Path, input: &LazygitThemeInput) -> Result<PathBuf> {
+    let enable_delta =
+        env_path::resolve_binary("delta").is_some() && !user_lazygit_config_has_custom_pagers();
+    let content = render_lazygit_theme_yaml(input, enable_delta);
+    write_lazygit_theme_bytes_atomic(app_dir, content.as_bytes())
+}
+
+fn write_lazygit_theme_bytes_atomic(app_dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    let state_dir = app_dir.join(DESKTOP_STATE_DIR);
+    fs::create_dir_all(&state_dir).with_context(|| {
+        format!(
+            "failed to create desktop state directory {}",
+            state_dir.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let dest = lazygit_theme_path(app_dir);
+    if fs::read(&dest).ok().as_deref() == Some(bytes) {
+        return Ok(dest);
+    }
+
+    let seq = LAZYGIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = state_dir.join(format!(".lazygit-theme.{}.{}.tmp", std::process::id(), seq));
+    {
+        let mut f = fs::File::create(&tmp)
+            .with_context(|| format!("failed to create temp theme file {}", tmp.display()))?;
+        f.write_all(bytes)
+            .with_context(|| format!("failed to write temp theme file {}", tmp.display()))?;
+        let _ = f.sync_all();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to atomically replace lazygit theme {}",
+                dest.display()
+            )
+        });
+    }
+    Ok(dest)
+}
+
+/// Ensure `<app_dir>/desktop-state/lazygit-theme.yml` exists, falling back to
+/// the active theme in `<app_dir>/config.toml` if the UI hasn't synced yet.
+pub fn ensure_lazygit_theme_file(app_dir: &Path) -> Option<PathBuf> {
+    let dest = lazygit_theme_path(app_dir);
+    if dest.is_file() {
+        return Some(dest);
+    }
+    let palette = config_reader::load_active_theme(app_dir);
+    let input = LazygitThemeInput {
+        accent: palette.accent,
+        border: palette.border,
+        waiting: palette.waiting,
+        selection: palette.selection,
+        session_selection: palette.session_selection,
+        diff_delete: palette.diff_delete,
+        is_light: palette.appearance.eq_ignore_ascii_case("light"),
+        nerd_font: true,
+    };
+    write_lazygit_theme_yaml(app_dir, &input).ok()
+}
+
+/// Load the base Lazygit theme YAML (with any local `git:` pager block stripped
+/// so the remote host only enables `delta` if installed remotely) plus `is_light`.
+pub fn load_lazygit_theme_for_remote(app_dir: &Path) -> Option<(String, bool)> {
+    let path = ensure_lazygit_theme_file(app_dir)?;
+    let raw = fs::read_to_string(path).ok()?;
+    let is_light = raw
+        .lines()
+        .next()
+        .is_some_and(|l| l.contains("appearance=light"));
+    let base_yaml = match raw.find("\ngit:\n") {
+        Some(idx) => format!("{}\n", &raw[..idx]),
+        None => raw,
+    };
+    Some((base_yaml, is_light))
+}
+
+/// Build the comma-separated `-ucf` config list for `lazygit`, layering any
+/// existing user config(s) BEFORE `overlay_path` so user keybindings remain
+/// intact while Gato Desktop's active theme & embedded settings apply cleanly.
+pub fn build_lazygit_ucf_arg(
+    lg_config_env: Option<&str>,
+    default_candidates: &[PathBuf],
+    overlay_path: &Path,
+) -> Option<String> {
+    let overlay_str = overlay_path.to_str()?;
+    if overlay_str.is_empty() || overlay_str.contains(',') {
+        return None;
+    }
+    let mut paths: Vec<String> = Vec::new();
+    if let Some(env_val) = lg_config_env.map(str::trim).filter(|s| !s.is_empty()) {
+        for entry in env_val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if entry != overlay_str {
+                paths.push(entry.to_string());
+            }
+        }
+    } else if let Some(user_cfg) = default_candidates.iter().find(|p| p.is_file()) {
+        let user_str = user_cfg.to_str()?;
+        if user_str.contains(',') {
+            return None;
+        }
+        if !user_str.is_empty() && user_str != overlay_str {
+            paths.push(user_str.to_string());
+        }
+    }
+    paths.push(overlay_str.to_string());
+    Some(paths.join(","))
+}
+
+pub fn prepare_local_lazygit_ucf(app_dir: &Path) -> Option<String> {
+    let overlay = ensure_lazygit_theme_file(app_dir)?;
+    let env_val = std::env::var("LG_CONFIG_FILE").ok();
+    let candidates = user_lazygit_config_candidates();
+    build_lazygit_ucf_arg(env_val.as_deref(), &candidates, &overlay)
+}
+
+// ============================================================================
+// Confined Workspace Folder & File Browser (#52 / #56 Section A.3)
+// ============================================================================
+
+pub const MAX_SESSION_DIR_ENTRIES: usize = 1000;
+pub const MAX_SESSION_FILE_BYTES: usize = 512 * 1024;
+
+/// Strictly validate and normalize a workspace-relative directory/file path.
+/// Rejects NUL/control bytes, leading `/` or `~`, backslashes, and `..` segments.
+pub fn validate_session_rel_path(raw: Option<&str>, allow_empty: bool) -> Result<String> {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() || trimmed == "." {
+        if allow_empty {
+            return Ok(String::new());
+        }
+        bail!("Relative path cannot be empty");
+    }
+    if trimmed.bytes().any(|b| b == 0 || b < 0x20) {
+        bail!("Invalid control characters in path");
+    }
+    if trimmed.contains('\\') {
+        bail!("Backslashes are not allowed in relative workspace paths");
+    }
+    if trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/") {
+        bail!("Path must be relative to the session workspace");
+    }
+
+    let mut clean_parts: Vec<String> = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if !s.is_empty() {
+                    clean_parts.push(s.into_owned());
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("Path traversal outside workspace root is not allowed");
+            }
+        }
+    }
+
+    if clean_parts.is_empty() {
+        if allow_empty {
+            return Ok(String::new());
+        }
+        bail!("Relative path cannot be empty");
+    }
+    Ok(clean_parts.join("/"))
+}
+
+/// List a single directory inside `root_path` with strict canonicalized
+/// confinement, sorted directories-first case-insensitively, capped at 1000 entries.
+pub fn list_local_session_dir(
+    root_path: &Path,
+    rel_path: Option<&str>,
+    show_hidden: bool,
+) -> Result<SessionDirResponse> {
+    let norm_rel = validate_session_rel_path(rel_path, true)?;
+    let canonical_root = fs::canonicalize(root_path).with_context(|| {
+        format!(
+            "Workspace directory does not exist: {}",
+            root_path.display()
+        )
+    })?;
+    if !canonical_root.is_dir() {
+        bail!(
+            "Workspace root is not a directory: {}",
+            canonical_root.display()
+        );
+    }
+
+    let candidate = if norm_rel.is_empty() {
+        canonical_root.clone()
+    } else {
+        canonical_root.join(&norm_rel)
+    };
+    let canonical_target = fs::canonicalize(&candidate)
+        .with_context(|| format!("Directory not found: '{norm_rel}'"))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        bail!("Access denied: path escapes workspace root");
+    }
+    if !canonical_target.is_dir() {
+        bail!("Path is not a directory: '{norm_rel}'");
+    }
+
+    let read_dir = fs::read_dir(&canonical_target)
+        .with_context(|| format!("Failed to read directory: '{norm_rel}'"))?;
+
+    let mut entries: Vec<SessionDirEntry> = Vec::new();
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let entry_path = entry.path();
+        let Ok(lmeta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        let is_symlink = lmeta.file_type().is_symlink();
+        let (is_dir, size, modified_ms) = if is_symlink {
+            let resolved = fs::canonicalize(&entry_path).ok();
+            let confined_target = resolved.filter(|p| p.starts_with(&canonical_root));
+            if let Some(target) = confined_target {
+                let tmeta = fs::metadata(&target).ok();
+                let dir = tmeta.as_ref().is_some_and(|m| m.is_dir());
+                let sz = if dir {
+                    None
+                } else {
+                    tmeta.as_ref().map(|m| m.len())
+                };
+                let mtime = tmeta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64);
+                (dir, sz, mtime)
+            } else {
+                // Dangling or escaping symlink: never advertise as a traversable directory.
+                let mtime = lmeta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64);
+                (false, None, mtime)
+            }
+        } else {
+            let dir = lmeta.is_dir();
+            let sz = if dir { None } else { Some(lmeta.len()) };
+            let mtime = lmeta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
+            (dir, sz, mtime)
+        };
+
+        let rel_entry = if norm_rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{norm_rel}/{name}")
+        };
+        entries.push(SessionDirEntry {
+            name,
+            path: rel_entry,
+            is_dir,
+            size,
+            modified_ms,
+            is_symlink: Some(is_symlink),
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let truncated = entries.len() > MAX_SESSION_DIR_ENTRIES;
+    if truncated {
+        entries.truncate(MAX_SESSION_DIR_ENTRIES);
+    }
+
+    Ok(SessionDirResponse {
+        dir: norm_rel,
+        entries,
+        truncated,
+        is_remote: false,
+    })
+}
+
+/// Convert raw bytes read up to `max_bytes + 1` into a bounded text/binary
+/// [`SessionFileContentResponse`].
+pub fn decode_bounded_file_bytes(mut raw: Vec<u8>, max_bytes: usize) -> SessionFileContentResponse {
+    let truncated = raw.len() > max_bytes;
+    if truncated {
+        raw.truncate(max_bytes);
+    }
+    let check_len = raw.len().min(8192);
+    let is_binary = raw[..check_len].contains(&0);
+    if is_binary {
+        return SessionFileContentResponse {
+            content: String::new(),
+            is_binary: true,
+            truncated,
+        };
+    }
+    let content = String::from_utf8_lossy(&raw).into_owned();
+    SessionFileContentResponse {
+        content,
+        is_binary: false,
+        truncated,
+    }
+}
+
+/// Read a single file confined strictly under `root_path`, capped at 512 KiB
+/// with NUL-byte binary detection.
+pub fn read_local_session_file(
+    root_path: &Path,
+    req_path: &str,
+) -> Result<SessionFileContentResponse> {
+    let trimmed = req_path.trim();
+    if trimmed.is_empty() {
+        bail!("File path cannot be empty");
+    }
+    if trimmed.bytes().any(|b| b == 0 || b < 0x20) {
+        bail!("Invalid control characters in file path");
+    }
+
+    let canonical_root = fs::canonicalize(root_path).with_context(|| {
+        format!(
+            "Workspace directory does not exist: {}",
+            root_path.display()
+        )
+    })?;
+    if !canonical_root.is_dir() {
+        bail!(
+            "Workspace root is not a directory: {}",
+            canonical_root.display()
+        );
+    }
+
+    let candidate = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else if trimmed == "~" || trimmed.starts_with("~/") {
+        if trimmed == "~" {
+            dirs::home_dir().ok_or_else(|| anyhow!("Could not resolve home directory"))?
+        } else {
+            let rest = trimmed.strip_prefix("~/").unwrap_or("");
+            dirs::home_dir()
+                .ok_or_else(|| anyhow!("Could not resolve home directory"))?
+                .join(rest)
+        }
+    } else {
+        let norm_rel = validate_session_rel_path(Some(trimmed), false)?;
+        canonical_root.join(norm_rel)
+    };
+
+    let canonical_target =
+        fs::canonicalize(&candidate).with_context(|| format!("File not found: '{trimmed}'"))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        bail!("Access denied: file escapes workspace root");
+    }
+    let meta = fs::metadata(&canonical_target)
+        .with_context(|| format!("Failed to stat file: '{trimmed}'"))?;
+    if !meta.is_file() {
+        bail!("Path is not a regular file: '{trimmed}'");
+    }
+
+    let file = fs::File::open(&canonical_target)
+        .with_context(|| format!("Failed to open file: '{trimmed}'"))?;
+    let mut raw = Vec::new();
+    file.take((MAX_SESSION_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("Failed to read file: '{trimmed}'"))?;
+
+    Ok(decode_bounded_file_bytes(raw, MAX_SESSION_FILE_BYTES))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3057,5 +3581,185 @@ mod tests {
 
         let conflicts = git_get_conflicts_local(&repo).unwrap();
         assert!(conflicts.files.is_empty());
+    }
+
+    #[test]
+    fn lazygit_theme_yaml_renders_required_keys_sanitizes_colors_and_layers_ucf() {
+        let input = LazygitThemeInput {
+            accent: "#7e9cd8".into(),
+            border: "#54546d".into(),
+            waiting: "#dca561".into(),
+            selection: "#2d4f67".into(),
+            session_selection: "#2a2a37".into(),
+            diff_delete: "invalid; injection\n".into(),
+            is_light: false,
+            nerd_font: true,
+        };
+        let dark_yaml = render_lazygit_theme_yaml(&input, true);
+        assert!(dark_yaml.starts_with("# gato-lazygit-theme appearance=dark\n"));
+        assert!(dark_yaml.contains("border: rounded"));
+        assert!(dark_yaml.contains("mouseEvents: true"));
+        assert!(dark_yaml.contains("showRandomTip: false"));
+        assert!(dark_yaml.contains("showCommandLog: false"));
+        assert!(dark_yaml.contains("splitDiff: auto"));
+        assert!(dark_yaml.contains("portraitMode: auto"));
+        assert!(dark_yaml.contains("nerdFontsVersion: \"3\""));
+        assert!(dark_yaml.contains("quitOnTopLevelReturn: false"));
+        assert!(dark_yaml.contains("confirmOnQuit: false"));
+        assert!(dark_yaml.contains("activeBorderColor:\n      - \"#7e9cd8\"\n      - bold"));
+        assert!(dark_yaml.contains("inactiveBorderColor:\n      - \"#54546d\""));
+        assert!(
+            dark_yaml.contains("searchingActiveBorderColor:\n      - \"#dca561\"\n      - bold")
+        );
+        assert!(dark_yaml.contains("optionsTextColor:\n      - \"#7e9cd8\""));
+        assert!(dark_yaml.contains("selectedLineBgColor:\n      - \"#2d4f67\""));
+        assert!(dark_yaml.contains("inactiveViewSelectedLineBgColor:\n      - \"#2a2a37\""));
+        // Invalid diff_delete fell back cleanly without YAML injection
+        assert!(dark_yaml.contains("unstagedChangesColor:\n      - \"#c34043\""));
+        assert!(!dark_yaml.contains("injection"));
+        assert!(dark_yaml.contains("markedBaseCommitBgColor:\n      - \"#dca561\""));
+        assert!(dark_yaml.contains("cherryPickedCommitFgColor:\n      - \"#7e9cd8\""));
+        assert!(dark_yaml.contains("defaultFgColor:\n      - default"));
+        assert!(dark_yaml.contains("pager: delta --dark --paging=never"));
+
+        let light_input = LazygitThemeInput {
+            is_light: true,
+            nerd_font: false,
+            ..input.clone()
+        };
+        let light_yaml = render_lazygit_theme_yaml(&light_input, true);
+        assert!(light_yaml.contains("appearance=light"));
+        assert!(light_yaml.contains("nerdFontsVersion: \"\""));
+        assert!(light_yaml.contains("pager: delta --light --paging=never"));
+
+        let no_delta_yaml = render_lazygit_theme_yaml(&light_input, false);
+        assert!(!no_delta_yaml.contains("delta"));
+
+        // Atomic write & remote load strips local delta pager while preserving appearance.
+        let tmp = TempDir::new().unwrap();
+        let written = write_lazygit_theme_yaml(tmp.path(), &light_input).unwrap();
+        assert_eq!(written, lazygit_theme_path(tmp.path()));
+        assert!(written.is_file());
+        let (remote_yaml, is_light) = load_lazygit_theme_for_remote(tmp.path()).unwrap();
+        assert!(is_light);
+        assert!(!remote_yaml.contains("pagers:"));
+        assert!(remote_yaml.contains("border: rounded"));
+
+        // `-ucf` layering places existing user config BEFORE Gato's overlay.
+        let user_cfg = tmp.path().join("user-config.yml");
+        fs::write(&user_cfg, "gui:\n  language: en\n").unwrap();
+        let ucf = build_lazygit_ucf_arg(None, std::slice::from_ref(&user_cfg), &written).unwrap();
+        assert_eq!(ucf, format!("{},{}", user_cfg.display(), written.display()));
+    }
+
+    #[test]
+    fn list_local_session_dir_sorts_filters_hidden_and_rejects_traversal() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(ws.join("src/components")).unwrap();
+        fs::create_dir_all(ws.join("alpha")).unwrap();
+        fs::create_dir_all(ws.join(".git")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(ws.join("README.md"), "# hello\n").unwrap();
+        fs::write(ws.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(ws.join("src/components/App.tsx"), "export {};\n").unwrap();
+        fs::write(outside.join("secret.txt"), "top-secret\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
+            std::os::unix::fs::symlink(ws.join("alpha"), ws.join("inside_link")).unwrap();
+        }
+
+        // Root listing (show_hidden = false): dirs first, alphabetical case-insensitive, dotfiles hidden.
+        let root = list_local_session_dir(&ws, None, false).unwrap();
+        assert_eq!(root.dir, "");
+        assert!(!root.is_remote);
+        assert!(!root.truncated);
+        let names: Vec<&str> = root.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(!names.contains(&".git"));
+        assert!(!names.contains(&".env"));
+        assert_eq!(names[0], "alpha");
+        // Subdirectory `src` comes before files
+        let src_pos = names.iter().position(|n| *n == "src").unwrap();
+        let cargo_pos = names.iter().position(|n| *n == "Cargo.toml").unwrap();
+        let readme_pos = names.iter().position(|n| *n == "README.md").unwrap();
+        assert!(src_pos < cargo_pos);
+        assert!(cargo_pos < readme_pos);
+
+        // Escaping symlink must NOT be advertised as a directory and MUST fail traversal!
+        #[cfg(unix)]
+        {
+            let esc = root
+                .entries
+                .iter()
+                .find(|e| e.name == "escape_link")
+                .expect("escape_link listed");
+            assert!(!esc.is_dir);
+            assert_eq!(esc.is_symlink, Some(true));
+            assert!(list_local_session_dir(&ws, Some("escape_link"), false).is_err());
+
+            let inside = root
+                .entries
+                .iter()
+                .find(|e| e.name == "inside_link")
+                .expect("inside_link listed");
+            assert!(inside.is_dir);
+            assert_eq!(inside.is_symlink, Some(true));
+        }
+
+        // Hidden entries revealed when `show_hidden = true`.
+        let with_hidden = list_local_session_dir(&ws, None, true).unwrap();
+        assert!(with_hidden
+            .entries
+            .iter()
+            .any(|e| e.name == ".git" && e.is_dir));
+        assert!(with_hidden
+            .entries
+            .iter()
+            .any(|e| e.name == ".env" && !e.is_dir));
+
+        // Subfolder listing preserves normalized relative paths.
+        let sub = list_local_session_dir(&ws, Some("src/components"), false).unwrap();
+        assert_eq!(sub.dir, "src/components");
+        assert_eq!(sub.entries.len(), 1);
+        assert_eq!(sub.entries[0].name, "App.tsx");
+        assert_eq!(sub.entries[0].path, "src/components/App.tsx");
+        assert!(!sub.entries[0].is_dir);
+        assert_eq!(sub.entries[0].size, Some(11));
+
+        // Traversal & absolute path attempts must be rejected.
+        assert!(list_local_session_dir(&ws, Some(".."), false).is_err());
+        assert!(list_local_session_dir(&ws, Some("src/../../outside"), false).is_err());
+        assert!(list_local_session_dir(&ws, Some("/etc"), false).is_err());
+        assert!(list_local_session_dir(&ws, Some("~/Desktop"), false).is_err());
+        assert!(list_local_session_dir(&ws, Some("src\0bad"), false).is_err());
+
+        // Local file reader: confinement, binary detection, and 512 KiB truncation.
+        let ok_file = read_local_session_file(&ws, "src/components/App.tsx").unwrap();
+        assert_eq!(ok_file.content, "export {};\n");
+        assert!(!ok_file.is_binary);
+        assert!(!ok_file.truncated);
+
+        assert!(read_local_session_file(&ws, "../outside/secret.txt").is_err());
+        assert!(
+            read_local_session_file(&ws, outside.join("secret.txt").to_str().unwrap()).is_err()
+        );
+        #[cfg(unix)]
+        assert!(read_local_session_file(&ws, "escape_link/secret.txt").is_err());
+
+        fs::write(ws.join("bin.dat"), b"\x00\x01\x02hello").unwrap();
+        let bin_res = read_local_session_file(&ws, "bin.dat").unwrap();
+        assert!(bin_res.is_binary);
+        assert!(bin_res.content.is_empty());
+
+        let big = vec![b'x'; MAX_SESSION_FILE_BYTES + 128];
+        fs::write(ws.join("big.txt"), &big).unwrap();
+        let big_res = read_local_session_file(&ws, "big.txt").unwrap();
+        assert!(!big_res.is_binary);
+        assert!(big_res.truncated);
+        assert_eq!(big_res.content.len(), MAX_SESSION_FILE_BYTES);
     }
 }
