@@ -1530,6 +1530,14 @@ async fn pty_detach(state: State<'_, DesktopState>, key: String) -> Result<(), S
 }
 
 #[tauri::command]
+async fn pty_kill(state: State<'_, DesktopState>, key: String) -> Result<(), String> {
+    let pool = Arc::clone(&state.pty_pool);
+    tokio::task::spawn_blocking(move || pool.terminate_pty_key(&key, false))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn pty_get_snapshot(
     state: State<'_, DesktopState>,
     session_id: String,
@@ -2363,6 +2371,7 @@ pub fn run() {
             pty_write,
             pty_resize,
             pty_detach,
+            pty_kill,
             pty_get_snapshot,
             list_installed_fonts,
             load_font_family_faces,

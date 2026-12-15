@@ -2490,6 +2490,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
 
     void (async () => {
       const oldPtyKey = rt.ptyKey;
+      rt.ptyKey = null;
       rt.connected = false;
       rt.lazygitTailText = "";
       rt.writeInFlight = false;
@@ -2500,9 +2501,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       rt.pausedSnapshotLoaded = false;
       if (oldPtyKey && isTauriRuntime()) {
         try {
-          await gatoIpc.ptyDetach(oldPtyKey);
+          if (typeof gatoIpc.ptyKill === "function") {
+            await gatoIpc.ptyKill(oldPtyKey);
+          } else {
+            await gatoIpc.ptyDetach(oldPtyKey);
+          }
         } catch {
-          // ignore detach failures during restart
+          // ignore kill/detach failures during restart
         }
       }
       await attachSlotPty(rt, meta, true);

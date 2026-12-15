@@ -920,6 +920,7 @@ export const gatoIpc = {
   ptyResize: (key: string, cols: number, rows: number) =>
     invoke<void>("pty_resize", { key, cols, rows }),
   ptyDetach: (key: string) => invoke<void>("pty_detach", { key }),
+  ptyKill: (key: string) => invoke<void>("pty_kill", { key }),
   ptyGetSnapshot: (sessionId: string, paneKind: PtyPaneKind = "agent") =>
     invoke<TerminalSnapshot | null>("pty_get_snapshot", { sessionId, paneKind }),
 

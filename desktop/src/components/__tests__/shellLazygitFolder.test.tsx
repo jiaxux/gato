@@ -224,6 +224,11 @@ describe("IPC Contract Additions (#56 Section A)", () => {
       index: 2,
     });
 
+    await gatoIpc.ptyKill("sess-a:lazygit:0");
+    expect(invokeMock).toHaveBeenCalledWith("pty_kill", {
+      key: "sess-a:lazygit:0",
+    });
+
     const lgTheme = buildLazygitThemePayload(DEFAULT_THEME, "JetBrains Mono");
     await gatoIpc.syncLazygitTheme(lgTheme);
     expect(invokeMock).toHaveBeenCalledWith("sync_lazygit_theme", {
@@ -542,9 +547,11 @@ describe("DiffStagePane default Lazygit, Patch toggle & missing-binary fallback"
       path: "/tmp/lazygit-theme.yml",
     });
     let ptyCallback: ((ev: PtyEvent) => void) | null = null;
+    const callOrder: string[] = [];
     const attachSpy = vi
       .spyOn(gatoIpc, "ptyAttach")
       .mockImplementation(async (_params, cb) => {
+        callOrder.push("ptyAttach");
         ptyCallback = cb;
         return {
           key: "sess-nogit:lazygit:0",
@@ -554,6 +561,11 @@ describe("DiffStagePane default Lazygit, Patch toggle & missing-binary fallback"
       });
     vi.spyOn(gatoIpc, "ptyResize").mockResolvedValue(undefined);
     vi.spyOn(gatoIpc, "ptyDetach").mockResolvedValue(undefined);
+    const killSpy = vi
+      .spyOn(gatoIpc, "ptyKill")
+      .mockImplementation(async () => {
+        callOrder.push("ptyKill");
+      });
 
     render(
       <DiffStagePane
@@ -581,7 +593,7 @@ describe("DiffStagePane default Lazygit, Patch toggle & missing-binary fallback"
       "Not a Git repository",
     );
 
-    // Clicking Restart cleanly re-attaches Lazygit
+    // Clicking Restart terminates the existing PTY via `ptyKill` BEFORE re-attaching Lazygit
     await act(async () => {
       fireEvent.click(screen.getByTestId("diff-stage-restart-lazygit"));
     });
@@ -589,6 +601,8 @@ describe("DiffStagePane default Lazygit, Patch toggle & missing-binary fallback"
     await waitFor(() => {
       expect(attachSpy).toHaveBeenCalledTimes(2);
     });
+    expect(killSpy).toHaveBeenCalledWith("sess-nogit:lazygit:0");
+    expect(callOrder).toEqual(["ptyAttach", "ptyKill", "ptyAttach"]);
     expect(screen.queryByTestId("lazygit-not-git-overlay")).toBeNull();
   });
 

@@ -111,23 +111,55 @@ export function AgentChatDrawer(props: AgentChatDrawerSlackProps) {
 
   // Lightweight background unread summary watcher when closed (ONLY active if
   // parent subscribes via `onUnreadSummaryChange` so closed legacy tests do zero IPC).
+  // Messages are cached by `(profile, chatVersion)` so routine session polls,
+  // session switches, and read-watermark updates recompute purely in memory with zero IPC.
   const lastClosedSummaryRef = useRef<string>("");
-  const readSeqRef = useRef(readSeqByChannel);
-  readSeqRef.current = readSeqByChannel;
+  const closedMessagesCacheRef = useRef<{
+    cacheKey: string;
+    messages: ChatMessage[];
+  } | null>(null);
 
   useEffect(() => {
-    if (open || !onUnreadSummaryChange) return;
-    let cancelled = false;
-    const seeded = buildSeedPeersFromSessions(sessions, profile, activeSessionId);
-    const activePeers = seeded.filter((p) => p.state === "live").length;
+    if (open) {
+      lastClosedSummaryRef.current = "";
+      closedMessagesCacheRef.current = null;
+      return;
+    }
+    if (!onUnreadSummaryChange) return;
 
+    const profileKey = profile || "";
     const emit = (totalUnread: number, peerCount: number) => {
-      const fp = `${totalUnread}:${peerCount}`;
+      const fp = `${profileKey}:${totalUnread}:${peerCount}`;
       if (fp === lastClosedSummaryRef.current) return;
       lastClosedSummaryRef.current = fp;
       onUnreadSummaryChange({ totalUnread, activePeers: peerCount });
     };
 
+    if (sessions.length === 0) {
+      emit(0, 0);
+      return;
+    }
+
+    const seeded = buildSeedPeersFromSessions(sessions, profile, activeSessionId);
+    const activePeers = seeded.filter((p) => p.state === "live").length;
+    const emitFromMessages = (messages: ChatMessage[]) => {
+      const groups = deriveGroupChannels(seeded, messages);
+      const { totalUnread } = computeChannelUnreads(
+        messages,
+        seeded,
+        groups,
+        readSeqByChannel ?? {},
+      );
+      emit(totalUnread, activePeers);
+    };
+
+    const fetchKey = `${profileKey}:${chatVersion ?? 0}`;
+    if (closedMessagesCacheRef.current?.cacheKey === fetchKey) {
+      emitFromMessages(closedMessagesCacheRef.current.messages);
+      return;
+    }
+
+    let cancelled = false;
     void gatoIpc
       .listChatMessages({
         limit: MESSAGE_LIMIT,
@@ -135,17 +167,19 @@ export function AgentChatDrawer(props: AgentChatDrawerSlackProps) {
       })
       .then((res) => {
         if (cancelled) return;
-        const groups = deriveGroupChannels(seeded, res.messages);
-        const { totalUnread } = computeChannelUnreads(
-          res.messages,
-          seeded,
-          groups,
-          readSeqRef.current ?? {},
-        );
-        emit(totalUnread, activePeers);
+        const safeMessages = Array.isArray(res?.messages) ? res.messages : [];
+        closedMessagesCacheRef.current = {
+          cacheKey: fetchKey,
+          messages: safeMessages,
+        };
+        emitFromMessages(safeMessages);
       })
       .catch(() => {
         if (!cancelled) {
+          closedMessagesCacheRef.current = {
+            cacheKey: fetchKey,
+            messages: [],
+          };
           emit(0, activePeers);
         }
       });
@@ -153,7 +187,15 @@ export function AgentChatDrawer(props: AgentChatDrawerSlackProps) {
     return () => {
       cancelled = true;
     };
-  }, [open, profile, sessions, activeSessionId, chatVersion, readSeqByChannel, onUnreadSummaryChange]);
+  }, [
+    open,
+    profile,
+    sessions,
+    activeSessionId,
+    chatVersion,
+    readSeqByChannel,
+    onUnreadSummaryChange,
+  ]);
 
   if (!open) return null;
 
@@ -508,11 +550,22 @@ function AgentChatDrawerInner({
     }
   }, [isWideControlled, onWideDrawerChange, wideDrawer]);
 
-  // Docked left-edge drag resize handler
+  // Docked left-edge rAF-throttled drag resize handler with pointercancel & unmount cleanup
+  const dockedResizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dockedResizeCleanupRef.current?.();
+      dockedResizeCleanupRef.current = null;
+    };
+  }, []);
+
   const handleStartDockedResize = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
       if (!docked) return;
       event.preventDefault();
+      dockedResizeCleanupRef.current?.();
+
       const startX = event.clientX;
       const startWidth =
         dialogRef.current?.getBoundingClientRect().width ??
@@ -520,21 +573,59 @@ function AgentChatDrawerInner({
         (wideDrawer ? DEFAULT_DOCKED_WIDE_WIDTH : DEFAULT_DOCKED_COMPACT_WIDTH);
       setResizingDocked(true);
 
-      const onMove = (moveEvent: PointerEvent) => {
-        const delta = startX - moveEvent.clientX;
-        const clamped = Math.max(
+      let rafId: number | null = null;
+      let latestClientX = startX;
+      let lastWidth = startWidth;
+
+      const computeWidth = (clientX: number): number => {
+        const delta = startX - clientX;
+        return Math.max(
           MIN_DOCKED_WIDTH,
           Math.min(MAX_DOCKED_WIDTH, Math.round(startWidth + delta)),
         );
-        setDockedWidth(clamped);
       };
-      const onUp = () => {
-        setResizingDocked(false);
+
+      const flushFrame = () => {
+        rafId = null;
+        const next = computeWidth(latestClientX);
+        lastWidth = next;
+        setDockedWidth(next);
+      };
+
+      const onMove = (moveEvent: PointerEvent) => {
+        latestClientX = moveEvent.clientX;
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(flushFrame);
+        }
+      };
+
+      const cleanup = () => {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        dockedResizeCleanupRef.current = null;
       };
+
+      const onUp = (upEvent: PointerEvent) => {
+        const finalWidth = computeWidth(upEvent.clientX) || lastWidth;
+        cleanup();
+        setDockedWidth(finalWidth);
+        setResizingDocked(false);
+      };
+
+      const onCancel = () => {
+        cleanup();
+        setResizingDocked(false);
+      };
+
+      dockedResizeCleanupRef.current = cleanup;
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
     },
     [docked, dockedWidth, wideDrawer],
   );

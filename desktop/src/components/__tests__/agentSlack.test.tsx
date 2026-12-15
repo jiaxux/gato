@@ -791,10 +791,11 @@ describe("Native Slack-of-Agents UX (AgentChatDrawer + RichMessageContent)", () 
     expect(textarea.value).toContain("@backend ");
   });
 
-  it("reports live unread summary even while closed when onUnreadSummaryChange is supplied", async () => {
+  it("caches closed unread watcher by (profile, chatVersion), avoids redundant IPC on polls/session switches, and keys fingerprint by profile & open cycle", async () => {
     const onUnreadSummaryChange = vi.fn();
+    const listMsgsSpy = vi.spyOn(gatoIpc, "listChatMessages");
 
-    render(
+    const { rerender } = render(
       <AgentChatDrawer
         open={false}
         docked={true}
@@ -816,6 +817,182 @@ describe("Native Slack-of-Agents UX (AgentChatDrawer + RichMessageContent)", () 
         activePeers: 2,
       });
     });
+    expect(listMsgsSpy).toHaveBeenCalledTimes(1);
+
+    // Routine 2.5s poll (new sessions array ref) & session switch do ZERO extra IPC!
+    rerender(
+      <AgentChatDrawer
+        open={false}
+        docked={true}
+        profile="default"
+        sessions={[{ ...SESSION_BACKEND }, { ...SESSION_FRONTEND }]}
+        activeSessionId={SESSION_BACKEND.id}
+        chatVersion={1}
+        readSeqByChannel={{ all: 0 }}
+        onUnreadSummaryChange={onUnreadSummaryChange}
+        onClose={vi.fn()}
+        onSelectSession={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+    expect(listMsgsSpy).toHaveBeenCalledTimes(1);
+
+    // Updating readSeqByChannel recomputes purely in memory with ZERO extra IPC!
+    rerender(
+      <AgentChatDrawer
+        open={false}
+        docked={true}
+        profile="default"
+        sessions={[SESSION_BACKEND, SESSION_FRONTEND]}
+        activeSessionId={SESSION_BACKEND.id}
+        chatVersion={1}
+        readSeqByChannel={{
+          all: 10,
+          [`dm:${SESSION_BACKEND.id}`]: 10,
+          [`dm:${SESSION_FRONTEND.id}`]: 10,
+        }}
+        onUnreadSummaryChange={onUnreadSummaryChange}
+        onClose={vi.fn()}
+        onSelectSession={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+    expect(listMsgsSpy).toHaveBeenCalledTimes(1);
+    expect(onUnreadSummaryChange).toHaveBeenLastCalledWith({
+      totalUnread: 0,
+      activePeers: 2,
+    });
+
+    // Switching profile A -> B -> A with identical counts re-emits instead of suppressing
+    onUnreadSummaryChange.mockClear();
+    rerender(
+      <AgentChatDrawer
+        open={false}
+        docked={true}
+        profile="work"
+        sessions={[
+          { ...SESSION_BACKEND, profile: "work" },
+          { ...SESSION_FRONTEND, profile: "work" },
+        ]}
+        activeSessionId={SESSION_BACKEND.id}
+        chatVersion={1}
+        readSeqByChannel={{
+          all: 10,
+          [`dm:${SESSION_BACKEND.id}`]: 10,
+          [`dm:${SESSION_FRONTEND.id}`]: 10,
+        }}
+        onUnreadSummaryChange={onUnreadSummaryChange}
+        onClose={vi.fn()}
+        onSelectSession={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(onUnreadSummaryChange).toHaveBeenCalledWith({
+        totalUnread: 0,
+        activePeers: 2,
+      });
+    });
+
+    // Opening then closing resets fingerprint and re-emits cleanly
+    onUnreadSummaryChange.mockClear();
+    rerender(
+      <AgentChatDrawer
+        open={true}
+        docked={true}
+        profile="work"
+        sessions={[
+          { ...SESSION_BACKEND, profile: "work" },
+          { ...SESSION_FRONTEND, profile: "work" },
+        ]}
+        activeSessionId={SESSION_BACKEND.id}
+        chatVersion={1}
+        readSeqByChannel={{
+          all: 10,
+          [`dm:${SESSION_BACKEND.id}`]: 10,
+          [`dm:${SESSION_FRONTEND.id}`]: 10,
+        }}
+        onUnreadSummaryChange={onUnreadSummaryChange}
+        onClose={vi.fn()}
+        onSelectSession={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+    onUnreadSummaryChange.mockClear();
+    rerender(
+      <AgentChatDrawer
+        open={false}
+        docked={true}
+        profile="work"
+        sessions={[
+          { ...SESSION_BACKEND, profile: "work" },
+          { ...SESSION_FRONTEND, profile: "work" },
+        ]}
+        activeSessionId={SESSION_BACKEND.id}
+        chatVersion={1}
+        readSeqByChannel={{
+          all: 10,
+          [`dm:${SESSION_BACKEND.id}`]: 10,
+          [`dm:${SESSION_FRONTEND.id}`]: 10,
+        }}
+        onUnreadSummaryChange={onUnreadSummaryChange}
+        onClose={vi.fn()}
+        onSelectSession={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(onUnreadSummaryChange).toHaveBeenCalledWith({
+        totalUnread: 0,
+        activePeers: 2,
+      });
+    });
+  });
+
+  it("cleans up docked resize window listeners on pointercancel and unmount", async () => {
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+
+    const { getByTestId, unmount } = render(
+      <AgentChatDrawer
+        open={true}
+        docked={true}
+        profile="default"
+        sessions={[SESSION_BACKEND, SESSION_FRONTEND]}
+        activeSessionId={SESSION_BACKEND.id}
+        chatVersion={1}
+        onClose={vi.fn()}
+        onSelectSession={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const handle = getByTestId("agent-chat-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 600 });
+
+    const addedEvents = addSpy.mock.calls.map((c) => c[0]);
+    expect(addedEvents).toContain("pointermove");
+    expect(addedEvents).toContain("pointerup");
+    expect(addedEvents).toContain("pointercancel");
+
+    // pointercancel removes all 3 listeners cleanly
+    fireEvent(window, new Event("pointercancel"));
+    const removedAfterCancel = removeSpy.mock.calls.map((c) => c[0]);
+    expect(removedAfterCancel).toContain("pointermove");
+    expect(removedAfterCancel).toContain("pointerup");
+    expect(removedAfterCancel).toContain("pointercancel");
+
+    // Starting another drag and unmounting cleans up without leaks
+    removeSpy.mockClear();
+    fireEvent.pointerDown(handle, { clientX: 600 });
+    unmount();
+    const removedAfterUnmount = removeSpy.mock.calls.map((c) => c[0]);
+    expect(removedAfterUnmount).toContain("pointermove");
+    expect(removedAfterUnmount).toContain("pointerup");
+    expect(removedAfterUnmount).toContain("pointercancel");
+
+    addSpy.mockRestore();
+    removeSpy.mockRestore();
   });
 
   it("RichMessageContent renders clickable @mention buttons only when onMentionClick is provided", () => {
