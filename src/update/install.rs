@@ -167,13 +167,12 @@ pub fn current_platform_string() -> Result<&'static str> {
     platform_string_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-const DEFAULT_RELEASE_BASE: &str =
-    "https://github.com/agent-of-empires/agent-of-empires/releases/download";
+const DEFAULT_RELEASE_BASE: &str = "https://github.com/jiaxux/gato/releases/download";
 
 fn release_tarball_url(version: &str, platform: &str) -> String {
     let base =
         std::env::var("AOE_UPDATE_BASE_URL").unwrap_or_else(|_| DEFAULT_RELEASE_BASE.to_string());
-    format!("{base}/v{version}/aoe-{platform}.tar.gz")
+    format!("{base}/v{version}/gato-{platform}.tar.gz")
 }
 
 /// Download a release tarball to `dest`. Streams bytes; reports
@@ -187,7 +186,7 @@ async fn download_tarball(
     use tokio::io::AsyncWriteExt;
 
     let client = reqwest::Client::builder()
-        .user_agent("agent-of-empires")
+        .user_agent("gato")
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
     let response = client.get(url).send().await?;
@@ -216,7 +215,7 @@ async fn download_tarball(
 /// Extract a `.tar.gz` into `dest_dir`. Shells out to `tar xzf`, which is
 /// universally available on macOS/Linux and matches what `scripts/install.sh`
 /// does. Returns the path to the extracted binary
-/// (`dest_dir/aoe-{platform}`).
+/// (`dest_dir/gato` or `dest_dir/gato-{platform}`).
 fn extract_tarball(tarball: &Path, dest_dir: &Path, platform: &str) -> Result<PathBuf> {
     let mut cmd = Command::new("tar");
     cmd.arg("xzf").arg(tarball).arg("-C").arg(dest_dir);
@@ -229,17 +228,25 @@ fn extract_tarball(tarball: &Path, dest_dir: &Path, platform: &str) -> Result<Pa
     if !status.success() {
         anyhow::bail!("tar extraction failed (exit {})", status);
     }
-    let extracted = dest_dir.join(format!("aoe-{platform}"));
-    if !extracted.exists() {
-        anyhow::bail!("extracted tarball did not contain {}", extracted.display());
+    let plain = dest_dir.join("gato");
+    if plain.exists() {
+        return Ok(plain);
     }
-    Ok(extracted)
+    let suffixed = dest_dir.join(format!("gato-{platform}"));
+    if suffixed.exists() {
+        return Ok(suffixed);
+    }
+    anyhow::bail!(
+        "extracted tarball did not contain {} or {}",
+        plain.display(),
+        suffixed.display()
+    );
 }
 
 /// Run the candidate binary with `--version` and confirm its output
-/// contains the expected version string. Defends against corrupt
-/// downloads and wrong-arch tarballs that downloaded successfully but
-/// won't run.
+/// identifies itself as `gato` with the expected version string. Defends
+/// against corrupt downloads, wrong-arch tarballs, and accidentally
+/// replacing `gato` with a different binary (e.g. upstream `aoe`).
 fn sanity_check_binary(binary: &Path, expected_version: &str) -> Result<()> {
     let mut cmd = Command::new(binary);
     cmd.arg("--version");
@@ -257,12 +264,13 @@ fn sanity_check_binary(binary: &Path, expected_version: &str) -> Result<()> {
         );
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let matched = stdout
-        .split_whitespace()
+    let mut tokens = stdout.split_whitespace();
+    let is_gato = tokens.next().is_some_and(|name| name == "gato");
+    let matched = tokens
         .any(|tok| tok == expected_version || tok.trim_start_matches('v') == expected_version);
-    if !matched {
+    if !is_gato || !matched {
         anyhow::bail!(
-            "candidate binary reports {:?}, expected version {:?}",
+            "candidate binary reports {:?}, expected \"gato {}\"",
             stdout.trim(),
             expected_version
         );
@@ -417,7 +425,7 @@ pub async fn update_via_tarball(
 
     let (workdir, needs_sudo_replace) = create_update_workdir(parent)?;
 
-    let tarball_path = workdir.path().join(format!("aoe-{platform}.tar.gz"));
+    let tarball_path = workdir.path().join(format!("gato-{platform}.tar.gz"));
     let url = release_tarball_url(version, platform);
     download_tarball(&url, &tarball_path, on_progress).await?;
 
@@ -575,8 +583,8 @@ fn update_via_brew(target_version: &str) -> Result<()> {
 }
 
 fn nix_refusal_message() -> String {
-    "aoe was installed via Nix. Update by running:\n\
-     \n    nix run github:agent-of-empires/agent-of-empires\n\
+    "gato was installed via Nix. Update by running:\n\
+     \n    nix run github:jiaxux/gato\n\
      \n(or rebuild your flake input)."
         .to_string()
 }
@@ -586,9 +594,9 @@ fn print_nix_refusal() {
 }
 
 fn cargo_refusal_message() -> String {
-    "aoe was installed via cargo. Update by running:\n\
-     \n    cargo install --git https://github.com/agent-of-empires/agent-of-empires aoe\n\
-     \n(or `git pull && cargo install --path .` from a local clone)."
+    "gato was installed via cargo. Update by running:\n\
+     \n    cargo install --git https://github.com/jiaxux/gato --bin gato\n\
+     \n(or `git pull && ./install.sh` from a local clone)."
         .to_string()
 }
 
@@ -598,9 +606,9 @@ fn print_cargo_refusal() {
 
 fn unknown_refusal_message(binary_path: &Path) -> String {
     format!(
-        "Couldn't determine how aoe was installed at {}.\n\
+        "Couldn't determine how gato was installed at {}.\n\
          Reinstall with:\n\
-         \n    curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh | bash\n",
+         \n    curl -fsSL https://raw.githubusercontent.com/jiaxux/gato/main/install.sh | bash\n",
         binary_path.display()
     )
 }
@@ -884,7 +892,7 @@ mod tests {
         let url = release_tarball_url("0.5.0", "linux-amd64");
         assert_eq!(
             url,
-            "https://github.com/agent-of-empires/agent-of-empires/releases/download/v0.5.0/aoe-linux-amd64.tar.gz"
+            "https://github.com/jiaxux/gato/releases/download/v0.5.0/gato-linux-amd64.tar.gz"
         );
     }
 
@@ -900,7 +908,7 @@ mod tests {
         let url = release_tarball_url("0.5.0", "linux-amd64");
         assert_eq!(
             url,
-            "http://127.0.0.1:9999/releases/v0.5.0/aoe-linux-amd64.tar.gz"
+            "http://127.0.0.1:9999/releases/v0.5.0/gato-linux-amd64.tar.gz"
         );
         unsafe {
             match prev {
@@ -946,7 +954,7 @@ mod tests {
 
     #[test]
     fn nix_refusal_message_contains_nix_run() {
-        assert!(nix_refusal_message().contains("nix run github:agent-of-empires/agent-of-empires"));
+        assert!(nix_refusal_message().contains("nix run github:jiaxux/gato"));
     }
 
     #[test]
@@ -1111,9 +1119,9 @@ mod tests {
             // Build a tarball containing a valid candidate binary.
             let stage = TempDir::new().unwrap();
             let platform = current_platform_string().unwrap();
-            let candidate_name = format!("aoe-{platform}");
-            let candidate = stage.path().join(&candidate_name);
-            std::fs::write(&candidate, b"#!/bin/sh\necho aoe 0.9.0\n").unwrap();
+            let candidate_name = "gato";
+            let candidate = stage.path().join(candidate_name);
+            std::fs::write(&candidate, b"#!/bin/sh\necho gato 0.9.0\n").unwrap();
             std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
 
             // Make parent read-only (0555) BEFORE creating the update workdir.
@@ -1130,13 +1138,13 @@ mod tests {
                 "fallback workdir must live outside read-only parent"
             );
 
-            let tarball = workdir.path().join(format!("aoe-{platform}.tar.gz"));
+            let tarball = workdir.path().join(format!("gato-{platform}.tar.gz"));
             let tar_status = Command::new("tar")
                 .args(["czf"])
                 .arg(&tarball)
                 .arg("-C")
                 .arg(stage.path())
-                .arg(&candidate_name)
+                .arg(candidate_name)
                 .status()
                 .expect("tar czf");
             assert!(tar_status.success());
@@ -1177,6 +1185,26 @@ mod tests {
             assert!(body.contains("0.9.0"), "target should be updated: {body:?}");
             let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn sanity_check_binary_accepts_gato_and_rejects_upstream_aoe() {
+            let dir = TempDir::new().unwrap();
+            let gato_bin = dir.path().join("gato");
+            std::fs::write(&gato_bin, b"#!/bin/sh\necho gato 0.2.0\n").unwrap();
+            std::fs::set_permissions(&gato_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            sanity_check_binary(&gato_bin, "0.2.0").expect("gato 0.2.0 must pass sanity check");
+
+            let aoe_bin = dir.path().join("aoe");
+            std::fs::write(&aoe_bin, b"#!/bin/sh\necho aoe 1.29.0\n").unwrap();
+            std::fs::set_permissions(&aoe_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = sanity_check_binary(&aoe_bin, "1.29.0")
+                .expect_err("upstream aoe binary must never pass gato sanity check");
+            assert!(
+                err.to_string().contains("expected \"gato 1.29.0\""),
+                "unexpected error: {err}"
+            );
         }
 
         #[cfg(unix)]

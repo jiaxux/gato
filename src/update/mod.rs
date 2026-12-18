@@ -10,8 +10,8 @@ use tracing::warn;
 
 use crate::session::{get_app_dir, get_update_settings};
 
-const GITHUB_OWNER: &str = "agent-of-empires";
-const GITHUB_REPO: &str = "agent-of-empires";
+const GITHUB_OWNER: &str = "jiaxux";
+const GITHUB_REPO: &str = "gato";
 
 /// How long a cached update check stays fresh, and how often long-lived
 /// processes (the TUI) re-check. Daily is frequent enough for a banner;
@@ -36,10 +36,7 @@ pub fn release_page_url(version: &str) -> String {
     } else {
         format!("v{}", version)
     };
-    format!(
-        "https://github.com/agent-of-empires/agent-of-empires/releases/tag/{}",
-        tag
-    )
+    format!("https://github.com/jiaxux/gato/releases/tag/{}", tag)
 }
 
 #[derive(Debug, Clone)]
