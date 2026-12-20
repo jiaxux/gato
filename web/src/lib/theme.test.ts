@@ -48,6 +48,23 @@ describe("applyResolvedTheme", () => {
     expect(root.style.colorScheme).toBe("dark");
     expect(localStorage.getItem(STORAGE_KEY)).toContain("dracula");
   });
+
+  it("syncs meta[name=theme-color] to --color-surface-900 for iOS PWA chrome", () => {
+    const meta = document.createElement("meta");
+    meta.name = "theme-color";
+    meta.content = "#1c1c1f";
+    document.head.appendChild(meta);
+    try {
+      applyResolvedTheme(
+        theme({
+          web: { cssVars: { "--color-surface-900": "#1f1f28" } },
+        }),
+      );
+      expect(meta.getAttribute("content")).toBe("#1f1f28");
+    } finally {
+      meta.remove();
+    }
+  });
 });
 
 describe("readCachedResolvedTheme", () => {

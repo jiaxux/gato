@@ -144,8 +144,17 @@ impl UsageReader {
     }
 }
 
-impl Source {
-    fn locate(inst: &Instance) -> Option<Self> {
+/// Where an agent keeps the conversation of a session.
+pub(super) enum ConversationFile {
+    /// Claude Code's JSONL transcript.
+    Claude(PathBuf),
+    /// Antigravity's SQLite conversation store.
+    Antigravity(PathBuf),
+}
+
+impl ConversationFile {
+    /// `None` when the agent is unsupported or has no conversation yet.
+    pub(super) fn locate(inst: &Instance) -> Option<Self> {
         // Sandboxed and SSH agents keep these files on another filesystem.
         if inst.is_sandboxed() || inst.is_ssh() {
             return None;
@@ -165,20 +174,45 @@ impl Source {
                     &project.to_string_lossy(),
                 ))
                 .join(format!("{session_id}.jsonl"));
-            Some(Self::Claude {
-                transcript,
-                totals: ClaudeTotals::default(),
-            })
+            Some(Self::Claude(transcript))
         } else if antigravity_swarm::is_antigravity_tool(&inst.tool) {
             let db = antigravity_swarm::antigravity_cli_home()?
                 .join("conversations")
                 .join(format!("{session_id}.db"));
-            Some(Self::Antigravity {
-                db,
-                seen: None,
-                usage: None,
-            })
-        } else if inst.tool == "codex" {
+            Some(Self::Antigravity(db))
+        } else {
+            None
+        }
+    }
+}
+
+impl Source {
+    fn locate(inst: &Instance) -> Option<Self> {
+        match ConversationFile::locate(inst) {
+            Some(ConversationFile::Claude(transcript)) => {
+                return Some(Self::Claude {
+                    transcript,
+                    totals: ClaudeTotals::default(),
+                });
+            }
+            Some(ConversationFile::Antigravity(db)) => {
+                return Some(Self::Antigravity {
+                    db,
+                    seen: None,
+                    usage: None,
+                });
+            }
+            None => {}
+        }
+        // Sandboxed and SSH agents keep these files on another filesystem.
+        if inst.is_sandboxed() || inst.is_ssh() {
+            return None;
+        }
+        let session_id = inst
+            .agent_session_id
+            .as_deref()
+            .filter(|id| capture::is_valid_session_id(id))?;
+        if inst.tool == "codex" {
             let rollout = find_codex_rollout_path(session_id)?;
             Some(Self::Codex {
                 rollout,
@@ -410,19 +444,31 @@ fn subagent_transcripts(transcript: &Path) -> Vec<PathBuf> {
 
 /// Size and modification time of a conversation's database and its
 /// write-ahead log. Any write changes at least one of them.
-type DbStamp = [Option<(u64, SystemTime)>; 2];
+pub(super) type DbStamp = [Option<(u64, SystemTime)>; 2];
 
 fn file_stamp(path: &Path) -> Option<(u64, SystemTime)> {
     let metadata = fs::metadata(path).ok()?;
     Some((metadata.len(), metadata.modified().ok()?))
 }
 
-fn refresh_antigravity(db: &Path, seen: &mut Option<DbStamp>, usage: &mut Option<ChatUsage>) {
+/// Stamp of an Antigravity conversation. Take it before reading, so that a
+/// write landing during the read is picked up by the next refresh.
+pub(super) fn antigravity_db_stamp(db: &Path) -> DbStamp {
     let mut wal = db.as_os_str().to_owned();
     wal.push("-wal");
-    // Taken before the read, so a write that lands during it is picked up by
-    // the next refresh.
-    let stamp = [file_stamp(db), file_stamp(Path::new(&wal))];
+    [file_stamp(db), file_stamp(Path::new(&wal))]
+}
+
+/// Open the conversation that `stamp` was taken of, for reading.
+pub(super) fn open_antigravity_conversation(
+    db: &Path,
+    stamp: &DbStamp,
+) -> rusqlite::Result<Connection> {
+    open_antigravity_db(db, stamp[1].is_some_and(|(len, _)| len > 0))
+}
+
+fn refresh_antigravity(db: &Path, seen: &mut Option<DbStamp>, usage: &mut Option<ChatUsage>) {
+    let stamp = antigravity_db_stamp(db);
     if stamp[0].is_none() {
         *usage = None;
         return;
@@ -430,8 +476,7 @@ fn refresh_antigravity(db: &Path, seen: &mut Option<DbStamp>, usage: &mut Option
     if *seen == Some(stamp) {
         return;
     }
-    let wal_has_data = stamp[1].is_some_and(|(len, _)| len > 0);
-    match open_antigravity_db(db, wal_has_data).and_then(|conn| antigravity_usage(&conn)) {
+    match open_antigravity_conversation(db, &stamp).and_then(|conn| antigravity_usage(&conn)) {
         Ok(latest) => {
             *usage = latest;
             *seen = Some(stamp);
@@ -533,14 +578,14 @@ fn antigravity_reply_usage(row: &[u8]) -> Option<ChatUsage> {
     })
 }
 
-enum ProtoValue<'a> {
+pub(super) enum ProtoValue<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
     Fixed,
 }
 
 /// The first occurrence of length-delimited `field` in `message`.
-fn proto_message(mut message: &[u8], field: u64) -> Option<&[u8]> {
+pub(super) fn proto_message(mut message: &[u8], field: u64) -> Option<&[u8]> {
     while !message.is_empty() {
         if let (found, ProtoValue::Bytes(bytes)) = next_proto_field(&mut message)? {
             if found == field {
@@ -552,7 +597,7 @@ fn proto_message(mut message: &[u8], field: u64) -> Option<&[u8]> {
 }
 
 /// Decode the next field and advance past it. `None` means malformed input.
-fn next_proto_field<'a>(message: &mut &'a [u8]) -> Option<(u64, ProtoValue<'a>)> {
+pub(super) fn next_proto_field<'a>(message: &mut &'a [u8]) -> Option<(u64, ProtoValue<'a>)> {
     let tag = take_varint(message)?;
     let value = match tag & 7 {
         0 => ProtoValue::Varint(take_varint(message)?),

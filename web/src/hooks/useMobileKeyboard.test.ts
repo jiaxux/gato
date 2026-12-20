@@ -259,4 +259,47 @@ describe("useMobileKeyboard", () => {
     expect(result.current.keyboardOpen).toBe(true);
     expect(result.current.keyboardHeight).toBe(874 - (850 - 28 * 11));
   });
+
+  it("detects iOS Standalone PWA accessory-bar overlap only when innerHeight shrank with vv.height", () => {
+    const origUa = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+    const origStandalone = Object.getOwnPropertyDescriptor(navigator, "standalone");
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
+    });
+    Object.defineProperty(navigator, "standalone", { configurable: true, value: true });
+
+    try {
+      stubMatchMedia(true);
+      const vp = stubVisualViewport(852);
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 852, writable: true });
+
+      const { result } = renderHook(() => useMobileKeyboard());
+      expect(result.current.iosPwaAccessoryOverlap).toBe(false);
+
+      // Standalone PWA: both innerHeight and vv.height shrink for keys only (layoutGap === 0).
+      act(() => {
+        Object.defineProperty(window, "innerHeight", { configurable: true, value: 560, writable: true });
+        vp.setHeight(560);
+        vp.fire("resize");
+        drainRaf();
+      });
+      expect(result.current.keyboardOpen).toBe(true);
+      expect(result.current.keyboardHeight).toBe(0);
+      expect(result.current.iosPwaAccessoryOverlap).toBe(true);
+
+      // If vv.height already shrunk below innerHeight (e.g. WebKit subtracted accessory bar too), no extra clearance.
+      act(() => {
+        vp.setHeight(516);
+        vp.fire("resize");
+        drainRaf();
+      });
+      expect(result.current.iosPwaAccessoryOverlap).toBe(false);
+    } finally {
+      if (origUa) Object.defineProperty(navigator, "userAgent", origUa);
+      else delete (navigator as unknown as Record<string, unknown>).userAgent;
+      if (origStandalone) Object.defineProperty(navigator, "standalone", origStandalone);
+      else delete (navigator as unknown as Record<string, unknown>).standalone;
+    }
+  });
 });

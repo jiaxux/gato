@@ -1,0 +1,351 @@
+// @vitest-environment jsdom
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+
+const mockKeyboard = vi.hoisted(() => ({
+  isMobile: true,
+  keyboardOpen: false,
+  keyboardHeight: 0,
+  viewportHeight: 844,
+  viewportOffsetTop: 0,
+  iosPwaAccessoryOverlap: false,
+}));
+
+vi.mock("../../../hooks/useMobileKeyboard", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../hooks/useMobileKeyboard")>();
+  return {
+    ...actual,
+    useMobileKeyboard: () => mockKeyboard,
+  };
+});
+
+vi.mock("../../../lib/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../lib/api")>();
+  return {
+    ...actual,
+    fetchAgents: vi.fn().mockResolvedValue([]),
+    fetchGroups: vi.fn().mockResolvedValue([]),
+    fetchDockerStatus: vi.fn().mockResolvedValue({ available: false }),
+    fetchProfiles: vi.fn().mockResolvedValue([{ name: "default", is_default: true }]),
+    fetchPlugins: vi.fn().mockResolvedValue({ plugins: [], load_errors: [] }),
+    fetchSettings: vi.fn().mockResolvedValue({}),
+    getSettingsSchema: vi.fn().mockResolvedValue([]),
+    fetchIsGitRepo: vi.fn().mockResolvedValue(false),
+    fetchThemes: vi.fn().mockResolvedValue([]),
+  };
+});
+
+import { MobileSwipeDrawer } from "../MobileSwipeDrawer";
+import { CommandPalette } from "../../command-palette/CommandPalette";
+import { SessionWizard } from "../../session-wizard/SessionWizard";
+import { MobileThreadSheet } from "../../agent-chat/MobileThreadSheet";
+import { MobileChatTimeline } from "../../agent-chat/MobileChatTimeline";
+import { SettingsView } from "../../SettingsView";
+import type { SessionResponse } from "../../../lib/types";
+import type { ChatMessage } from "../../../lib/api";
+
+afterEach(() => {
+  cleanup();
+  mockKeyboard.isMobile = true;
+  mockKeyboard.keyboardOpen = false;
+  mockKeyboard.keyboardHeight = 0;
+  mockKeyboard.viewportHeight = 844;
+  mockKeyboard.viewportOffsetTop = 0;
+  mockKeyboard.iosPwaAccessoryOverlap = false;
+});
+
+function makeSession(overrides: Partial<SessionResponse> = {}): SessionResponse {
+  return {
+    id: "sess-1",
+    title: "API refactor",
+    project_path: "/home/dev/repo",
+    group_path: "dev",
+    tool: "claude",
+    status: "Running",
+    yolo_mode: false,
+    created_at: new Date().toISOString(),
+    last_accessed_at: new Date().toISOString(),
+    last_error: null,
+    branch: "main",
+    main_repo_path: "/home/dev/repo",
+    is_sandboxed: false,
+    has_terminal: true,
+    profile: "default",
+    workspace_repos: [],
+    ...overrides,
+  } as SessionResponse;
+}
+
+function makeChatMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
+  return {
+    seq: 1,
+    ts: new Date().toISOString(),
+    from_id: "agent-1",
+    from_title: "Agent One",
+    from_tool: "claude",
+    to_id: null,
+    to_group: null,
+    to_title: "#all-agents",
+    reply_to: null,
+    kind: "broadcast",
+    body: "Ready for review",
+    delivered: true,
+    ...overrides,
+  };
+}
+
+function touchGesture(el: HTMLElement, start: { x: number; y: number }, move: { x: number; y: number }) {
+  fireEvent.touchStart(el, { touches: [{ clientX: start.x, clientY: start.y }] });
+  fireEvent.touchMove(el, { touches: [{ clientX: move.x, clientY: move.y }] });
+  fireEvent.touchEnd(el, { changedTouches: [{ clientX: move.x, clientY: move.y }] });
+}
+
+describe("Track 2: One-handed bottom-anchored sheets, drawer, hub & settings", () => {
+  describe("MobileSwipeDrawer bottom-anchored thumb dock", () => {
+    it("places filter input, nav tiles, and + New / Search / Settings inside the bottom thumb dock", () => {
+      const onNewSession = vi.fn();
+      const onOpenChange = vi.fn();
+      render(
+        <MobileSwipeDrawer
+          open
+          onOpenChange={onOpenChange}
+          swipeEnabled
+          sessions={[makeSession()]}
+          activeSessionId="sess-1"
+          activeTab="home"
+          hubUnreadCount={2}
+          activityBadgeCount={1}
+          onSelectSession={vi.fn()}
+          onSelectTab={vi.fn()}
+          onNewSession={onNewSession}
+          onOpenSettings={vi.fn()}
+          onOpenSearch={vi.fn()}
+        />,
+      );
+
+      const dock = screen.getByTestId("mobile-drawer-thumb-dock");
+      expect(dock.contains(screen.getByTestId("mobile-drawer-filter"))).toBe(true);
+      expect(dock.contains(screen.getByTestId("mobile-drawer-new-session"))).toBe(true);
+      expect(screen.getByTestId("mobile-swipe-drawer-close")).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId("mobile-drawer-new-session"));
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+      expect(onNewSession).toHaveBeenCalledOnce();
+    });
+
+    it("hides nav tiles and footer action row while soft keyboard is raised for filtering", () => {
+      mockKeyboard.keyboardOpen = true;
+      render(
+        <MobileSwipeDrawer
+          open
+          onOpenChange={vi.fn()}
+          swipeEnabled
+          sessions={[makeSession()]}
+          activeSessionId="sess-1"
+          activeTab="home"
+          hubUnreadCount={0}
+          activityBadgeCount={0}
+          onSelectSession={vi.fn()}
+          onSelectTab={vi.fn()}
+          onNewSession={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenSearch={vi.fn()}
+        />,
+      );
+
+      expect(screen.getByTestId("mobile-drawer-filter")).toBeTruthy();
+      expect(screen.queryByTestId("mobile-drawer-new-session")).toBeNull();
+    });
+  });
+
+  describe("CommandPalette mobile bottom-anchored sheet", () => {
+    it("anchors search input at the bottom on < md with 16px no-zoom text and dismisses on swipe-down", () => {
+      const onClose = vi.fn();
+      render(
+        <CommandPalette
+          open
+          onClose={onClose}
+          actions={[{ id: "a1", title: "Jump to waiting", group: "Actions", perform: vi.fn() }]}
+        />,
+      );
+
+      const backdrop = screen.getByTestId("command-palette-backdrop");
+      expect(backdrop.className).toContain("items-end");
+      expect(backdrop.style.top).toBe("var(--mobile-vv-top, 0px)");
+
+      const inputBar = screen.getByTestId("command-palette-input-bar");
+      expect(inputBar.className).toContain("order-4");
+      expect(inputBar.className).toContain("md:order-1");
+
+      const input = screen.getByPlaceholderText("Search actions, sessions, settings…");
+      expect(input.className).toContain("text-[16px]");
+
+      // Short drag (< 56px) does not close
+      const sheet = screen.getByTestId("command-palette-sheet");
+      expect(sheet.className).toContain("animate-sheet-up");
+      expect(sheet.className).not.toContain("animate-slide-up");
+      touchGesture(sheet, { x: 180, y: 300 }, { x: 180, y: 330 });
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Drag >= 56px closes
+      touchGesture(sheet, { x: 180, y: 300 }, { x: 180, y: 390 });
+      expect(onClose).toHaveBeenCalledOnce();
+    });
+
+    it("keeps desktop animate-slide-up (not mobile sheet-up) when isMobile is false", () => {
+      mockKeyboard.isMobile = false;
+      render(
+        <CommandPalette
+          open
+          onClose={vi.fn()}
+          actions={[{ id: "a1", title: "New session", group: "Actions", perform: vi.fn() }]}
+        />,
+      );
+      const sheet = screen.getByTestId("command-palette-sheet");
+      expect(sheet.className).toContain("animate-slide-up");
+      expect(sheet.className).not.toContain("animate-sheet-up");
+    });
+
+    it("provides a mobile Cancel button that closes the palette", () => {
+      const onClose = vi.fn();
+      render(
+        <CommandPalette
+          open
+          onClose={onClose}
+          actions={[{ id: "a1", title: "New session", group: "Actions", perform: vi.fn() }]}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(onClose).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe("SessionWizard mobile bottom sheet", () => {
+    it("supports swipe-down dismissal and bottom Cancel while keeping accessible Close", () => {
+      const onClose = vi.fn();
+      render(<SessionWizard onClose={onClose} onCreated={vi.fn()} nameOnly />);
+
+      const wizard = screen.getByTestId("session-wizard");
+      expect(screen.getByTestId("session-wizard-drag-handle")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+
+      // Short drag stays open
+      touchGesture(wizard, { x: 160, y: 200 }, { x: 160, y: 230 });
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Swipe-down >= 56px closes
+      touchGesture(wizard, { x: 160, y: 200 }, { x: 160, y: 290 });
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      // Mobile thumb Cancel closes
+      fireEvent.click(screen.getByTestId("session-wizard-cancel"));
+      expect(onClose).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("MobileThreadSheet 1:1 swipe-down dismissal", () => {
+    it("closes on swipe-down from drag handle / top and ignores short drags", () => {
+      const onClose = vi.fn();
+      const rootMsg = makeChatMessage({ seq: 10 });
+      render(
+        <MobileThreadSheet
+          rootMessage={rootMsg}
+          replies={[]}
+          channel={{ kind: "all" }}
+          peers={[]}
+          groups={[]}
+          activePeerCount={1}
+          readOnly={false}
+          feedback={null}
+          onSendThreadReply={vi.fn()}
+          onRetryOptimistic={vi.fn()}
+          onDismissOptimistic={vi.fn()}
+          onJumpToMessage={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+
+      const sheet = screen.getByTestId("mobile-thread-sheet");
+      expect(screen.getByTestId("mobile-thread-drag-handle")).toBeTruthy();
+
+      touchGesture(sheet, { x: 180, y: 120 }, { x: 180, y: 150 });
+      expect(onClose).not.toHaveBeenCalled();
+
+      touchGesture(sheet, { x: 180, y: 120 }, { x: 180, y: 210 });
+      expect(onClose).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe("MobileChatTimeline left-edge swipe-right back", () => {
+    it("pops back to Hub directory on left-edge right swipe and ignores mid-screen swipes", () => {
+      const onBack = vi.fn();
+      const msg = makeChatMessage({ seq: 1 });
+      const { container } = render(
+        <MobileChatTimeline
+          channel={{ kind: "all" }}
+          selectedDmPeer={null}
+          selectedGroup={null}
+          activePeerCount={1}
+          otherUnreadCount={0}
+          messages={[msg]}
+          allMessagesBySeq={new Map([[1, msg]])}
+          peersById={new Map()}
+          liveSessionIds={new Set()}
+          threadIndex={{
+            rootBySeq: new Map(),
+            membersByRoot: new Map(),
+            replyCountByRoot: new Map(),
+            participantsByRoot: new Map(),
+          }}
+          loading={false}
+          refreshing={false}
+          loadError={null}
+          readOnly={false}
+          onBack={onBack}
+          onRefresh={vi.fn()}
+          onOpenThread={vi.fn()}
+          onStartReply={vi.fn()}
+          onMentionClick={vi.fn()}
+          onRetryOptimistic={vi.fn()}
+          onDismissOptimistic={vi.fn()}
+        />,
+      );
+
+      const root = container.firstElementChild as HTMLElement;
+      expect(root.getAttribute("data-no-swipe-drawer")).toBe("true");
+
+      // Mid-screen right swipe does NOT pop back
+      touchGesture(root, { x: 160, y: 400 }, { x: 260, y: 405 });
+      expect(onBack).not.toHaveBeenCalled();
+
+      // Left-edge right swipe (>= 64px) pops back
+      touchGesture(root, { x: 12, y: 400 }, { x: 110, y: 405 });
+      expect(onBack).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe("SettingsView bottom thumb dock and left-edge swipe-back", () => {
+    it("renders bottom thumb category bar with ← Done, hides while keyboard is open, and closes on left-edge swipe", () => {
+      const onClose = vi.fn();
+      const { container, rerender } = render(
+        <SettingsView tab="theme" onClose={onClose} onSelectTab={vi.fn()} onServerAboutRefresh={vi.fn()} />,
+      );
+
+      expect(screen.getByTestId("mobile-settings-bottom-bar")).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Back/ }).className).toContain("min-h-[44px]");
+
+      fireEvent.click(screen.getByTestId("mobile-settings-done"));
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      const root = container.firstElementChild as HTMLElement;
+      touchGesture(root, { x: 10, y: 420 }, { x: 110, y: 425 });
+      expect(onClose).toHaveBeenCalledTimes(2);
+
+      // Hide bottom thumb bar while keyboard is open
+      mockKeyboard.keyboardOpen = true;
+      rerender(<SettingsView tab="theme" onClose={onClose} onSelectTab={vi.fn()} onServerAboutRefresh={vi.fn()} />);
+      expect(screen.queryByTestId("mobile-settings-bottom-bar")).toBeNull();
+    });
+  });
+});

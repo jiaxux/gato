@@ -55,6 +55,11 @@ export function applyResolvedTheme(theme: ResolvedTheme): void {
   root.dataset.theme = theme.name;
   root.dataset.themeAppearance = theme.appearance;
   root.style.colorScheme = theme.appearance;
+  const surface900 = theme.web.cssVars["--color-surface-900"];
+  if (surface900 && typeof document !== "undefined") {
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute("content", surface900);
+  }
   writeCachedResolvedTheme(theme);
 }
 

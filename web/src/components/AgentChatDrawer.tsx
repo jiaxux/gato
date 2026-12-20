@@ -18,7 +18,10 @@ import {
   type ChatMessage,
   type ChatPeerSummary,
 } from "../lib/api";
+import { useIsWideViewport } from "../hooks/useIsWideViewport";
 import { statusDotClass } from "../lib/statusDotClass";
+import type { SessionResponse } from "../lib/types";
+import { MobileAgentHub } from "./agent-chat/MobileAgentHub";
 
 const POLL_INTERVAL_MS = 2500;
 const MESSAGE_LIMIT = 50;
@@ -29,6 +32,8 @@ interface Props {
   onClose: () => void;
   activeSessionId?: string | null;
   readOnly?: boolean;
+  sessions?: SessionResponse[];
+  onJumpToSession?: (sessionId: string) => void;
 }
 
 interface ReplyContext {
@@ -468,7 +473,61 @@ const ChatMessageCard = memo(function ChatMessageCard({
   );
 });
 
-export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = false }: Props) {
+export function AgentChatDrawer({
+  onClose,
+  activeSessionId = null,
+  readOnly = false,
+  sessions = [],
+  onJumpToSession,
+}: Props) {
+  const isWide = useIsWideViewport();
+  const isNarrow = typeof window !== "undefined" && typeof window.matchMedia === "function" && !isWide;
+
+  if (isNarrow) {
+    return (
+      <div
+        className="fixed inset-0 z-[90] flex flex-col bg-surface-900 pt-[env(safe-area-inset-top)]"
+        data-testid="agent-chat-backdrop"
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Agent Hub"
+          tabIndex={-1}
+          onKeyDown={(event) => {
+            event.stopPropagation();
+            if (event.key === "Escape") {
+              event.preventDefault();
+              onClose();
+            }
+          }}
+          data-local-keyboard-scope
+          className="flex min-h-0 flex-1 flex-col overflow-hidden outline-none"
+          data-testid="agent-chat-drawer"
+        >
+          <MobileAgentHub
+            sessions={sessions}
+            selectedSessionId={activeSessionId}
+            readOnly={readOnly}
+            onClose={onClose}
+            onJumpToSession={
+              onJumpToSession
+                ? (sessionId) => {
+                    onJumpToSession(sessionId);
+                    onClose();
+                  }
+                : undefined
+            }
+          />
+        </div>
+      </div>
+    );
+  }
+
+  return <DesktopAgentChatDrawer onClose={onClose} activeSessionId={activeSessionId} readOnly={readOnly} />;
+}
+
+function DesktopAgentChatDrawer({ onClose, activeSessionId = null, readOnly = false }: Props) {
   const [profile, setProfile] = useState<string | null>(null);
   const [peers, setPeers] = useState<ChatPeerSummary[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -950,7 +1009,7 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
         onKeyDown={onDialogKeyDown}
         data-local-keyboard-scope
         onMouseDown={(event) => event.stopPropagation()}
-        className="flex h-full w-full max-w-xl flex-col overflow-hidden border-l border-surface-700/60 bg-surface-900 shadow-2xl outline-none pb-[env(safe-area-inset-bottom)]"
+        className="flex h-full w-full max-w-xl flex-col overflow-hidden border-l border-surface-700/60 bg-surface-900 shadow-2xl outline-none pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
         data-testid="agent-chat-drawer"
       >
         {/* Header */}
@@ -1186,7 +1245,7 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
                   placeholder={composerPlaceholder}
                   aria-label="Chat message"
                   disabled={sending}
-                  className="min-h-[44px] max-h-36 flex-1 resize-y rounded-md border border-surface-700/60 bg-surface-900 px-3 py-2 text-sm text-text-primary placeholder:text-text-dim outline-none focus:border-brand-500 disabled:opacity-60"
+                  className="min-h-[44px] max-h-36 flex-1 resize-y rounded-md border border-surface-700/60 bg-surface-900 px-3 py-2 text-[16px] md:text-sm text-text-primary placeholder:text-text-dim outline-none focus:border-brand-500 disabled:opacity-60"
                 />
                 <button
                   type="button"
@@ -1201,7 +1260,7 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
               </div>
 
               <div className="flex items-center justify-between gap-2 text-[11px]">
-                <span className="font-mono text-text-dim">⌘/Ctrl+Enter to send · Esc to close</span>
+                <span className="hidden md:inline font-mono text-text-dim">⌘/Ctrl+Enter to send · Esc to close</span>
                 {feedback && (
                   <span
                     role={feedback.tone === "error" ? "alert" : "status"}

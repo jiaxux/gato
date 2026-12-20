@@ -16,6 +16,7 @@ mod acp;
 mod chat;
 #[cfg(feature = "serve")]
 mod client_log;
+mod feed;
 #[cfg(feature = "serve")]
 mod file_provenance;
 mod fleet;
@@ -50,6 +51,7 @@ pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove
 pub use chat::{instruct_chat_message, list_chat_messages, list_chat_peers, send_chat_message};
 #[cfg(feature = "serve")]
 pub use client_log::post_client_log;
+pub use feed::{respond_permission, session_feed};
 pub use fleet::get_fleet;
 pub use git::{
     clone_repo, is_git_repo, list_branches, session_create_checkpoint, session_git_commit,

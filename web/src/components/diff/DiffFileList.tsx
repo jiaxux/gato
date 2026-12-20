@@ -87,20 +87,22 @@ function FlatList({
             data-path={file.path}
             onClick={() => onSelectFile(file.path, repoNameForSelect ?? file.repo_name)}
             onMouseEnter={() => onFocusIndex(idx)}
-            className={`w-full text-left ${paddingClass} py-1.5 cursor-pointer transition-colors flex items-center gap-2 ${
-              isSelected ? "bg-surface-850 text-text-primary" : "text-text-secondary hover:bg-surface-800/50"
+            className={`w-full text-left ${paddingClass} min-h-[44px] md:min-h-0 py-2.5 md:py-1.5 cursor-pointer touch-manipulation transition-colors flex items-center gap-2 ${
+              isSelected
+                ? "bg-surface-850 text-text-primary"
+                : "text-text-secondary hover:bg-surface-800/50 active:bg-surface-800/80 md:active:bg-surface-800/50"
             } ${isFocused ? "outline outline-1 outline-brand-600/60 -outline-offset-1" : ""}`}
           >
             <span
-              className={`shrink-0 font-mono text-[12px] w-3 text-center ${STATUS_COLORS[file.status] ?? "text-text-muted"}`}
+              className={`shrink-0 font-mono text-[13px] md:text-[12px] w-3 text-center ${STATUS_COLORS[file.status] ?? "text-text-muted"}`}
             >
               {STATUS_LETTERS[file.status] ?? "?"}
             </span>
             <span className="truncate min-w-0 flex-1">
-              {dirPath && <span className="font-mono text-[11px] text-text-dim">{dirPath}</span>}
-              <span className="font-mono text-[12px]">{fileName}</span>
+              {dirPath && <span className="font-mono text-xs md:text-[11px] text-text-dim">{dirPath}</span>}
+              <span className="font-mono text-[13px] md:text-[12px]">{fileName}</span>
             </span>
-            <span className="shrink-0 font-mono text-[11px] flex items-center gap-1">
+            <span className="shrink-0 font-mono text-xs md:text-[11px] flex items-center gap-1">
               {file.additions > 0 && <span className="text-status-running">+{file.additions}</span>}
               {file.deletions > 0 && <span className="text-status-error">-{file.deletions}</span>}
             </span>
@@ -157,7 +159,7 @@ function TreeView({
               onClick={() => onToggleDir(node.path)}
               onMouseEnter={() => onFocusIndex(idx)}
               aria-expanded={!node.collapsed}
-              className={`w-full text-left py-1.5 cursor-pointer transition-colors flex items-center gap-1.5 text-text-muted hover:bg-surface-800/50 ${focusRing}`}
+              className={`w-full text-left min-h-[44px] md:min-h-0 py-2.5 md:py-1.5 cursor-pointer touch-manipulation transition-colors flex items-center gap-1.5 text-text-muted hover:bg-surface-800/50 active:bg-surface-800/80 md:active:bg-surface-800/50 ${focusRing}`}
               style={{
                 paddingLeft: `${node.depth * 16 + 12 + indentOffset}px`,
                 paddingRight: 12,
@@ -172,9 +174,9 @@ function TreeView({
               >
                 <path d="M4 6l4 4 4-4" />
               </svg>
-              <span className="font-mono text-[12px] truncate flex-1">{node.name}</span>
-              <span className="shrink-0 font-mono text-[10px] text-text-dim">{node.fileCount}</span>
-              <span className="shrink-0 font-mono text-[11px] flex items-center gap-1">
+              <span className="font-mono text-[13px] md:text-[12px] truncate flex-1">{node.name}</span>
+              <span className="shrink-0 font-mono text-xs md:text-[10px] text-text-dim">{node.fileCount}</span>
+              <span className="shrink-0 font-mono text-xs md:text-[11px] flex items-center gap-1">
                 {node.additions > 0 && <span className="text-status-running">+{node.additions}</span>}
                 {node.deletions > 0 && <span className="text-status-error">-{node.deletions}</span>}
               </span>
@@ -194,8 +196,10 @@ function TreeView({
             data-path={file.path}
             onClick={() => onSelectFile(file.path, repoNameForSelect ?? file.repo_name)}
             onMouseEnter={() => onFocusIndex(idx)}
-            className={`w-full text-left py-1.5 cursor-pointer transition-colors flex items-center gap-2 ${
-              isSelected ? "bg-surface-850 text-text-primary" : "text-text-secondary hover:bg-surface-800/50"
+            className={`w-full text-left min-h-[44px] md:min-h-0 py-2.5 md:py-1.5 cursor-pointer touch-manipulation transition-colors flex items-center gap-2 ${
+              isSelected
+                ? "bg-surface-850 text-text-primary"
+                : "text-text-secondary hover:bg-surface-800/50 active:bg-surface-800/80 md:active:bg-surface-800/50"
             } ${focusRing}`}
             style={{
               paddingLeft: `${node.depth * 16 + 12 + indentOffset}px`,
@@ -203,12 +207,12 @@ function TreeView({
             }}
           >
             <span
-              className={`shrink-0 font-mono text-[12px] w-3 text-center ${STATUS_COLORS[file.status] ?? "text-text-muted"}`}
+              className={`shrink-0 font-mono text-[13px] md:text-[12px] w-3 text-center ${STATUS_COLORS[file.status] ?? "text-text-muted"}`}
             >
               {STATUS_LETTERS[file.status] ?? "?"}
             </span>
-            <span className="font-mono text-[12px] truncate flex-1">{fileName}</span>
-            <span className="shrink-0 font-mono text-[11px] flex items-center gap-1">
+            <span className="font-mono text-[13px] md:text-[12px] truncate flex-1">{fileName}</span>
+            <span className="shrink-0 font-mono text-xs md:text-[11px] flex items-center gap-1">
               {file.additions > 0 && <span className="text-status-running">+{file.additions}</span>}
               {file.deletions > 0 && <span className="text-status-error">-{file.deletions}</span>}
             </span>
@@ -309,7 +313,18 @@ export function DiffFileList({
           }
         }
       }
-      groups.push({ repo, name, repoFiles, collapsed, adds, dels, ns, headerIndex, bodyOffset, treeNodes: repoTreeNodes });
+      groups.push({
+        repo,
+        name,
+        repoFiles,
+        collapsed,
+        adds,
+        dels,
+        ns,
+        headerIndex,
+        bodyOffset,
+        treeNodes: repoTreeNodes,
+      });
     }
     return { groups, navItems };
   }, [isMultiRepo, perRepoBases, filesByRepo, collapsedRepos, viewMode, collapsedDirs]);
@@ -483,7 +498,7 @@ export function DiffFileList({
           {files.length > 0 && (
             <button
               onClick={toggleViewMode}
-              className="ml-auto shrink-0 p-1 rounded text-text-dim hover:text-text-muted hover:bg-surface-800/50 transition-colors cursor-pointer"
+              className="ml-auto shrink-0 min-h-[36px] min-w-[36px] md:min-h-0 md:min-w-0 grid place-items-center p-2 md:p-1 rounded text-text-dim hover:text-text-muted hover:bg-surface-800/50 transition-colors cursor-pointer touch-manipulation"
               title={viewMode === "flat" ? "Switch to tree view" : "Switch to flat list"}
             >
               {viewMode === "flat" ? (
@@ -614,7 +629,7 @@ function MultiRepoGroups({
                 base picker gets its own click target; nesting a button inside a
                 button is invalid. See #3329. */}
             <div
-              className={`w-full px-3 py-1.5 transition-colors flex items-center gap-1.5 bg-surface-850 hover:bg-surface-800 text-text-secondary ${
+              className={`w-full px-3 min-h-[44px] md:min-h-0 py-2.5 md:py-1.5 transition-colors flex items-center gap-1.5 bg-surface-850 hover:bg-surface-800 text-text-secondary ${
                 isHeaderFocused ? "outline outline-1 outline-brand-600/60 -outline-offset-1" : ""
               }`}
             >
@@ -624,7 +639,7 @@ function MultiRepoGroups({
                 onClick={() => onToggleRepo(name)}
                 onMouseEnter={() => onFocusIndex(headerIndex)}
                 aria-expanded={!collapsed}
-                className="min-w-0 flex-1 text-left cursor-pointer flex items-center gap-1.5"
+                className="min-w-0 flex-1 text-left cursor-pointer touch-manipulation flex items-center gap-1.5"
               >
                 <svg
                   className={`w-3 h-3 shrink-0 text-text-dim transition-transform duration-75 ${
@@ -635,7 +650,7 @@ function MultiRepoGroups({
                 >
                   <path d="M4 6l4 4 4-4" />
                 </svg>
-                <span className="font-mono text-[12px] truncate">{repo.repo_name ?? "(default)"}</span>
+                <span className="font-mono text-[13px] md:text-[12px] truncate">{repo.repo_name ?? "(default)"}</span>
               </button>
               {sessionId ? (
                 <BasePicker
@@ -647,10 +662,10 @@ function MultiRepoGroups({
                   onChanged={onBaseBranchChanged}
                 />
               ) : (
-                <span className="font-mono text-[10px] text-text-dim">vs {repo.base_branch}</span>
+                <span className="font-mono text-xs md:text-[10px] text-text-dim">vs {repo.base_branch}</span>
               )}
-              <span className="font-mono text-[11px] text-text-muted">{repoFiles.length}</span>
-              <span className="font-mono text-[11px] flex items-center gap-1">
+              <span className="font-mono text-xs md:text-[11px] text-text-muted">{repoFiles.length}</span>
+              <span className="font-mono text-xs md:text-[11px] flex items-center gap-1">
                 {adds > 0 && <span className="text-status-running">+{adds}</span>}
                 {dels > 0 && <span className="text-status-error">-{dels}</span>}
               </span>
@@ -868,7 +883,7 @@ function BasePicker({ sessionId, repoPath, currentBase, hasOverride, repoName, o
               }
             }}
             disabled={busy}
-            className="w-full bg-surface-950 border border-surface-700/60 rounded px-2 py-1.5 text-xs font-mono text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
+            className="w-full bg-surface-950 border border-surface-700/60 rounded px-2 py-1.5 text-[16px] md:text-xs font-mono text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
           />
           {hasOverride && (
             <button
@@ -896,7 +911,7 @@ function BasePicker({ sessionId, repoPath, currentBase, hasOverride, repoName, o
                   e.preventDefault();
                   void apply(b.name);
                 }}
-                className={`flex items-center justify-between gap-2 px-2 py-1 text-xs font-mono cursor-pointer rounded ${
+                className={`flex items-center justify-between gap-2 px-2 min-h-[40px] md:min-h-0 py-2 md:py-1 text-xs font-mono cursor-pointer touch-manipulation rounded ${
                   i === highlightIdx ? "bg-surface-800 text-text-primary" : "text-text-secondary"
                 }`}
               >

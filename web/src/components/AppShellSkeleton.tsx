@@ -48,7 +48,7 @@ export function MainPaneSkeleton() {
  *  screen will render, so it carries no real data. */
 export function AppShellSkeleton() {
   return (
-    <div className="h-dvh flex flex-col bg-surface-900 text-text-primary overflow-hidden safe-area-inset">
+    <div className="h-full flex flex-col bg-surface-900 text-text-primary overflow-hidden safe-area-inset">
       <div className="h-12 shrink-0 flex items-center gap-2 bg-surface-850 px-3">
         <div className={`${BLOCK} h-6 w-6`} />
         <div className={`${BLOCK} h-4 w-32`} />

@@ -1,0 +1,1927 @@
+import fs from "node:fs";
+import path from "node:path";
+import { test, expect } from "./helpers/mockedTest";
+import type { Page } from "@playwright/test";
+
+// Use system Chrome when present locally (avoids downloading Playwright's bundled browser),
+// while falling back cleanly to Playwright's bundled Chromium in CI environments.
+const SYSTEM_CHROME_PATH = "/usr/bin/google-chrome";
+if (fs.existsSync(SYSTEM_CHROME_PATH)) {
+  test.use({
+    launchOptions: {
+      executablePath: SYSTEM_CHROME_PATH,
+      args: ["--disable-gpu", "--disable-dev-shm-usage"],
+    },
+  });
+}
+
+const SCREENSHOT_DIR = process.env.MOBILE_SLACK_SCREENSHOT_DIR || "";
+
+async function maybeScreenshot(page: Page, filename: string) {
+  if (!SCREENSHOT_DIR) return;
+  await page.waitForTimeout(150);
+  await page.screenshot({
+    path: path.join(SCREENSHOT_DIR, filename),
+    fullPage: false,
+    animations: "disabled",
+  });
+}
+
+interface MockSession {
+  id: string;
+  title: string;
+  project_path: string;
+  main_repo_path: string;
+  group_path: string;
+  tool: string;
+  status: "Running" | "Waiting" | "Idle" | "Stopped" | "Error" | "Starting";
+  yolo_mode: boolean;
+  created_at: string;
+  last_accessed_at: string;
+  idle_entered_at?: string | null;
+  last_error: string | null;
+  branch: string | null;
+  is_sandboxed: boolean;
+  has_terminal: boolean;
+  profile: string;
+  workspace_repos: unknown[];
+  unread?: boolean;
+  urgent?: boolean;
+  pinned_at?: string | null;
+  chat_unread?: number;
+}
+
+interface MockChatMessage {
+  seq: number;
+  ts: string;
+  from_id: string;
+  from_title: string;
+  from_tool: string;
+  to_id?: string | null;
+  to_group?: string | null;
+  to_title: string;
+  reply_to?: number | null;
+  kind: "message" | "ask" | "reply" | "broadcast";
+  body: string;
+  delivered: boolean;
+}
+
+function buildRealisticFixtures() {
+  const now = Date.now();
+  const isoAgo = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+
+  const liveSessions: MockSession[] = [
+    {
+      id: "sess-waiting-1",
+      title: "Auth middleware fix",
+      project_path: "/home/jixing/Code/agents-of-empire",
+      main_repo_path: "/home/jixing/Code/agents-of-empire",
+      group_path: "mobile-redesign",
+      tool: "claude",
+      status: "Waiting",
+      yolo_mode: false,
+      created_at: isoAgo(180),
+      last_accessed_at: isoAgo(2),
+      last_error: null,
+      branch: "feat/mobile-slack-pwa",
+      is_sandboxed: false,
+      has_terminal: true,
+      profile: "default",
+      workspace_repos: [],
+      unread: true,
+      pinned_at: isoAgo(120),
+      chat_unread: 2,
+    },
+    {
+      id: "sess-waiting-2",
+      title: "Review API rate limits",
+      project_path: "/home/jixing/Code/payment-service",
+      main_repo_path: "/home/jixing/Code/payment-service",
+      group_path: "backend",
+      tool: "codex",
+      status: "Waiting",
+      yolo_mode: false,
+      created_at: isoAgo(210),
+      last_accessed_at: isoAgo(5),
+      last_error: null,
+      branch: "fix/burst-cap",
+      is_sandboxed: false,
+      has_terminal: true,
+      profile: "default",
+      workspace_repos: [],
+    },
+    {
+      id: "sess-running-1",
+      title: "PWA touch drawer polish",
+      project_path: "/home/jixing/Code/agents-of-empire",
+      main_repo_path: "/home/jixing/Code/agents-of-empire",
+      group_path: "mobile-redesign",
+      tool: "claude",
+      status: "Running",
+      yolo_mode: false,
+      created_at: isoAgo(90),
+      last_accessed_at: isoAgo(1),
+      last_error: null,
+      branch: "feat/swipe-drawer",
+      is_sandboxed: false,
+      has_terminal: true,
+      profile: "default",
+      workspace_repos: [],
+      chat_unread: 1,
+    },
+    {
+      id: "sess-running-2",
+      title: "Index migration worker",
+      project_path: "/home/jixing/Code/search-engine",
+      main_repo_path: "/home/jixing/Code/search-engine",
+      group_path: "backend",
+      tool: "gemini",
+      status: "Running",
+      yolo_mode: false,
+      created_at: isoAgo(75),
+      last_accessed_at: isoAgo(3),
+      last_error: null,
+      branch: "perf/bm25-index",
+      is_sandboxed: false,
+      has_terminal: true,
+      profile: "default",
+      workspace_repos: [],
+    },
+    {
+      id: "sess-idle-1",
+      title: "Release notes draft",
+      project_path: "/home/jixing/Code/agents-of-empire",
+      main_repo_path: "/home/jixing/Code/agents-of-empire",
+      group_path: "mobile-redesign",
+      tool: "claude",
+      status: "Idle",
+      yolo_mode: false,
+      created_at: isoAgo(320),
+      last_accessed_at: isoAgo(14),
+      idle_entered_at: isoAgo(14),
+      last_error: null,
+      branch: "docs/v0.24",
+      is_sandboxed: false,
+      has_terminal: true,
+      profile: "default",
+      workspace_repos: [],
+      unread: true,
+    },
+    {
+      id: "sess-idle-2",
+      title: "Telemetry schema cleanup",
+      project_path: "/home/jixing/Code/payment-service",
+      main_repo_path: "/home/jixing/Code/payment-service",
+      group_path: "backend",
+      tool: "codex",
+      status: "Idle",
+      yolo_mode: false,
+      created_at: isoAgo(400),
+      last_accessed_at: isoAgo(45),
+      idle_entered_at: isoAgo(45),
+      last_error: null,
+      branch: "chore/schema",
+      is_sandboxed: false,
+      has_terminal: true,
+      profile: "default",
+      workspace_repos: [],
+    },
+  ];
+
+  const repos = [
+    "/home/jixing/Code/agents-of-empire",
+    "/home/jixing/Code/payment-service",
+    "/home/jixing/Code/search-engine",
+  ];
+  const tools = ["claude", "codex", "gemini"];
+
+  // 56 Stopped / Error sessions (40 Error + 16 Stopped) to prove Home does not drown live agents.
+  const inactiveSessions: MockSession[] = [];
+  for (let i = 0; i < 40; i++) {
+    inactiveSessions.push({
+      id: `sess-error-${i}`,
+      title: i === 0 ? "Stale worker panic" : `Archived experiment #${i + 1}`,
+      project_path: repos[i % repos.length],
+      main_repo_path: repos[i % repos.length],
+      group_path: "legacy",
+      tool: tools[i % tools.length],
+      status: "Error",
+      yolo_mode: false,
+      created_at: isoAgo(600 + i * 35),
+      last_accessed_at: isoAgo(300 + i * 25),
+      last_error: i === 0 ? "tmux pane exited with status 1" : "process terminated unexpectedly",
+      branch: `exp/err-${i + 1}`,
+      is_sandboxed: false,
+      has_terminal: false,
+      profile: "default",
+      workspace_repos: [],
+    });
+  }
+  for (let i = 0; i < 16; i++) {
+    inactiveSessions.push({
+      id: `sess-stopped-${i}`,
+      title: i === 0 ? "Old layout prototype" : `Paused branch #${i + 1}`,
+      project_path: repos[i % repos.length],
+      main_repo_path: repos[i % repos.length],
+      group_path: "legacy",
+      tool: tools[i % tools.length],
+      status: "Stopped",
+      yolo_mode: false,
+      created_at: isoAgo(900 + i * 40),
+      last_accessed_at: isoAgo(500 + i * 20),
+      last_error: null,
+      branch: `archive/stop-${i + 1}`,
+      is_sandboxed: false,
+      has_terminal: false,
+      profile: "default",
+      workspace_repos: [],
+    });
+  }
+
+  const yesterdayNoon = new Date(now).setHours(12, 0, 0, 0) - 24 * 3_600_000;
+  const feedItems = [
+    {
+      kind: "message",
+      role: "user",
+      text: "Audit the mobile layout on iPhone 13 (390px) and make sure there is never a double header or horizontal overflow.",
+      ts: yesterdayNoon,
+    },
+    {
+      kind: "message",
+      role: "agent",
+      text: 'I checked the viewport shell and consolidated the session bar into a single **52px** `MobileChannelHeader`.\n\n```ts\nexport const VERY_LONG_CONFIGURATION_IDENTIFIER_FOR_MOBILE_SCROLL_CONTAINMENT_CHECK = "https://workstation.tail2e6fb6.ts.net/api/sessions/sess-waiting-1/feed?limit=60&include_archived=false";\n```',
+      ts: yesterdayNoon + 15_000,
+    },
+    {
+      kind: "activity",
+      ts: yesterdayNoon + 30_000,
+      tools: [
+        { name: "Read", detail: "web/src/components/mobile/MobileChannelHeader.tsx", failed: false },
+        { name: "Read", detail: "web/src/components/chat/ChatFeedView.tsx", failed: false },
+        {
+          name: "Bash",
+          detail: "npm run test:unit -- src/components/__tests__/MobileMainPane.test.tsx",
+          failed: false,
+        },
+      ],
+    },
+    {
+      kind: "message",
+      role: "agent",
+      text: "Here is the component coverage summary:\n\n| Surface | Component | Header Height | Overflow Guard |\n| --- | --- | --- | --- |\n| Home | MobileHomeView | 48px workspace bar | mobile-chip-strip |\n| Session | MobileChannelHeader + ChatFeedView | 52px single bar | max-w-full pre/table |\n| Hub | MobileAgentHub + MobileChatTimeline | 52px drill-in | overflow-wrap anywhere |",
+      ts: now - 300_000,
+    },
+    {
+      kind: "message",
+      role: "user",
+      text: "Nice! Also verify that scrolling the message list dismisses the iOS keyboard smoothly.",
+      ts: now - 240_000,
+    },
+    {
+      kind: "message",
+      role: "agent",
+      text: "Wired touch-move dismissal (`|dy| > 12px`) on both `ChatFeedView` and `MobileChatTimeline` scrollers. The composer `<textarea>` stays at `16px` so iOS Safari never auto-zooms.",
+      ts: now - 180_000,
+    },
+    {
+      kind: "message",
+      role: "user",
+      text: "Can you double check the swipe-right menu drawer threshold so code blocks still scroll horizontally?",
+      ts: now - 120_000,
+    },
+    {
+      kind: "message",
+      role: "agent",
+      text: 'Yes — every `<pre>`, table wrapper, chip strip, and terminal layer is stamped with `data-no-swipe-drawer="true"`. Swiping right from the left edge (`x <= 72px`) tracks your finger with `translate3d` and snaps open cleanly. Ready for your review — want me to proceed?',
+      ts: now - 60_000,
+    },
+  ];
+
+  const chatMessages: MockChatMessage[] = [
+    {
+      seq: 1,
+      ts: isoAgo(42),
+      from_id: "sess-running-1",
+      from_title: "PWA touch drawer polish",
+      from_tool: "claude",
+      to_id: null,
+      to_group: null,
+      to_title: "#all-agents",
+      reply_to: null,
+      kind: "broadcast",
+      body: "Landed live finger-tracked `MobileSwipeDrawer` in web/src/components/mobile/MobileSwipeDrawer.tsx. @Auth middleware fix can you confirm z-index against the bottom nav?",
+      delivered: true,
+    },
+    {
+      seq: 2,
+      ts: isoAgo(38),
+      from_id: "sess-waiting-1",
+      from_title: "Auth middleware fix",
+      from_tool: "claude",
+      to_id: "sess-running-1",
+      to_group: null,
+      to_title: "PWA touch drawer polish",
+      reply_to: 1,
+      kind: "reply",
+      body: "Confirmed — backdrop is z-40 and drawer is z-50, cleanly above z-30 bottom nav.",
+      delivered: true,
+    },
+    {
+      seq: 3,
+      ts: isoAgo(35),
+      from_id: "sess-idle-1",
+      from_title: "Release notes draft",
+      from_tool: "claude",
+      to_id: "sess-running-1",
+      to_group: null,
+      to_title: "PWA touch drawer polish",
+      reply_to: 1,
+      kind: "reply",
+      body: "Added swipe-drawer and scroll-to-dismiss keyboard highlights to #1 release notes.",
+      delivered: true,
+    },
+    {
+      seq: 4,
+      ts: isoAgo(28),
+      from_id: "sess-waiting-2",
+      from_title: "Review API rate limits",
+      from_tool: "codex",
+      to_id: null,
+      to_group: null,
+      to_title: "#all-agents",
+      reply_to: null,
+      kind: "broadcast",
+      body: "Rate-limit burst cap tests green across all endpoints; waiting on human sign-off before merge.",
+      delivered: true,
+    },
+    {
+      seq: 5,
+      ts: isoAgo(22),
+      from_id: "sess-running-2",
+      from_title: "Index migration worker",
+      from_tool: "gemini",
+      to_id: null,
+      to_group: null,
+      to_title: "#all-agents",
+      reply_to: null,
+      kind: "broadcast",
+      body: "BM25 index backfill reached 84% with zero p99 latency regression.",
+      delivered: true,
+    },
+    {
+      seq: 6,
+      ts: isoAgo(16),
+      from_id: "sess-waiting-1",
+      from_title: "Auth middleware fix",
+      from_tool: "claude",
+      to_id: "human",
+      to_group: null,
+      to_title: "You",
+      reply_to: null,
+      kind: "ask",
+      body: "Should we keep passphrase cookies valid for 30 days on Tailscale PWA installs?",
+      delivered: true,
+    },
+    {
+      seq: 7,
+      ts: isoAgo(12),
+      from_id: "sess-running-1",
+      from_title: "PWA touch drawer polish",
+      from_tool: "claude",
+      to_id: null,
+      to_group: "mobile-redesign",
+      to_title: "#mobile-redesign",
+      reply_to: null,
+      kind: "broadcast",
+      body: "Verified 16px composer inputs across ChatFeedView, MobileHomeView, and MobileChatComposer.",
+      delivered: true,
+    },
+    {
+      seq: 8,
+      ts: isoAgo(6),
+      from_id: "sess-idle-1",
+      from_title: "Release notes draft",
+      from_tool: "claude",
+      to_id: null,
+      to_group: null,
+      to_title: "#all-agents",
+      reply_to: null,
+      kind: "broadcast",
+      body: "Drafted v0.24 changelog highlighting the Slack-style mobile shell, 4-tab bar, and Agent Hub.",
+      delivered: true,
+    },
+    {
+      seq: 9,
+      ts: isoAgo(3),
+      from_id: "sess-waiting-1",
+      from_title: "Auth middleware fix",
+      from_tool: "claude",
+      to_id: null,
+      to_group: null,
+      to_title: "#all-agents",
+      reply_to: null,
+      kind: "broadcast",
+      body: "Ready for Playwright verification at 390x844 and 1280x800 — ping if any gesture threshold feels off.",
+      delivered: true,
+    },
+  ];
+
+  const diffFiles = [
+    {
+      path: "web/src/components/mobile/MobileSwipeDrawer.tsx",
+      old_path: null,
+      status: "added",
+      additions: 412,
+      deletions: 0,
+    },
+    {
+      path: "web/src/components/chat/ChatFeedView.tsx",
+      old_path: null,
+      status: "modified",
+      additions: 138,
+      deletions: 44,
+    },
+    {
+      path: "web/src/components/agent-chat/MobileAgentHub.tsx",
+      old_path: null,
+      status: "added",
+      additions: 610,
+      deletions: 0,
+    },
+    {
+      path: "src/server/api/feed.rs",
+      old_path: null,
+      status: "modified",
+      additions: 24,
+      deletions: 9,
+    },
+  ];
+
+  const workspaceFiles = [
+    "Cargo.toml",
+    "src/server/api/feed.rs",
+    "web/src/App.tsx",
+    "web/src/components/MobileMainPane.tsx",
+    "web/src/components/mobile/MobileBottomNav.tsx",
+    "web/src/components/mobile/MobileChannelHeader.tsx",
+    "web/src/components/mobile/MobileHomeView.tsx",
+    "web/src/components/mobile/MobileActivityView.tsx",
+    "web/src/components/mobile/MobileSwipeDrawer.tsx",
+    "web/src/components/agent-chat/MobileAgentHub.tsx",
+  ];
+
+  return {
+    sessions: [...liveSessions, ...inactiveSessions],
+    feedItems,
+    chatMessages,
+    diffFiles,
+    workspaceFiles,
+  };
+}
+
+interface MockServerState {
+  sessions: MockSession[];
+  startedIds: string[];
+  sentMessages: Array<{ sessionId: string; message: string }>;
+}
+
+async function setupMobileShellMocks(page: Page): Promise<MockServerState> {
+  const fixtures = buildRealisticFixtures();
+  const state: MockServerState = {
+    sessions: fixtures.sessions,
+    startedIds: [],
+    sentMessages: [],
+  };
+  const chatMessages = [...fixtures.chatMessages];
+
+  await page.route("**/api/login/status", (r) => r.fulfill({ json: { required: false, authenticated: true } }));
+  await page.route("**/api/about", (r) =>
+    r.fulfill({
+      json: {
+        version: "0.24.0",
+        build_flavor: "release",
+        profile: "default",
+        read_only: false,
+        cityhall: false,
+        acp_show_tool_durations: true,
+      },
+    }),
+  );
+  await page.route("**/api/settings*", (r) =>
+    r.fulfill({
+      json: {
+        app_state: {
+          has_seen_web_tour: true,
+        },
+      },
+    }),
+  );
+  await page.route("**/api/settings/schema", (r) => r.fulfill({ json: [] }));
+  await page.route("**/api/telemetry/status", (r) =>
+    r.fulfill({ json: { responded: true, enabled: false, do_not_track: true } }),
+  );
+  await page.route("**/api/tips*", (r) => r.fulfill({ json: { enabled: false, tips: [], seen: [] } }));
+  await page.route("**/api/system/update-status", (r) => r.fulfill({ json: { update_available: false } }));
+  await page.route("**/api/app-state/web-ui-state", (r) => r.fulfill({ json: {} }));
+  await page.route("**/api/plugins", (r) => r.fulfill({ json: { plugins: [] } }));
+  await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [] } }));
+  await page.route("**/api/plugins/commands", (r) => r.fulfill({ json: { commands: [] } }));
+  await page.route("**/api/projects*", (r) => r.fulfill({ json: [] }));
+  await page.route("**/api/themes*", (r) => r.fulfill({ json: ["dark"] }));
+  await page.route("**/api/theme/current", (r) => r.fulfill({ status: 404, body: "" }));
+  await page.route("**/api/agents", (r) => r.fulfill({ json: [] }));
+  await page.route("**/api/profiles", (r) => r.fulfill({ json: [] }));
+  await page.route("**/api/groups", (r) => r.fulfill({ json: [] }));
+  await page.route("**/api/devices", (r) => r.fulfill({ json: [] }));
+  await page.route("**/api/docker/status", (r) => r.fulfill({ json: {} }));
+
+  await page.route("**/api/sessions", (r) => {
+    if (r.request().method() === "POST") return r.fulfill({ status: 400 });
+    return r.fulfill({ json: { sessions: state.sessions, workspace_ordering: [] } });
+  });
+
+  await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
+  await page.route("**/api/sessions/*/pin", (r) => r.fulfill({ json: { ok: true } }));
+  await page.route("**/api/sessions/*/unread", (r) => r.fulfill({ json: { ok: true } }));
+  await page.route("**/api/sessions/*/stop", (r) => r.fulfill({ json: { ok: true } }));
+  await page.route("**/api/sessions/*/archive", (r) => r.fulfill({ json: { ok: true } }));
+
+  await page.route("**/api/sessions/*/start", (r) => {
+    const match = r
+      .request()
+      .url()
+      .match(/\/api\/sessions\/([^/?]+)\/start/);
+    const id = match ? decodeURIComponent(match[1]) : "";
+    state.startedIds.push(id);
+    const target = state.sessions.find((s) => s.id === id);
+    if (target) {
+      target.status = "Running";
+      target.last_error = null;
+      return r.fulfill({ json: target });
+    }
+    return r.fulfill({ status: 404, json: { error: "not found" } });
+  });
+
+  await page.route("**/api/sessions/*/feed*", (r) =>
+    r.fulfill({
+      json: {
+        supported: true,
+        conversation: "conv-mobile-shell",
+        total: fixtures.feedItems.length,
+        start: 0,
+        items: fixtures.feedItems,
+        permission: { allow_always: true },
+      },
+    }),
+  );
+
+  await page.route("**/api/sessions/*/send", (r) => {
+    const match = r
+      .request()
+      .url()
+      .match(/\/api\/sessions\/([^/?]+)\/send/);
+    const sessionId = match ? decodeURIComponent(match[1]) : "";
+    const body = r.request().postDataJSON() as { message?: string };
+    state.sentMessages.push({ sessionId, message: body.message ?? "" });
+    return r.fulfill({ json: { sent: true } });
+  });
+
+  await page.route("**/api/sessions/*/diff/files*", (r) =>
+    r.fulfill({
+      json: {
+        files: fixtures.diffFiles,
+        per_repo_bases: [
+          {
+            base_branch: "main",
+            repo_path: "/home/jixing/Code/agents-of-empire",
+          },
+        ],
+        warning: null,
+      },
+    }),
+  );
+
+  await page.route("**/api/sessions/*/acp/files*", (r) => r.fulfill({ json: { files: fixtures.workspaceFiles } }));
+
+  await page.route("**/api/sessions/*/terminal*", (r) => r.fulfill({ status: 200, body: "" }));
+  await page.route("**/api/sessions/*/container-terminal*", (r) => r.fulfill({ status: 200, body: "" }));
+
+  await page.route("**/api/chat/peers*", (r) =>
+    r.fulfill({
+      json: {
+        profile: "default",
+        peers: state.sessions.map((s) => ({
+          id: s.id,
+          title: s.title,
+          tool: s.tool,
+          status: s.status,
+          state: s.status === "Stopped" || s.status === "Error" ? "inactive" : "live",
+          group: s.group_path,
+          path: s.project_path,
+          is_self: false,
+          is_structured: false,
+          unread: s.chat_unread ?? 0,
+        })),
+      },
+    }),
+  );
+
+  await page.route("**/api/chat/messages*", (r) => {
+    const url = new URL(r.request().url());
+    const sinceSeq = Number(url.searchParams.get("since_seq") ?? "0");
+    const filtered = sinceSeq > 0 ? chatMessages.filter((m) => m.seq > sinceSeq) : chatMessages;
+    const latestSeq = chatMessages.reduce((max, m) => (m.seq > max ? m.seq : max), 0);
+    return r.fulfill({
+      json: {
+        profile: "default",
+        messages: filtered,
+        latest_seq: latestSeq,
+      },
+    });
+  });
+
+  await page.route("**/api/chat/send", (r) => {
+    const body = r.request().postDataJSON() as {
+      to?: string;
+      group?: string;
+      body?: string;
+      kind?: string;
+      reply_to?: number;
+    };
+    const nextSeq = chatMessages.reduce((max, m) => (m.seq > max ? m.seq : max), 0) + 1;
+    const created: MockChatMessage = {
+      seq: nextSeq,
+      ts: new Date().toISOString(),
+      from_id: "human",
+      from_title: "You",
+      from_tool: "web",
+      to_id: body.to && !body.to.startsWith("@") ? body.to : null,
+      to_group: body.group ?? null,
+      to_title: body.group ? `#${body.group}` : body.to || "#all-agents",
+      reply_to: body.reply_to ?? null,
+      kind: (body.kind as MockChatMessage["kind"]) ?? "message",
+      body: body.body ?? "",
+      delivered: true,
+    };
+    chatMessages.push(created);
+    return r.fulfill({
+      json: {
+        ok: true,
+        profile: "default",
+        message: created,
+        delivery: { delivered: true, woke_waiter: false },
+      },
+    });
+  });
+
+  await page.routeWebSocket(/\/sessions\/.*\/(ws|container-ws|live-ws)(\?.*)?$/, (ws) => {
+    ws.onMessage(() => {});
+  });
+
+  return state;
+}
+
+async function assertNoHorizontalOverflow(page: Page, contextLabel: string) {
+  const metrics = await page.evaluate(() => ({
+    innerWidth: window.innerWidth,
+    docScrollWidth: document.documentElement.scrollWidth,
+    bodyScrollWidth: document.body.scrollWidth,
+  }));
+  expect(
+    metrics.docScrollWidth,
+    `${contextLabel}: documentElement.scrollWidth (${metrics.docScrollWidth}) exceeded innerWidth (${metrics.innerWidth})`,
+  ).toBeLessThanOrEqual(metrics.innerWidth);
+  expect(
+    metrics.bodyScrollWidth,
+    `${contextLabel}: body.scrollWidth (${metrics.bodyScrollWidth}) exceeded innerWidth (${metrics.innerWidth})`,
+  ).toBeLessThanOrEqual(metrics.innerWidth);
+}
+
+/** Dispatch a realistic single-finger touch drag (touchstart -> stepped touchmove -> touchend). */
+async function dispatchTouchDrag(
+  page: Page,
+  opts: {
+    selector?: string;
+    from: { x: number; y: number };
+    to: { x: number; y: number };
+    steps?: number;
+  },
+) {
+  const steps = opts.steps ?? 8;
+  await page.evaluate(
+    async ({ selector, from, to, steps }) => {
+      const target = selector
+        ? document.querySelector<HTMLElement>(selector)
+        : ((document.elementFromPoint(from.x, from.y) as HTMLElement | null) ?? document.body);
+      if (!target) throw new Error(`dispatchTouchDrag target not found: ${selector ?? "point"}`);
+
+      const makeTouch = (x: number, y: number) =>
+        new Touch({
+          identifier: 1,
+          target,
+          clientX: x,
+          clientY: y,
+          pageX: x,
+          pageY: y,
+          screenX: x,
+          screenY: y,
+          radiusX: 4,
+          radiusY: 4,
+          rotationAngle: 0,
+          force: 1,
+        });
+
+      const fire = (type: "touchstart" | "touchmove" | "touchend", x: number, y: number) => {
+        const touch = makeTouch(x, y);
+        const lifted = type === "touchend";
+        target.dispatchEvent(
+          new TouchEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            touches: lifted ? [] : [touch],
+            targetTouches: lifted ? [] : [touch],
+            changedTouches: [touch],
+          }),
+        );
+      };
+
+      fire("touchstart", from.x, from.y);
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        fire("touchmove", from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+        await new Promise((r) => setTimeout(r, 12));
+      }
+      fire("touchend", to.x, to.y);
+    },
+    { selector: opts.selector, from: opts.from, to: opts.to, steps },
+  );
+}
+
+test.describe("Mobile Slack-like PWA shell (390x844 iPhone 13)", () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+    colorScheme: "dark",
+  });
+
+  test("Home defaults to Active, filters work, 4-tab bar, Activity & Hub navigation, and zero overflow", async ({
+    page,
+  }) => {
+    await setupMobileShellMocks(page);
+    await page.goto("/");
+
+    // Home renders with 4-tab bottom bar visible.
+    await expect(page.getByTestId("mobile-home-view")).toBeVisible();
+    const bottomNav = page.getByTestId("mobile-bottom-nav");
+    await expect(bottomNav).toBeVisible();
+    await expect(page.getByTestId("mobile-tab-home")).toBeVisible();
+    await expect(page.getByTestId("mobile-tab-hub")).toBeVisible();
+    await expect(page.getByTestId("mobile-tab-activity")).toBeVisible();
+    await expect(page.getByTestId("mobile-tab-search")).toBeVisible();
+
+    // Home defaults to Active (6 live sessions, NOT drowned by 56 Error/Stopped sessions).
+    await expect(page.getByTestId("mobile-home-filter-active")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("mobile-session-row")).toHaveCount(6);
+    const attentionBanner = page.getByTestId("mobile-home-attention-banner");
+    await expect(attentionBanner).toBeVisible();
+    await expect(page.getByText("Stale worker panic")).toHaveCount(0);
+
+    // Regression guard: "Jump" pill and Activity badge must not be squished to 11px status-dot size.
+    const jumpPillBox = await attentionBanner.getByText("Jump", { exact: true }).boundingBox();
+    expect(jumpPillBox).not.toBeNull();
+    expect(jumpPillBox!.width).toBeGreaterThanOrEqual(40);
+    expect(jumpPillBox!.height).toBeGreaterThanOrEqual(20);
+    const activityBadgeBox = await page.getByTestId("mobile-tab-activity-badge").boundingBox();
+    expect(activityBadgeBox).not.toBeNull();
+    expect(activityBadgeBox!.height).toBeGreaterThanOrEqual(17);
+
+    await assertNoHorizontalOverflow(page, "Mobile Home (Active)");
+    await maybeScreenshot(page, "home.png");
+
+    // Filter chip: Needs you
+    await page.getByTestId("mobile-home-filter-attention").click();
+    await expect(page.getByTestId("mobile-home-filter-attention")).toHaveAttribute("aria-selected", "true");
+    // 2 Waiting + 1 Running(chat_unread) + 1 Idle(unread) = 4 attention sessions
+    await expect(page.getByTestId("mobile-session-row")).toHaveCount(4);
+
+    // Filter chip: All (6 live + 56 inactive = 62)
+    await page.getByTestId("mobile-home-filter-all").click();
+    await expect(page.getByTestId("mobile-home-filter-all")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("mobile-session-row")).toHaveCount(62);
+
+    // Filter chip: Stopped & Errors (56 inactive)
+    await page.getByTestId("mobile-home-filter-inactive").click();
+    await expect(page.getByTestId("mobile-home-filter-inactive")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("mobile-session-row")).toHaveCount(56);
+    await expect(page.getByRole("button", { name: "Resume Old layout prototype" })).toBeVisible();
+
+    // Back to Active
+    await page.getByTestId("mobile-home-filter-active").click();
+    await expect(page.getByTestId("mobile-session-row")).toHaveCount(6);
+
+    // Switch to Activity tab: 4-tab bar stays visible, Respond pills un-squished, zero overflow.
+    await page.getByTestId("mobile-tab-activity").click();
+    await expect(page.getByTestId("mobile-activity-view")).toBeVisible();
+    await expect(bottomNav).toBeVisible();
+    await expect(page.getByText("Waiting for you")).toBeVisible();
+    const respondBox = await page
+      .getByTestId("mobile-activity-view")
+      .getByText("Respond", { exact: true })
+      .first()
+      .boundingBox();
+    expect(respondBox).not.toBeNull();
+    expect(respondBox!.width).toBeGreaterThanOrEqual(52);
+    expect(respondBox!.height).toBeGreaterThanOrEqual(20);
+    await assertNoHorizontalOverflow(page, "Mobile Activity");
+    await maybeScreenshot(page, "activity.png");
+
+    // Switch to Hub tab: 4-tab bar visible on directory, hidden when drilled into a channel.
+    await page.getByTestId("mobile-tab-hub").click();
+    await expect(page.getByTestId("mobile-agent-hub")).toBeVisible();
+    await expect(page.getByTestId("mobile-hub-channel-all")).toBeVisible();
+    await expect(page.getByTestId("mobile-hub-toggle-inactive")).toContainText("Offline & Error (56)");
+    await expect(bottomNav).toBeVisible();
+    await assertNoHorizontalOverflow(page, "Mobile Hub directory");
+    await maybeScreenshot(page, "agent-hub.png");
+
+    // Drill into #all-agents -> bottom bar hides, scroll-to-dismiss keyboard works in MobileChatTimeline!
+    await page.getByTestId("mobile-hub-channel-all").click();
+    await expect(page.getByTestId("mobile-agent-hub-channel")).toBeVisible();
+    await expect(page.getByTestId("mobile-hub-timeline")).toBeVisible();
+    await expect(bottomNav).toHaveCount(0);
+    await assertNoHorizontalOverflow(page, "Mobile Hub drilled-in channel");
+
+    // Verify 16px composer + scroll text to dismiss keyboard in MobileChatTimeline.
+    const hubComposer = page.getByTestId("mobile-chat-input");
+    await expect(hubComposer).toBeVisible();
+    const hubFontSize = await hubComposer.evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize));
+    expect(hubFontSize).toBeGreaterThanOrEqual(16);
+
+    await hubComposer.focus();
+    await expect
+      .poll(() => page.evaluate(() => document.activeElement?.getAttribute("data-testid")))
+      .toBe("mobile-chat-input");
+
+    const timelineBox = await page.getByTestId("mobile-hub-timeline").boundingBox();
+    expect(timelineBox).not.toBeNull();
+    await dispatchTouchDrag(page, {
+      selector: '[data-testid="mobile-hub-timeline"]',
+      from: { x: timelineBox!.x + timelineBox!.width / 2, y: timelineBox!.y + timelineBox!.height * 0.65 },
+      to: { x: timelineBox!.x + timelineBox!.width / 2, y: timelineBox!.y + timelineBox!.height * 0.65 - 80 },
+    });
+
+    await expect
+      .poll(() => page.evaluate(() => document.activeElement?.getAttribute("data-testid")))
+      .not.toBe("mobile-chat-input");
+
+    // Back to Hub directory -> bottom nav returns.
+    await page.getByTestId("mobile-hub-back").click();
+    await expect(page.getByTestId("mobile-agent-hub")).toBeVisible();
+    await expect(bottomNav).toBeVisible();
+  });
+
+  test("Left-swipe menu drawer opens on right-swipe, closes on left-swipe and backdrop tap, zero overflow", async ({
+    page,
+  }) => {
+    await setupMobileShellMocks(page);
+    await page.goto("/");
+    await expect(page.getByTestId("mobile-home-view")).toBeVisible();
+
+    const drawer = page.getByTestId("mobile-swipe-drawer");
+    await expect(drawer).toHaveAttribute("data-open", "false");
+
+    // Touch-swipe right from left edge (x: 28 -> 260) opens MobileSwipeDrawer.
+    await dispatchTouchDrag(page, {
+      from: { x: 28, y: 420 },
+      to: { x: 260, y: 424 },
+      steps: 10,
+    });
+    await expect(drawer).toHaveAttribute("data-open", "true");
+    // Wait for spring transition to settle before screenshot & box check.
+    await expect.poll(async () => (await drawer.boundingBox())?.x ?? -999).toBeGreaterThanOrEqual(-1);
+    await assertNoHorizontalOverflow(page, "Mobile Swipe Drawer open");
+    await maybeScreenshot(page, "swipe-drawer.png");
+
+    // Touch-swipe left (x: 240 -> 20) closes MobileSwipeDrawer.
+    await dispatchTouchDrag(page, {
+      from: { x: 240, y: 420 },
+      to: { x: 20, y: 422 },
+      steps: 10,
+    });
+    await expect(drawer).toHaveAttribute("data-open", "false");
+
+    // Re-open with right-swipe, then close via backdrop tap.
+    await dispatchTouchDrag(page, {
+      from: { x: 28, y: 420 },
+      to: { x: 260, y: 424 },
+      steps: 10,
+    });
+    await expect(drawer).toHaveAttribute("data-open", "true");
+    await page.waitForTimeout(300);
+
+    // Tap the dimmed backdrop on the right side outside the drawer (x=360, y=420).
+    await page.getByTestId("mobile-swipe-drawer-backdrop").click({ position: { x: 360, y: 420 }, force: true });
+    await expect(drawer).toHaveAttribute("data-open", "false");
+  });
+
+  test("Open session has single <=60px header, hidden bottom bar, scroll-to-dismiss keyboard, Diff & Files overflow clean", async ({
+    page,
+  }) => {
+    await setupMobileShellMocks(page);
+    await page.goto("/session/sess-waiting-1");
+
+    // Single header <= 60px (no double/triple stacked headers) & bottom bar hidden.
+    const channelHeader = page.getByTestId("mobile-channel-header");
+    await expect(channelHeader).toBeVisible();
+    await expect(page.getByTestId("chat-feed")).toBeVisible();
+    await expect(page.getByTestId("mobile-bottom-nav")).toHaveCount(0);
+    await expect(page.getByTestId("chat-feed-show-terminal")).toHaveCount(0);
+    await expect(page.getByTestId("mobile-back-to-agent")).toHaveCount(0);
+
+    const visibleHeaders = await page.evaluate(
+      () =>
+        Array.from(document.querySelectorAll("header")).filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        }).length,
+    );
+    expect(visibleHeaders).toBe(1);
+
+    const headerBox = await channelHeader.boundingBox();
+    expect(headerBox).not.toBeNull();
+    expect(headerBox!.height).toBeLessThanOrEqual(60);
+    expect(headerBox!.width).toBeLessThanOrEqual(390);
+
+    // Every interactive control in MobileChannelHeader must fit strictly inside the 390px viewport.
+    for (const testId of [
+      "mobile-channel-back",
+      "mobile-header-diff",
+      "mobile-header-mode-toggle",
+      "mobile-header-actions",
+    ]) {
+      const box = await page.getByTestId(testId).boundingBox();
+      expect(box, `${testId} should have a bounding box`).not.toBeNull();
+      expect(box!.x, `${testId} left edge inside viewport`).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width, `${testId} right edge inside 390px viewport`).toBeLessThanOrEqual(390);
+    }
+
+    // Zero horizontal overflow even with wide code blocks and markdown tables.
+    await assertNoHorizontalOverflow(page, "Mobile Session Chat");
+    await maybeScreenshot(page, "session-chat.png");
+
+    // Verify 16px composer + scroll text to dismiss keyboard in ChatFeedView.
+    const chatComposer = page.getByTestId("chat-composer-input");
+    await expect(chatComposer).toBeVisible();
+    const chatFontSize = await chatComposer.evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize));
+    expect(chatFontSize).toBeGreaterThanOrEqual(16);
+
+    await chatComposer.focus();
+    await expect
+      .poll(() => page.evaluate(() => document.activeElement?.getAttribute("data-testid")))
+      .toBe("chat-composer-input");
+
+    const scrollerBox = await page.getByTestId("chat-feed-scroller").boundingBox();
+    expect(scrollerBox).not.toBeNull();
+    await dispatchTouchDrag(page, {
+      selector: '[data-testid="chat-feed-scroller"]',
+      from: { x: scrollerBox!.x + scrollerBox!.width / 2, y: scrollerBox!.y + scrollerBox!.height * 0.6 },
+      to: { x: scrollerBox!.x + scrollerBox!.width / 2, y: scrollerBox!.y + scrollerBox!.height * 0.6 - 80 },
+    });
+
+    await expect
+      .poll(() => page.evaluate(() => document.activeElement?.getAttribute("data-testid")))
+      .not.toBe("chat-composer-input");
+
+    // Open Diff view via header Diff pill -> still single header, zero overflow.
+    await page.getByTestId("mobile-header-diff").click();
+    await expect(page.getByText("MobileSwipeDrawer.tsx")).toBeVisible();
+    await expect(page.getByTestId("mobile-back-to-agent")).toHaveCount(0);
+    await assertNoHorizontalOverflow(page, "Mobile Diff view");
+
+    // Open Files view via SessionActionsSheet -> zero overflow.
+    await page.getByTestId("mobile-header-actions").click();
+    await expect(page.getByTestId("session-actions-sheet")).toBeVisible();
+    await page.getByTestId("session-action-files").click();
+    await expect(page.getByTestId("mobile-files-layer")).toBeVisible();
+    await expect(page.getByText("web/src/components/mobile/MobileSwipeDrawer.tsx")).toBeVisible();
+    await assertNoHorizontalOverflow(page, "Mobile Files view");
+  });
+
+  test("Stopped and Error sessions show 1-tap Resume/Start CTA instead of live text composer", async ({ page }) => {
+    const state = await setupMobileShellMocks(page);
+
+    // Stopped session
+    await page.goto("/session/sess-stopped-0");
+    await expect(page.getByTestId("chat-feed")).toBeVisible();
+    await expect(page.getByTestId("chat-composer-stopped")).toBeVisible();
+    await expect(page.getByTestId("chat-composer-input")).toHaveCount(0);
+    const resumeBtn = page.getByTestId("chat-composer-resume");
+    await expect(resumeBtn).toContainText("Resume Session");
+    await assertNoHorizontalOverflow(page, "Mobile Stopped session");
+
+    // Tap Resume -> calls POST /api/sessions/:id/start and swaps to live composer.
+    await resumeBtn.click();
+    await expect.poll(() => state.startedIds).toContain("sess-stopped-0");
+    await expect(page.getByTestId("chat-composer-input")).toBeVisible();
+
+    // Error session
+    await page.goto("/session/sess-error-0");
+    await expect(page.getByTestId("chat-composer-stopped")).toBeVisible();
+    await expect(page.getByTestId("chat-composer-input")).toHaveCount(0);
+    await expect(page.getByTestId("chat-composer-resume")).toContainText("Start Session");
+    await expect(page.getByText("tmux pane exited with status 1")).toBeVisible();
+    await assertNoHorizontalOverflow(page, "Mobile Error session");
+  });
+});
+
+test.describe("Desktop shell preserved (1280x800)", () => {
+  test.use({
+    viewport: { width: 1280, height: 800 },
+    hasTouch: false,
+    isMobile: false,
+    colorScheme: "dark",
+  });
+
+  test("renders desktop TopBar, WorkspaceSidebar, and Dashboard without mobile chrome", async ({ page }) => {
+    await setupMobileShellMocks(page);
+    await page.goto("/");
+
+    // Desktop TopBar + WorkspaceSidebar + Dashboard are visible.
+    await expect(page.getByRole("button", { name: "Toggle sidebar" })).toBeVisible();
+    await expect(page.getByLabel("New project session")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "gato" })).toBeVisible();
+    await expect(page.getByRole("button", { name: /New session Pick a project/i })).toBeVisible();
+
+    // Mobile-only shell elements must NOT render on desktop.
+    await expect(page.getByTestId("mobile-bottom-nav")).toHaveCount(0);
+    await expect(page.getByTestId("mobile-home-view")).toHaveCount(0);
+    await expect(page.getByTestId("mobile-channel-header")).toHaveCount(0);
+    await expect(page.getByTestId("mobile-swipe-drawer")).toHaveCount(0);
+
+    // Desktop CommandPalette remains top-anchored (NOT mobile bottom-sheet).
+    await page.keyboard.press("Control+k");
+    const desktopSheet = page.getByTestId("command-palette-sheet");
+    await expect(desktopSheet).toBeVisible();
+    const desktopSheetBox = await desktopSheet.boundingBox();
+    const desktopInputBox = await page.getByTestId("command-palette-input-bar").boundingBox();
+    expect(desktopSheetBox).not.toBeNull();
+    expect(desktopInputBox).not.toBeNull();
+    expect(desktopSheetBox!.y).toBeLessThan(260);
+    expect(desktopInputBox!.y - desktopSheetBox!.y).toBeLessThan(60);
+    await page.keyboard.press("Escape");
+    await expect(desktopSheet).toHaveCount(0);
+
+    await assertNoHorizontalOverflow(page, "Desktop 1280x800");
+  });
+});
+
+const IOS_STANDALONE_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1";
+
+async function installIosStandalonePwaEmulation(page: Page, opts: { mockVisualViewport?: boolean } = {}) {
+  await page.addInitScript(({ mockVisualViewport }) => {
+    Object.defineProperty(window.navigator, "standalone", {
+      value: true,
+      configurable: true,
+    });
+
+    const originalMatchMedia = window.matchMedia.bind(window);
+    window.matchMedia = ((query: string) => {
+      if (query.includes("display-mode: standalone")) {
+        return {
+          matches: true,
+          media: query,
+          onchange: null,
+          addListener: () => {},
+          removeListener: () => {},
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          dispatchEvent: () => false,
+        } as unknown as MediaQueryList;
+      }
+      return originalMatchMedia(query);
+    }) as typeof window.matchMedia;
+
+    if (mockVisualViewport) {
+      const target = new EventTarget();
+      const state = {
+        width: 390,
+        height: 844,
+        offsetLeft: 0,
+        offsetTop: 0,
+        pageLeft: 0,
+        pageTop: 0,
+        scale: 1,
+      };
+      Object.defineProperties(target, {
+        width: { get: () => state.width, configurable: true },
+        height: { get: () => state.height, configurable: true },
+        offsetLeft: { get: () => state.offsetLeft, configurable: true },
+        offsetTop: { get: () => state.offsetTop, configurable: true },
+        pageLeft: { get: () => state.pageLeft, configurable: true },
+        pageTop: { get: () => state.pageTop, configurable: true },
+        scale: { get: () => state.scale, configurable: true },
+      });
+      Object.defineProperty(window, "visualViewport", {
+        value: target,
+        configurable: true,
+      });
+      (
+        window as unknown as {
+          __setMockVisualViewport?: (next: Partial<typeof state>) => void;
+        }
+      ).__setMockVisualViewport = (next) => {
+        Object.assign(state, next);
+        target.dispatchEvent(new Event("resize"));
+        target.dispatchEvent(new Event("scroll"));
+      };
+    }
+  }, opts);
+}
+
+test.describe("iOS Standalone Home Screen PWA (390x844 resting + 390x450 keyboard)", () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+    colorScheme: "dark",
+    userAgent: IOS_STANDALONE_UA,
+  });
+
+  test("Resting Home, Hub (no pb-24 dead void), Activity, and Session Chat sit flush at bottom with zero phantom gap", async ({
+    page,
+  }) => {
+    await installIosStandalonePwaEmulation(page);
+    await setupMobileShellMocks(page);
+    await page.goto("/");
+
+    // Verify iOS Standalone PWA detection & root lock state while resting.
+    const envCheck = await page.evaluate(() => ({
+      standalone: (window.navigator as unknown as { standalone?: boolean }).standalone === true,
+      displayStandalone: window.matchMedia("(display-mode: standalone)").matches,
+      vvLocked: document.documentElement.dataset.mobileVvLocked,
+      vvActive: document.documentElement.dataset.mobileVvActive ?? null,
+      rootRect: document.getElementById("root")!.getBoundingClientRect().toJSON(),
+    }));
+    expect(envCheck.standalone).toBe(true);
+    expect(envCheck.displayStandalone).toBe(true);
+    expect(envCheck.vvLocked).toBe("true");
+    expect(envCheck.vvActive).toBeNull();
+    expect(envCheck.rootRect.top).toBe(0);
+    expect(Math.abs(envCheck.rootRect.height - 844)).toBeLessThanOrEqual(1);
+
+    // 1. Resting Home: bottom nav flush at y = 844 with crisp height, no phantom gap below.
+    await expect(page.getByTestId("mobile-home-view")).toBeVisible();
+    const bottomNav = page.getByTestId("mobile-bottom-nav");
+    await expect(bottomNav).toBeVisible();
+    // Wait for the 150ms mobile-view-enter translate3d(0, 4px, 0) -> 0 animation to settle.
+    await expect
+      .poll(async () => {
+        const homeViewBox = await page.getByTestId("mobile-home-view").boundingBox();
+        const homeNavBox = await bottomNav.boundingBox();
+        if (!homeViewBox || !homeNavBox) return 999;
+        return Math.abs(homeViewBox.y + homeViewBox.height - homeNavBox.y);
+      })
+      .toBeLessThanOrEqual(1);
+    const homeNavBox = await bottomNav.boundingBox();
+    expect(homeNavBox).not.toBeNull();
+    expect(Math.abs(homeNavBox!.y + homeNavBox!.height - 844)).toBeLessThanOrEqual(1);
+    expect(homeNavBox!.height).toBeLessThanOrEqual(64);
+    await assertNoHorizontalOverflow(page, "iOS Standalone Resting Home");
+    await maybeScreenshot(page, "ios-home.png");
+
+    // 2. Resting Hub: NO pb-24 (96px) dead void above bottom nav; directory meets bottom nav flush.
+    await page.getByTestId("mobile-tab-hub").click();
+    await expect(page.getByTestId("mobile-agent-hub")).toBeVisible();
+    const hubDir = page.getByTestId("mobile-hub-directory");
+    await expect(hubDir).toBeVisible();
+    const hubDirPadBottom = await hubDir.evaluate((el) => Number.parseFloat(getComputedStyle(el).paddingBottom));
+    expect(hubDirPadBottom, "Hub directory must not keep legacy pb-24 (96px) dead void").toBeLessThanOrEqual(20);
+    await expect
+      .poll(async () => {
+        const dirBox = await hubDir.boundingBox();
+        const navBox = await bottomNav.boundingBox();
+        if (!dirBox || !navBox) return 999;
+        return Math.abs(dirBox.y + dirBox.height - navBox.y);
+      })
+      .toBeLessThanOrEqual(1);
+    const hubNavBox = await bottomNav.boundingBox();
+    expect(hubNavBox).not.toBeNull();
+    expect(Math.abs(hubNavBox!.y + hubNavBox!.height - 844)).toBeLessThanOrEqual(1);
+    await assertNoHorizontalOverflow(page, "iOS Standalone Resting Hub");
+    await maybeScreenshot(page, "ios-hub.png");
+
+    // 3. Resting Activity: bottom nav flush at y = 844, activity list meets nav flush.
+    await page.getByTestId("mobile-tab-activity").click();
+    await expect(page.getByTestId("mobile-activity-view")).toBeVisible();
+    await expect
+      .poll(async () => {
+        const actBox = await page.getByTestId("mobile-activity-view").boundingBox();
+        const navBox = await bottomNav.boundingBox();
+        if (!actBox || !navBox) return 999;
+        return Math.abs(actBox.y + actBox.height - navBox.y);
+      })
+      .toBeLessThanOrEqual(1);
+    const activityNavBox = await bottomNav.boundingBox();
+    expect(activityNavBox).not.toBeNull();
+    expect(Math.abs(activityNavBox!.y + activityNavBox!.height - 844)).toBeLessThanOrEqual(1);
+    await assertNoHorizontalOverflow(page, "iOS Standalone Resting Activity");
+
+    // 4. Resting Session Chat: composer sits flush at bottom edge (y = 844) with snug padding.
+    await page.goto("/session/sess-waiting-1");
+    await expect(page.getByTestId("mobile-channel-header")).toBeVisible();
+    await expect(page.getByTestId("chat-feed")).toBeVisible();
+    await expect(page.getByTestId("chat-composer-input")).toBeVisible();
+    await expect(bottomNav).toHaveCount(0);
+
+    const restingChatMetrics = await page.evaluate(() => {
+      const root = document.getElementById("root")!.getBoundingClientRect();
+      const header = document.querySelector('[data-testid="mobile-channel-header"]')!.getBoundingClientRect();
+      const textarea = document.querySelector('[data-testid="chat-composer-input"]')! as HTMLTextAreaElement;
+      const composerWrapper = textarea.parentElement!.parentElement!;
+      const composerRect = composerWrapper.getBoundingClientRect();
+      const composerPadBottom = Number.parseFloat(getComputedStyle(composerWrapper).paddingBottom);
+      return {
+        rootBottom: root.bottom,
+        headerTop: header.top,
+        headerHeight: header.height,
+        composerBottom: composerRect.bottom,
+        composerPadBottom,
+      };
+    });
+    expect(Math.abs(restingChatMetrics.rootBottom - 844)).toBeLessThanOrEqual(1);
+    expect(restingChatMetrics.headerTop).toBeGreaterThanOrEqual(0);
+    expect(restingChatMetrics.headerHeight).toBeLessThanOrEqual(60);
+    expect(Math.abs(restingChatMetrics.composerBottom - 844)).toBeLessThanOrEqual(1);
+    expect(restingChatMetrics.composerPadBottom).toBeLessThanOrEqual(24);
+    await assertNoHorizontalOverflow(page, "iOS Standalone Resting Session Chat");
+    await maybeScreenshot(page, "ios-chat-resting.png");
+  });
+
+  test("Keyboard-open iOS Standalone PWA (390x450, layoutGap=0) locks #root, clears floating < > ✓ bar (>=44px), zero overlap in ChatComposer & MobileChatComposer", async ({
+    page,
+  }) => {
+    await installIosStandalonePwaEmulation(page);
+    await setupMobileShellMocks(page);
+
+    // --- Part A: Session ChatComposer ---
+    await page.goto("/session/sess-waiting-1");
+    await expect(page.getByTestId("mobile-channel-header")).toBeVisible();
+    await expect(page.getByTestId("chat-feed")).toBeVisible();
+    const chatComposer = page.getByTestId("chat-composer-input");
+    await expect(chatComposer).toBeVisible();
+    await expect(page.getByText("Claude is waiting for your answer.")).toBeVisible();
+
+    // Focus composer and emulate iOS Standalone keyboard open (visualViewport=450, innerHeight=450, offsetTop=0, layoutGap=0).
+    await chatComposer.focus();
+    await page.setViewportSize({ width: 390, height: 450 });
+
+    await expect
+      .poll(() =>
+        page.evaluate(() => ({
+          vvActive: document.documentElement.dataset.mobileVvActive ?? null,
+          vvHeight: document.documentElement.style.getPropertyValue("--mobile-vv-height"),
+          vvTop: document.documentElement.style.getPropertyValue("--mobile-vv-top"),
+        })),
+      )
+      .toEqual({ vvActive: "true", vvHeight: "450px", vvTop: "0px" });
+
+    // Wait one rAF for layout + auto-scroll settle before geometric inspection & screenshot.
+    await page.waitForTimeout(180);
+
+    const chatKb = await page.evaluate(() => {
+      const rootRect = document.getElementById("root")!.getBoundingClientRect();
+      const header = document.querySelector('[data-testid="mobile-channel-header"]')!.getBoundingClientRect();
+      const scrollerEl = document.querySelector('[data-testid="chat-feed-scroller"]')!;
+      const scroller = scrollerEl.getBoundingClientRect();
+      const scrollerDistFromBottom = Math.round(
+        scrollerEl.scrollHeight - scrollerEl.scrollTop - scrollerEl.clientHeight,
+      );
+      const jumpBtnVisible = document.querySelector('[data-testid="chat-feed-jump"]') !== null;
+      const feed = document.querySelector('[data-testid="chat-feed"]')!;
+      const feedPadBottom = Number.parseFloat(getComputedStyle(feed).paddingBottom);
+      const waitingBannerEl = Array.from(feed.children).find((el) =>
+        el.textContent?.includes("is waiting for your answer"),
+      ) as HTMLElement | undefined;
+      const waitingBanner = waitingBannerEl?.getBoundingClientRect() ?? null;
+      const chipsEl = document.querySelector('[data-testid="chat-composer-chips"]');
+      const chips = chipsEl?.getBoundingClientRect() ?? null;
+      const textarea = document.querySelector('[data-testid="chat-composer-input"]')! as HTMLTextAreaElement;
+      const textareaRect = textarea.getBoundingClientRect();
+      const composerWrapper = textarea.parentElement!.parentElement!;
+      const composerRect = composerWrapper.getBoundingClientRect();
+      const composerPadBottom = Number.parseFloat(getComputedStyle(composerWrapper).paddingBottom);
+      const hitAtTextareaCenter = document.elementFromPoint(
+        textareaRect.left + textareaRect.width / 2,
+        textareaRect.top + textareaRect.height / 2,
+      );
+
+      return {
+        rootTop: rootRect.top,
+        rootHeight: rootRect.height,
+        rootBottom: rootRect.bottom,
+        header,
+        scroller,
+        scrollerDistFromBottom,
+        jumpBtnVisible,
+        feedPadBottom,
+        waitingBanner,
+        chips,
+        textareaRect,
+        composerRect,
+        composerPadBottom,
+        hitTestId: hitAtTextareaCenter?.getAttribute("data-testid") ?? null,
+      };
+    });
+
+    // #root strictly locked to 450px visible viewport.
+    expect(chatKb.rootTop).toBe(0);
+    expect(Math.abs(chatKb.rootHeight - 450)).toBeLessThanOrEqual(1);
+    expect(Math.abs(chatKb.rootBottom - 450)).toBeLessThanOrEqual(1);
+    // ChatFeedView must NOT add redundant paddingBottom when root is locked.
+    expect(chatKb.feedPadBottom).toBe(0);
+    // Header stays completely visible at top.
+    expect(chatKb.header.top).toBeGreaterThanOrEqual(0);
+    expect(chatKb.header.bottom).toBeLessThanOrEqual(60);
+    // Strict vertical flex stacking: Header -> Scroller -> Waiting Banner -> Composer -> Textarea (ZERO overlap!).
+    expect(chatKb.scroller.top).toBeGreaterThanOrEqual(chatKb.header.bottom - 1);
+    expect(chatKb.scroller.height).toBeGreaterThanOrEqual(80);
+    expect(chatKb.waitingBanner).not.toBeNull();
+    expect(chatKb.waitingBanner!.top).toBeGreaterThanOrEqual(chatKb.scroller.bottom - 1);
+    expect(chatKb.composerRect.top).toBeGreaterThanOrEqual(chatKb.waitingBanner!.bottom - 1);
+    expect(Math.abs(chatKb.composerRect.bottom - 450)).toBeLessThanOrEqual(1);
+    if (chatKb.chips) {
+      expect(chatKb.textareaRect.top).toBeGreaterThanOrEqual(chatKb.chips.bottom - 1);
+    }
+    // Floating iOS standalone < > ✓ accessory bar clearance: >= 44px bottom padding & bottom offset below textarea.
+    expect(chatKb.composerPadBottom).toBeGreaterThanOrEqual(44);
+    expect(chatKb.textareaRect.top).toBeGreaterThanOrEqual(chatKb.header.bottom);
+    expect(chatKb.textareaRect.bottom).toBeLessThanOrEqual(450 - 44);
+    expect(chatKb.hitTestId).toBe("chat-composer-input");
+
+    await assertNoHorizontalOverflow(page, "iOS Standalone Session Chat Keyboard 390x450");
+    await maybeScreenshot(page, "ios-chat-keyboard.png");
+
+    // When following the bottom of the chat before keyboard opens, shrinking the viewport must keep
+    // the latest message pinned above the composer (not lose follow state & pop up jump-to-latest).
+    expect(
+      chatKb.scrollerDistFromBottom,
+      "ChatFeedView scroller should stay pinned to the latest message when keyboard opens",
+    ).toBeLessThan(96);
+    expect(chatKb.jumpBtnVisible, "ChatFeedView jump-to-latest button should not appear on keyboard open").toBe(false);
+
+    // Typing custom text keeps textarea fully visible & unobstructed inside [0..450].
+    await chatComposer.fill("Looks crisp above the iOS accessory bar!");
+    const typedCheck = await page.evaluate(() => {
+      const textarea = document.querySelector('[data-testid="chat-composer-input"]')! as HTMLTextAreaElement;
+      const r = textarea.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return {
+        top: r.top,
+        bottom: r.bottom,
+        hitTestId: hit?.getAttribute("data-testid") ?? null,
+        chipsPresent: document.querySelector('[data-testid="chat-composer-chips"]') !== null,
+      };
+    });
+    expect(typedCheck.chipsPresent).toBe(false);
+    expect(typedCheck.top).toBeGreaterThanOrEqual(52);
+    expect(typedCheck.bottom).toBeLessThanOrEqual(450 - 44);
+    expect(typedCheck.hitTestId).toBe("chat-composer-input");
+
+    // Closing keyboard (restore 390x844) cleanly clears html[data-mobile-vv-active].
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.mobileVvActive ?? null)).toBeNull();
+
+    // --- Part B: Hub MobileChatComposer ---
+    await page.getByTestId("mobile-channel-back").click();
+    await expect(page.getByTestId("mobile-home-view")).toBeVisible();
+    await page.getByTestId("mobile-tab-hub").click();
+    await expect(page.getByTestId("mobile-hub-channel-all")).toBeVisible();
+    await page.getByTestId("mobile-hub-channel-all").click();
+    await expect(page.getByTestId("mobile-agent-hub-channel")).toBeVisible();
+    const hubComposerInput = page.getByTestId("mobile-chat-input");
+    await expect(hubComposerInput).toBeVisible();
+
+    // Resting: MobileChatComposer sits flush at bottom (844) with snug resting pad.
+    const hubRestingBottom = await page.getByTestId("mobile-chat-composer").boundingBox();
+    expect(hubRestingBottom).not.toBeNull();
+    expect(Math.abs(hubRestingBottom!.y + hubRestingBottom!.height - 844)).toBeLessThanOrEqual(1);
+
+    // Keyboard open (390x450, layoutGap = 0): reserves >= 44px for iOS standalone < > ✓ bar, zero overlap.
+    await hubComposerInput.focus();
+    await page.setViewportSize({ width: 390, height: 450 });
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.mobileVvActive ?? null)).toBe("true");
+    await page.waitForTimeout(150);
+
+    const hubKb = await page.evaluate(() => {
+      const rootRect = document.getElementById("root")!.getBoundingClientRect();
+      const channel = document.querySelector('[data-testid="mobile-agent-hub-channel"]')!;
+      const header = channel.querySelector("header")!.getBoundingClientRect();
+      const timelineEl = document.querySelector('[data-testid="mobile-hub-timeline"]')!;
+      const timeline = timelineEl.getBoundingClientRect();
+      const timelineDistFromBottom = Math.round(
+        timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight,
+      );
+      const footer = document.querySelector('[data-testid="mobile-chat-composer"]')!;
+      const footerRect = footer.getBoundingClientRect();
+      const footerPadBottom = Number.parseFloat(getComputedStyle(footer).paddingBottom);
+      const textarea = document.querySelector('[data-testid="mobile-chat-input"]')! as HTMLTextAreaElement;
+      const textareaRect = textarea.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        textareaRect.left + textareaRect.width / 2,
+        textareaRect.top + textareaRect.height / 2,
+      );
+      return {
+        rootHeight: rootRect.height,
+        header,
+        timeline,
+        timelineDistFromBottom,
+        footerRect,
+        footerPadBottom,
+        textareaRect,
+        hitTestId: hit?.getAttribute("data-testid") ?? null,
+      };
+    });
+
+    expect(Math.abs(hubKb.rootHeight - 450)).toBeLessThanOrEqual(1);
+    expect(hubKb.header.top).toBeGreaterThanOrEqual(0);
+    expect(hubKb.timeline.top).toBeGreaterThanOrEqual(hubKb.header.bottom - 1);
+    expect(hubKb.footerRect.top).toBeGreaterThanOrEqual(hubKb.timeline.bottom - 1);
+    expect(Math.abs(hubKb.footerRect.bottom - 450)).toBeLessThanOrEqual(1);
+    expect(hubKb.footerPadBottom).toBeGreaterThanOrEqual(44);
+    expect(hubKb.textareaRect.top).toBeGreaterThanOrEqual(hubKb.header.bottom);
+    expect(hubKb.textareaRect.bottom).toBeLessThanOrEqual(450 - 44);
+    expect(hubKb.hitTestId).toBe("mobile-chat-input");
+    expect(
+      hubKb.timelineDistFromBottom,
+      "MobileChatTimeline should stay pinned to the latest message when keyboard opens",
+    ).toBeLessThan(96);
+    await assertNoHorizontalOverflow(page, "iOS Standalone Hub Chat Keyboard 390x450");
+  });
+
+  test("Does NOT double-lift ChatComposer or MobileChatComposer when keyboardHeight > 0 with root visualViewport lock active", async ({
+    page,
+  }) => {
+    await installIosStandalonePwaEmulation(page, { mockVisualViewport: true });
+    await setupMobileShellMocks(page);
+
+    // Session Chat: innerHeight remains 844 while visualViewport shrinks to 450 (layoutGap = 394 -> keyboardHeight > 0).
+    await page.goto("/session/sess-waiting-1");
+    await expect(page.getByTestId("mobile-channel-header")).toBeVisible();
+    const chatInput = page.getByTestId("chat-composer-input");
+    await expect(chatInput).toBeVisible();
+    await chatInput.focus();
+
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __setMockVisualViewport?: (next: { height: number; offsetTop: number }) => void;
+        }
+      ).__setMockVisualViewport?.({ height: 450, offsetTop: 0 });
+    });
+
+    await expect
+      .poll(() =>
+        page.evaluate(() => ({
+          vvActive: document.documentElement.dataset.mobileVvActive ?? null,
+          vvHeight: document.documentElement.style.getPropertyValue("--mobile-vv-height"),
+        })),
+      )
+      .toEqual({ vvActive: "true", vvHeight: "450px" });
+    await page.waitForTimeout(150);
+
+    const noDoubleLiftChat = await page.evaluate(() => {
+      const rootRect = document.getElementById("root")!.getBoundingClientRect();
+      const headerRect = document.querySelector('[data-testid="mobile-channel-header"]')!.getBoundingClientRect();
+      const feed = document.querySelector('[data-testid="chat-feed"]')!;
+      const feedPadBottom = Number.parseFloat(getComputedStyle(feed).paddingBottom);
+      const textarea = document.querySelector('[data-testid="chat-composer-input"]')! as HTMLTextAreaElement;
+      const textareaRect = textarea.getBoundingClientRect();
+      const composerWrapper = textarea.parentElement!.parentElement!;
+      const composerRect = composerWrapper.getBoundingClientRect();
+      const composerPadBottom = Number.parseFloat(getComputedStyle(composerWrapper).paddingBottom);
+      const hit = document.elementFromPoint(
+        textareaRect.left + textareaRect.width / 2,
+        textareaRect.top + textareaRect.height / 2,
+      );
+      return {
+        rootHeight: rootRect.height,
+        headerTop: headerRect.top,
+        headerBottom: headerRect.bottom,
+        feedPadBottom,
+        composerBottom: composerRect.bottom,
+        composerPadBottom,
+        textareaTop: textareaRect.top,
+        textareaBottom: textareaRect.bottom,
+        hitTestId: hit?.getAttribute("data-testid") ?? null,
+      };
+    });
+
+    expect(Math.abs(noDoubleLiftChat.rootHeight - 450)).toBeLessThanOrEqual(1);
+    expect(noDoubleLiftChat.headerTop).toBeGreaterThanOrEqual(0);
+    // Neither ChatFeedView nor ChatComposer should apply ~394px keyboardHeight padding on top of locked #root!
+    expect(noDoubleLiftChat.feedPadBottom).toBe(0);
+    expect(noDoubleLiftChat.composerPadBottom).toBeLessThanOrEqual(12);
+    expect(Math.abs(noDoubleLiftChat.composerBottom - 450)).toBeLessThanOrEqual(1);
+    expect(noDoubleLiftChat.textareaTop).toBeGreaterThanOrEqual(noDoubleLiftChat.headerBottom);
+    expect(noDoubleLiftChat.textareaBottom).toBeLessThanOrEqual(450);
+    expect(noDoubleLiftChat.hitTestId).toBe("chat-composer-input");
+
+    // Hub MobileChatComposer: same check — zero double-lift when keyboardHeight > 0 with root lock active.
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __setMockVisualViewport?: (next: { height: number; offsetTop: number }) => void;
+        }
+      ).__setMockVisualViewport?.({ height: 844, offsetTop: 0 });
+    });
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.mobileVvActive ?? null)).toBeNull();
+    await page.getByTestId("mobile-channel-back").click();
+    await expect(page.getByTestId("mobile-home-view")).toBeVisible();
+    await page.getByTestId("mobile-tab-hub").click();
+    await page.getByTestId("mobile-hub-channel-all").click();
+    const hubInput = page.getByTestId("mobile-chat-input");
+    await expect(hubInput).toBeVisible();
+    await hubInput.focus();
+
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __setMockVisualViewport?: (next: { height: number; offsetTop: number }) => void;
+        }
+      ).__setMockVisualViewport?.({ height: 450, offsetTop: 0 });
+    });
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.mobileVvActive ?? null)).toBe("true");
+    await page.waitForTimeout(150);
+
+    const noDoubleLiftHub = await page.evaluate(() => {
+      const channel = document.querySelector('[data-testid="mobile-agent-hub-channel"]')!;
+      const headerRect = channel.querySelector("header")!.getBoundingClientRect();
+      const footer = document.querySelector('[data-testid="mobile-chat-composer"]')!;
+      const footerRect = footer.getBoundingClientRect();
+      const footerPadBottom = Number.parseFloat(getComputedStyle(footer).paddingBottom);
+      const textarea = document.querySelector('[data-testid="mobile-chat-input"]')! as HTMLTextAreaElement;
+      const textareaRect = textarea.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        textareaRect.left + textareaRect.width / 2,
+        textareaRect.top + textareaRect.height / 2,
+      );
+      return {
+        headerTop: headerRect.top,
+        headerBottom: headerRect.bottom,
+        footerBottom: footerRect.bottom,
+        footerPadBottom,
+        textareaTop: textareaRect.top,
+        textareaBottom: textareaRect.bottom,
+        hitTestId: hit?.getAttribute("data-testid") ?? null,
+      };
+    });
+
+    expect(noDoubleLiftHub.headerTop).toBeGreaterThanOrEqual(0);
+    expect(noDoubleLiftHub.footerPadBottom).toBeLessThanOrEqual(12);
+    expect(Math.abs(noDoubleLiftHub.footerBottom - 450)).toBeLessThanOrEqual(1);
+    expect(noDoubleLiftHub.textareaTop).toBeGreaterThanOrEqual(noDoubleLiftHub.headerBottom);
+    expect(noDoubleLiftHub.textareaBottom).toBeLessThanOrEqual(450);
+    expect(noDoubleLiftHub.hitTestId).toBe("mobile-chat-input");
+  });
+});
+
+test.describe("One-handed iPhone thumb-zone UX (390x844 + 390x450)", () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+    colorScheme: "dark",
+    userAgent: IOS_STANDALONE_UA,
+  });
+
+  test("Home bottom thumb dock, swipe-left triage + SwipeDrawer coexistence, bottom-anchored drawer, and bottom CommandPalette", async ({
+    page,
+  }) => {
+    await installIosStandalonePwaEmulation(page);
+    await setupMobileShellMocks(page);
+    await page.goto("/");
+
+    await expect(page.getByTestId("mobile-home-view")).toBeVisible();
+    const bottomNav = page.getByTestId("mobile-bottom-nav");
+    await expect(bottomNav).toBeVisible();
+
+    // Wait for 150ms mobile-view-enter settle before geometry + screenshot checks.
+    await expect
+      .poll(async () => {
+        const hv = await page.getByTestId("mobile-home-view").boundingBox();
+        const bn = await bottomNav.boundingBox();
+        if (!hv || !bn) return 999;
+        return Math.abs(hv.y + hv.height - bn.y);
+      })
+      .toBeLessThanOrEqual(1);
+
+    // 1. Home bottom thumb dock (+ FAB + floating Jump pill) lives in bottom thumb zone above flush bottom nav.
+    const thumbDock = page.getByTestId("mobile-home-thumb-dock");
+    await expect(thumbDock).toBeVisible();
+    await expect(thumbDock.getByTestId("mobile-new-session-btn")).toBeVisible();
+    await expect(thumbDock.getByTestId("mobile-home-attention-banner")).toBeVisible();
+    // Top header no longer holds `+` New Session button.
+    const homeHeader = page.getByTestId("mobile-home-view").locator("header").first();
+    await expect(homeHeader.getByTestId("mobile-new-session-btn")).toHaveCount(0);
+
+    const dockBox = await thumbDock.boundingBox();
+    const navBox = await bottomNav.boundingBox();
+    expect(dockBox).not.toBeNull();
+    expect(navBox).not.toBeNull();
+    expect(dockBox!.y).toBeGreaterThan(640);
+    expect(dockBox!.y + dockBox!.height).toBeLessThanOrEqual(navBox!.y + 1);
+    expect(Math.abs(navBox!.y + navBox!.height - 844)).toBeLessThanOrEqual(1);
+    await assertNoHorizontalOverflow(page, "One-Handed Home");
+    await maybeScreenshot(page, "onehand-home.png");
+
+    // 2. Swipe-left on a session row reveals triage actions (Pin / Unread / Stop / Archive) cleanly.
+    const firstRow = page.getByTestId("mobile-session-row").first();
+    const rowBox = await firstRow.boundingBox();
+    expect(rowBox).not.toBeNull();
+    const rowY = rowBox!.y + rowBox!.height / 2;
+    await dispatchTouchDrag(page, {
+      from: { x: 320, y: rowY },
+      to: { x: 80, y: rowY },
+      steps: 10,
+    });
+    await expect(page.getByTestId("swipe-action-pin")).toBeVisible();
+    await expect(page.getByTestId("swipe-action-unread")).toBeVisible();
+    await expect(page.getByTestId("swipe-action-stop")).toBeVisible();
+    await expect(page.getByTestId("swipe-action-archive")).toBeVisible();
+
+    // Tap Pin action -> closes swipe row cleanly.
+    await page.getByTestId("swipe-action-pin").click();
+    await expect(page.getByTestId("mobile-swipe-actions")).toHaveCount(0);
+
+    // 3. Left-edge right-swipe STILL opens bottom-anchored MobileSwipeDrawer (zero conflict with MobileSwipeRow).
+    const drawer = page.getByTestId("mobile-swipe-drawer");
+    await dispatchTouchDrag(page, {
+      from: { x: 20, y: 420 },
+      to: { x: 260, y: 424 },
+      steps: 10,
+    });
+    await expect(drawer).toHaveAttribute("data-open", "true");
+    await expect.poll(async () => (await drawer.boundingBox())?.x ?? -999).toBeGreaterThanOrEqual(-1);
+
+    const drawerDock = page.getByTestId("mobile-drawer-thumb-dock");
+    await expect(drawerDock).toBeVisible();
+    await expect(drawerDock.getByTestId("mobile-drawer-filter")).toBeVisible();
+    await expect(drawerDock.getByTestId("mobile-drawer-new-session")).toBeVisible();
+    const drawerDockBox = await drawerDock.boundingBox();
+    expect(drawerDockBox).not.toBeNull();
+    expect(drawerDockBox!.y).toBeGreaterThan(500);
+    expect(Math.abs(drawerDockBox!.y + drawerDockBox!.height - 844)).toBeLessThanOrEqual(2);
+    const drawerFilterFont = await drawerDock
+      .getByTestId("mobile-drawer-filter")
+      .evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize));
+    expect(drawerFilterFont).toBeGreaterThanOrEqual(16);
+    await assertNoHorizontalOverflow(page, "One-Handed Bottom-Anchored Drawer");
+    await maybeScreenshot(page, "onehand-drawer.png");
+
+    // Close drawer via backdrop tap.
+    await page.getByTestId("mobile-swipe-drawer-backdrop").click({ position: { x: 360, y: 420 }, force: true });
+    await expect(drawer).toHaveAttribute("data-open", "false");
+
+    // 4. Arc-style bottom-anchored CommandPalette on mobile: >=16px bottom input + swipe-down dismiss.
+    await page.getByTestId("mobile-tab-search").click();
+    const paletteSheet = page.getByTestId("command-palette-sheet");
+    await expect(paletteSheet).toBeVisible();
+    const paletteInputBar = page.getByTestId("command-palette-input-bar");
+    const paletteHandle = page.getByTestId("command-palette-drag-handle");
+    await expect(paletteInputBar).toBeVisible();
+    await expect(paletteHandle).toBeVisible();
+    // Wait for 280ms animate-sheet-up slide-in to settle at bottom edge.
+    await expect
+      .poll(async () => {
+        const b = await paletteSheet.boundingBox();
+        return b ? Math.abs(b.y + b.height - 844) : 999;
+      })
+      .toBeLessThanOrEqual(2);
+
+    const paletteMetrics = await page.evaluate(() => {
+      const sheet = document.querySelector('[data-testid="command-palette-sheet"]')!.getBoundingClientRect();
+      const inputBarEl = document.querySelector('[data-testid="command-palette-input-bar"]')!;
+      const inputBar = inputBarEl.getBoundingClientRect();
+      const input = inputBarEl.querySelector("input")!;
+      return {
+        sheetTop: sheet.top,
+        sheetBottom: sheet.bottom,
+        inputBarTop: inputBar.top,
+        inputBarBottom: inputBar.bottom,
+        inputFontSize: Number.parseFloat(getComputedStyle(input).fontSize),
+      };
+    });
+    expect(Math.abs(paletteMetrics.sheetBottom - 844)).toBeLessThanOrEqual(2);
+    expect(paletteMetrics.inputBarTop).toBeGreaterThan(640);
+    expect(paletteMetrics.inputFontSize).toBeGreaterThanOrEqual(16);
+    await assertNoHorizontalOverflow(page, "One-Handed Bottom CommandPalette");
+    await maybeScreenshot(page, "onehand-palette.png");
+
+    // Swipe down on the drag handle to dismiss CommandPalette.
+    const handleBox = await paletteHandle.boundingBox();
+    expect(handleBox).not.toBeNull();
+    await dispatchTouchDrag(page, {
+      selector: '[data-testid="command-palette-drag-handle"]',
+      from: { x: handleBox!.x + handleBox!.width / 2, y: handleBox!.y + handleBox!.height / 2 },
+      to: { x: handleBox!.x + handleBox!.width / 2, y: handleBox!.y + handleBox!.height / 2 + 120 },
+      steps: 8,
+    });
+    await expect(paletteSheet).toHaveCount(0);
+  });
+
+  test("Session Chat + thumb action tray, Next waiting chip hidden on keyboard, floating ← Chat pill & edge-swipe return from Diff/Files/Terminal", async ({
+    page,
+  }) => {
+    await installIosStandalonePwaEmulation(page);
+    await setupMobileShellMocks(page);
+    await page.goto("/session/sess-waiting-1");
+
+    await expect(page.getByTestId("mobile-channel-header")).toBeVisible();
+    await expect(page.getByTestId("chat-feed")).toBeVisible();
+    await expect(page.getByTestId("chat-composer-input")).toBeVisible();
+
+    // Open `+` thumb action tray and verify all session tiles fit in bottom half with zero overflow.
+    await page.getByTestId("chat-composer-plus").click();
+    const tray = page.getByTestId("chat-composer-action-tray");
+    await expect(tray).toBeVisible();
+    await expect(tray.getByTestId("chat-composer-attach")).toBeVisible();
+    await expect(tray.getByTestId("chat-tray-diff")).toBeVisible();
+    await expect(tray.getByTestId("chat-tray-diff-badge")).toHaveText("4");
+    await expect(tray.getByTestId("chat-tray-files")).toBeVisible();
+    await expect(tray.getByTestId("chat-tray-terminal")).toBeVisible();
+    await expect(tray.getByTestId("chat-tray-shell")).toBeVisible();
+    await expect(tray.getByTestId("chat-tray-actions")).toBeVisible();
+    await expect(tray.getByTestId("chat-tray-channels")).toBeVisible();
+
+    const trayBox = await tray.boundingBox();
+    expect(trayBox).not.toBeNull();
+    expect(trayBox!.y).toBeGreaterThan(450);
+    expect(trayBox!.x).toBeGreaterThanOrEqual(0);
+    expect(trayBox!.x + trayBox!.width).toBeLessThanOrEqual(390);
+    await assertNoHorizontalOverflow(page, "One-Handed Chat + Action Tray");
+    await maybeScreenshot(page, "onehand-chat-tray.png");
+
+    // Resting: Next waiting hop chip must target live Waiting session ("Review API rate limits"), NOT stale Error ("Stale worker panic").
+    const nextChip = page.getByTestId("chat-chip-next-attention");
+    await expect(nextChip).toBeVisible();
+    await expect(nextChip).toContainText("Review API rate limits");
+
+    // Tap Diff tile -> opens Diff view with floating bottom `← Chat` thumb pill (no legacy mobile-back-to-agent).
+    await tray.getByTestId("chat-tray-diff").click();
+    await expect(tray).toHaveCount(0);
+    await expect(page.getByText("MobileSwipeDrawer.tsx")).toBeVisible();
+    await expect(page.getByTestId("mobile-back-to-agent")).toHaveCount(0);
+    const diffBackPill = page.getByTestId("mobile-thumb-back-to-chat");
+    await expect(diffBackPill).toBeVisible();
+    const diffPillBox = await diffBackPill.boundingBox();
+    expect(diffPillBox).not.toBeNull();
+    expect(diffPillBox!.y).toBeGreaterThan(680);
+
+    // Left-edge swipe-right from Diff returns to Chat.
+    await dispatchTouchDrag(page, {
+      from: { x: 10, y: 420 },
+      to: { x: 160, y: 424 },
+      steps: 8,
+    });
+    await expect(page.getByTestId("mobile-thumb-back-to-chat")).toHaveCount(0);
+    await expect(page.getByTestId("chat-composer-input")).toBeVisible();
+
+    // Open Files via `+` tray -> tap floating `← Chat` pill -> returns to Chat.
+    await page.getByTestId("chat-composer-plus").click();
+    await page.getByTestId("chat-tray-files").click();
+    await expect(page.getByTestId("mobile-files-layer")).toBeVisible();
+    await expect(page.getByTestId("mobile-thumb-back-to-chat")).toBeVisible();
+    await page.getByTestId("mobile-thumb-back-to-chat").click();
+    await expect(page.getByTestId("mobile-files-layer")).toHaveCount(0);
+
+    // Open Terminal via `+` tray -> floating `← Chat` pill visible -> left-edge swipe-right returns to Chat.
+    await page.getByTestId("chat-composer-plus").click();
+    await page.getByTestId("chat-tray-terminal").click();
+    await expect(page.getByTestId("mobile-thumb-back-to-chat")).toBeVisible();
+    await dispatchTouchDrag(page, {
+      from: { x: 10, y: 420 },
+      to: { x: 160, y: 424 },
+      steps: 8,
+    });
+    await expect(page.getByTestId("mobile-thumb-back-to-chat")).toHaveCount(0);
+    await expect(page.getByTestId("chat-composer-input")).toBeVisible();
+
+    // Keyboard open (390x450): `Next waiting` chip hides, accessory clearance >= 44px & follow-tail pin preserved.
+    await page.getByTestId("chat-composer-input").focus();
+    await page.setViewportSize({ width: 390, height: 450 });
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.mobileVvActive ?? null)).toBe("true");
+    await expect(page.getByTestId("chat-chip-next-attention")).toHaveCount(0);
+    const kbMetrics = await page.evaluate(() => {
+      const ta = document.querySelector('[data-testid="chat-composer-input"]')! as HTMLTextAreaElement;
+      const composerWrapper = ta.parentElement!.parentElement!;
+      const scroller = document.querySelector('[data-testid="chat-feed-scroller"]')!;
+      return {
+        padBottom: Number.parseFloat(getComputedStyle(composerWrapper).paddingBottom),
+        distFromBottom: Math.round(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight),
+      };
+    });
+    expect(kbMetrics.padBottom).toBeGreaterThanOrEqual(44);
+    expect(kbMetrics.distFromBottom).toBeLessThan(96);
+  });
+
+  test("SessionWizard bottom sheet, MobileThreadSheet swipe-down, Hub left-edge back swipe, and mobile SettingsView bottom bar", async ({
+    page,
+  }) => {
+    await installIosStandalonePwaEmulation(page);
+    await setupMobileShellMocks(page);
+    await page.goto("/");
+
+    await expect(page.getByTestId("mobile-home-view")).toBeVisible();
+
+    // 1. SessionWizard opens as bottom sheet with drag handle + Cancel and dismisses on swipe-down.
+    await page.getByTestId("mobile-new-session-btn").click();
+    const wizard = page.getByTestId("session-wizard");
+    await expect(wizard).toBeVisible();
+    const wizardHandle = page.getByTestId("session-wizard-drag-handle");
+    await expect(wizardHandle).toBeVisible();
+    await expect(page.getByTestId("session-wizard-cancel")).toBeVisible();
+    // Wait for 280ms animate-sheet-up slide-in to settle at bottom edge.
+    await expect
+      .poll(async () => {
+        const b = await wizard.boundingBox();
+        return b ? Math.abs(b.y + b.height - 844) : 999;
+      })
+      .toBeLessThanOrEqual(2);
+    await assertNoHorizontalOverflow(page, "One-Handed SessionWizard Bottom Sheet");
+
+    const wizardHandleBox = await wizardHandle.boundingBox();
+    expect(wizardHandleBox).not.toBeNull();
+    await dispatchTouchDrag(page, {
+      selector: '[data-testid="session-wizard-drag-handle"]',
+      from: { x: wizardHandleBox!.x + wizardHandleBox!.width / 2, y: wizardHandleBox!.y + wizardHandleBox!.height / 2 },
+      to: {
+        x: wizardHandleBox!.x + wizardHandleBox!.width / 2,
+        y: wizardHandleBox!.y + wizardHandleBox!.height / 2 + 120,
+      },
+      steps: 8,
+    });
+    await expect(wizard).toHaveCount(0);
+
+    // 2. Mobile SettingsView renders bottom thumb category bar (`mobile-settings-bottom-bar`) + ← Done and supports left-edge back swipe.
+    await page.getByTestId("mobile-settings-btn").click();
+    const settingsBar = page.getByTestId("mobile-settings-bottom-bar");
+    await expect(settingsBar).toBeVisible();
+    await expect(page.getByTestId("mobile-settings-done")).toBeVisible();
+    const settingsBarBox = await settingsBar.boundingBox();
+    expect(settingsBarBox).not.toBeNull();
+    expect(settingsBarBox!.y).toBeGreaterThan(720);
+    expect(Math.abs(settingsBarBox!.y + settingsBarBox!.height - 844)).toBeLessThanOrEqual(2);
+    const backBtnBox = await page.getByRole("button", { name: /Back/ }).boundingBox();
+    expect(backBtnBox).not.toBeNull();
+    expect(backBtnBox!.height).toBeGreaterThanOrEqual(44);
+    await assertNoHorizontalOverflow(page, "One-Handed Mobile SettingsView");
+    await maybeScreenshot(page, "onehand-settings.png");
+
+    // Left-edge swipe-right closes Settings back to Home.
+    await dispatchTouchDrag(page, {
+      from: { x: 10, y: 420 },
+      to: { x: 150, y: 424 },
+      steps: 8,
+    });
+    await expect(settingsBar).toHaveCount(0);
+    await expect(page.getByTestId("mobile-home-view")).toBeVisible();
+
+    // 3. Hub channel: MobileThreadSheet swipe-down dismiss + MobileChatTimeline left-edge swipe-right back.
+    await page.getByTestId("mobile-tab-hub").click();
+    await expect(page.getByTestId("mobile-hub-channel-all")).toBeVisible();
+    await page.getByTestId("mobile-hub-channel-all").click();
+    await expect(page.getByTestId("mobile-agent-hub-channel")).toBeVisible();
+
+    // Open thread on message #1 ("2 replies").
+    const repliesBtn = page.getByRole("button", { name: /2 replies/i });
+    await expect(repliesBtn).toBeVisible();
+    await repliesBtn.click();
+    const threadSheet = page.getByTestId("mobile-thread-sheet");
+    await expect(threadSheet).toBeVisible();
+    const threadHandle = page.getByTestId("mobile-thread-drag-handle");
+    await expect(threadHandle).toBeVisible();
+    const threadHandleBox = await threadHandle.boundingBox();
+    expect(threadHandleBox).not.toBeNull();
+    await dispatchTouchDrag(page, {
+      selector: '[data-testid="mobile-thread-drag-handle"]',
+      from: { x: threadHandleBox!.x + threadHandleBox!.width / 2, y: threadHandleBox!.y + threadHandleBox!.height / 2 },
+      to: {
+        x: threadHandleBox!.x + threadHandleBox!.width / 2,
+        y: threadHandleBox!.y + threadHandleBox!.height / 2 + 120,
+      },
+      steps: 8,
+    });
+    await expect(threadSheet).toHaveCount(0);
+
+    // Left-edge swipe-right pops Hub channel back to Hub directory.
+    await dispatchTouchDrag(page, {
+      from: { x: 10, y: 420 },
+      to: { x: 150, y: 424 },
+      steps: 8,
+    });
+    await expect(page.getByTestId("mobile-agent-hub")).toBeVisible();
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeVisible();
+  });
+});

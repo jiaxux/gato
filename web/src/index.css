@@ -45,6 +45,7 @@
 }
 
 @import "tailwindcss";
+@import "./styles/mobile-slack.css";
 
 /* Build-time fallback palette. Mirrors the `zinc` builtin theme
    (themes/builtin/zinc.toml) so the cold-load paint, before
@@ -167,7 +168,8 @@
 }
 
 html {
-  height: 100dvh;
+  height: 100%;
+  width: 100%;
   overflow: hidden;
   overscroll-behavior: none;
   overscroll-behavior-x: none;
@@ -196,6 +198,8 @@ html {
 
 body {
   height: 100%;
+  width: 100%;
+  margin: 0;
   overflow: hidden;
   font-family: var(--font-sans);
   background: var(--color-surface-900);
@@ -209,6 +213,7 @@ body {
 
 #root {
   height: 100%;
+  width: 100%;
 }
 
 @media (pointer: coarse) {
@@ -216,7 +221,18 @@ body {
     position: fixed;
     inset: 0;
     width: 100%;
+    height: auto;
     overflow: hidden;
+  }
+
+  /* While the mobile soft keyboard is open (or iOS WebKit has panned
+     visualViewport.offsetTop > 0), lock #root strictly to the exact visible
+     visualViewport rectangle so header, scroll feed, and composer stack cleanly
+     with zero overlap and zero phantom bottom gap. */
+  html[data-mobile-vv-active="true"] #root {
+    top: var(--mobile-vv-top, 0px);
+    bottom: auto;
+    height: var(--mobile-vv-height, 100%);
   }
 }
 
@@ -792,31 +808,31 @@ select:focus-visible,
     font-size: 1.125rem;
     font-weight: 700;
   }
-  .rounded-full:is(
-    .bg-status-running,
-    .bg-status-waiting,
-    .bg-status-fresh-idle,
-    .bg-status-unread,
-    .bg-status-error,
-    .bg-status-starting,
-    .bg-status-idle,
-    .bg-status-stopped,
-    .bg-status-dormant
-  ),
+  .rounded-full:empty:is(
+      .bg-status-running,
+      .bg-status-waiting,
+      .bg-status-fresh-idle,
+      .bg-status-unread,
+      .bg-status-error,
+      .bg-status-starting,
+      .bg-status-idle,
+      .bg-status-stopped,
+      .bg-status-dormant
+    ),
   [data-testid="sidebar-session-color-dot"] {
     width: 0.6875rem;
     height: 0.6875rem;
   }
-  .rounded-full.bg-status-running {
+  .rounded-full:empty.bg-status-running {
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-status-running) 28%, transparent);
   }
-  .rounded-full.bg-status-waiting {
+  .rounded-full:empty.bg-status-waiting {
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-status-waiting) 28%, transparent);
   }
-  .rounded-full.bg-status-fresh-idle {
+  .rounded-full:empty.bg-status-fresh-idle {
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-status-fresh-idle) 28%, transparent);
   }
-  .rounded-full.bg-status-unread {
+  .rounded-full:empty.bg-status-unread {
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-status-unread) 28%, transparent);
   }
 }
@@ -971,5 +987,57 @@ select:focus-visible,
   :root[data-theme-appearance="light"] {
     --liquid-glass-menu-bg: color-mix(in srgb, var(--color-surface-850) 95%, #ffffff);
     --liquid-glass-surface-bg: color-mix(in srgb, var(--color-surface-850) 96%, #ffffff);
+  }
+}
+
+/* --- Mobile chat feed (components/chat) ------------------------------------ */
+
+/* Messages sit tight under the sender's name, like a messaging app. */
+.chat-feed-text .acp-markdown-body > :first-child {
+  margin-top: 0;
+}
+.chat-feed-text .acp-markdown-body > :last-child {
+  margin-bottom: 0;
+}
+.chat-feed-text .acp-markdown-body {
+  line-height: 1.45;
+}
+.chat-feed-text pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.chat-typing-dots {
+  display: inline-flex;
+  gap: 3px;
+}
+.chat-typing-dots i {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: chat-typing-bounce 1.2s infinite ease-in-out;
+}
+.chat-typing-dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.chat-typing-dots i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+@keyframes chat-typing-bounce {
+  0%,
+  60%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-typing-dots i {
+    animation: none;
   }
 }

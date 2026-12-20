@@ -3,6 +3,19 @@
   "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
+      "id": "sessions.mobile-chat-feed",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/mobile-chat-feed.spec.ts", "src/lib/__tests__/chatFeed.test.ts"],
+      "components": [
+        "web/src/components/chat/ChatFeedView.tsx",
+        "web/src/components/chat/ChatComposer.tsx",
+        "web/src/components/chat/MobileAgentPane.tsx",
+        "web/src/hooks/useSessionFeed.ts",
+        "web/src/lib/chatFeed.ts"
+      ]
+    },
+    {
       "id": "terminal.selection-hold",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -3679,6 +3692,25 @@
       "risk": "medium",
       "specs": ["tests/live/plugin-tool-card-badge.spec.ts"],
       "components": ["web/src/components/plugin/PluginSlots.tsx", "web/src/components/acp/ToolCards.tsx"]
+    },
+    {
+      "id": "sessions.mobile-slack-shell",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/mobile-slack-shell.spec.ts"],
+      "components": [
+        "web/src/components/mobile/MobileActivityView.tsx",
+        "web/src/components/mobile/MobileBottomNav.tsx",
+        "web/src/components/mobile/MobileChannelHeader.tsx",
+        "web/src/components/mobile/MobileHomeView.tsx",
+        "web/src/components/mobile/MobileSwipeDrawer.tsx",
+        "web/src/components/mobile/MobileSwipeRow.tsx",
+        "web/src/components/agent-chat/MobileAgentHub.tsx",
+        "web/src/components/agent-chat/MobileChatComposer.tsx",
+        "web/src/components/agent-chat/MobileChatTimeline.tsx",
+        "web/src/components/agent-chat/MobileThreadSheet.tsx",
+        "web/src/components/chat/SessionActionsSheet.tsx"
+      ]
     }
   ]
 }

@@ -1,6 +1,8 @@
-import { lazy, memo, Suspense, useMemo } from "react";
+import { lazy, memo, Suspense, useCallback, useMemo } from "react";
+import { ArrowLeft } from "lucide-react";
 
-import { TerminalSessionStack } from "./TerminalSessionStack";
+import { MobileAgentPane, type MobileAgentView } from "./chat/MobileAgentPane";
+import type { NextAttentionTarget } from "./chat/ChatComposer";
 import { PairedShellPane } from "./PairedTerminal";
 import { DiffFileList } from "./diff/DiffFileList";
 import { CommentsBanner } from "./diff/comments/CommentsBanner";
@@ -9,15 +11,20 @@ import type { RightPanelView } from "../lib/rightPanelView";
 import { isPluginPaneId, type PluginPane } from "../lib/pluginPanes";
 import type { RepoBase, RichDiffFile, SessionResponse } from "../lib/types";
 import type { useDiffComments } from "../hooks/useDiffComments";
+import { useEdgeSwipe } from "../hooks/useEdgeSwipe";
+import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import type { FileRef } from "../lib/fileRef";
 
 const StructuredView = lazy(() => import("./acp/StructuredView").then((m) => ({ default: m.StructuredView })));
 const DiffFileViewer = lazy(() => import("./diff/DiffFileViewer").then((m) => ({ default: m.DiffFileViewer })));
+const FilesPane = lazy(() => import("./FilesPane").then((m) => ({ default: m.FilesPane })));
 const SendCommentsDialog = lazy(() =>
   import("./diff/comments/SendCommentsDialog").then((m) => ({ default: m.SendCommentsDialog })),
 );
 
-interface Props {
+export type { MobileAgentView };
+
+export interface MobileMainPaneProps {
   view: RightPanelView;
   pluginPanes: PluginPane[];
   onBackToAgent: () => void;
@@ -47,6 +54,23 @@ interface Props {
   onOpenSendDialog: () => void;
   onCloseSendDialog: () => void;
   onClearSelectedFile: () => void;
+  /** Suppress duplicate internal top bars when App.tsx renders MobileChannelHeader. */
+  hideMobileHeader?: boolean;
+  /** Optional controlled Chat vs Terminal view mode for MobileAgentPane. */
+  mobileAgentView?: MobileAgentView;
+  /** Notified when MobileAgentPane flips between chat and terminal. */
+  onMobileAgentViewChange?: (mode: MobileAgentView) => void;
+  /** Called when a stopped/error session is started from ChatComposer. */
+  onSessionStarted?: (session: SessionResponse) => void;
+  /** Switch directly to diff / files / paired panels from thumb controls & edge swipes. */
+  onSelectPanel?: (view: RightPanelView) => void;
+  canUseDiff?: boolean;
+  canUseTerminal?: boolean;
+  diffCount?: number;
+  onOpenSessionActions?: () => void;
+  onOpenDrawer?: () => void;
+  nextAttentionSession?: NextAttentionTarget | null;
+  onJumpToAttention?: () => void;
 }
 
 function layerClass(active: boolean): string {
@@ -56,7 +80,7 @@ function layerClass(active: boolean): string {
 }
 
 /** The single full-viewport pane shown below the `md` breakpoint (#1452).
- *  The picker promotes one of agent / diff / paired into it. The agent
+ *  The picker promotes one of agent / diff / files / paired into it. The agent
  *  terminal and the paired shell (once first opened) stay mounted but
  *  hidden via `visibility` so their PTY, scrollback, and focus survive
  *  view switches; `display:none` would collapse xterm geometry to zero. */
@@ -90,15 +114,76 @@ export const MobileMainPane = memo(function MobileMainPane({
   onOpenSendDialog,
   onCloseSendDialog,
   onClearSelectedFile,
-}: Props) {
+  hideMobileHeader = false,
+  mobileAgentView,
+  onMobileAgentViewChange,
+  onSessionStarted,
+  onSelectPanel,
+  canUseDiff = false,
+  canUseTerminal = false,
+  diffCount,
+  onOpenSessionActions,
+  onOpenDrawer,
+  nextAttentionSession,
+  onJumpToAttention,
+}: MobileMainPaneProps) {
   const activePluginPane = isPluginPaneId(view) ? (pluginPanes.find((p) => p.id === view) ?? null) : null;
   const viewLabel =
-    view === "diff" ? "Diff" : view === "paired" ? "Paired terminal" : (activePluginPane?.title ?? "Plugin");
+    view === "diff"
+      ? "Diff"
+      : view === "files"
+        ? "Files"
+        : view === "paired"
+          ? "Paired terminal"
+          : (activePluginPane?.title ?? "Plugin");
   const terminalSessions = useMemo(() => sessions.filter((session) => session.view !== "structured"), [sessions]);
+  const { keyboardOpen } = useMobileKeyboard();
+  const safeBottomStyle = keyboardOpen
+    ? undefined
+    : { paddingBottom: "max(0px, calc(env(safe-area-inset-bottom, 0px) - 16px))" };
+
+  const handleOpenDiff = useMemo(() => (onSelectPanel ? () => onSelectPanel("diff") : undefined), [onSelectPanel]);
+  const handleOpenFiles = useMemo(() => (onSelectPanel ? () => onSelectPanel("files") : undefined), [onSelectPanel]);
+  const handleOpenPaired = useMemo(() => (onSelectPanel ? () => onSelectPanel("paired") : undefined), [onSelectPanel]);
+
+  const handleThumbBack = useCallback(() => {
+    if (view === "diff" && selectedFilePath) {
+      onCloseFile();
+    } else {
+      onBackToAgent();
+    }
+  }, [onBackToAgent, onCloseFile, selectedFilePath, view]);
+
+  // Left-edge swipe-right returns from Diff file -> Diff list -> Chat (or Files/Paired/Plugin -> Chat).
+  useEdgeSwipe({
+    edge: "left",
+    enabled: view !== "agent",
+    onSwipe: handleThumbBack,
+    blurOnSwipe: true,
+  });
+
+  // Right-edge swipe-left in Chat jumps straight to Diff when supported.
+  const canSwipeToDiff =
+    view === "agent" &&
+    activeSession?.view !== "structured" &&
+    mobileAgentView !== "terminal" &&
+    Boolean(canUseDiff && onSelectPanel);
+  const swipeToDiff = useCallback(() => {
+    onSelectPanel?.("diff");
+  }, [onSelectPanel]);
+  useEdgeSwipe({
+    edge: "right",
+    enabled: canSwipeToDiff,
+    onSwipe: swipeToDiff,
+    blurOnSwipe: true,
+  });
+
+  const showThumbBackPill = hideMobileHeader && view !== "agent" && !keyboardOpen;
+  const backPillToDiffList = view === "diff" && Boolean(selectedFilePath);
 
   return (
     <div className="flex-1 flex flex-col min-h-0 min-w-0">
-      {view !== "agent" && (
+      {!hideMobileHeader && view !== "agent" && (
         <div className="flex items-center gap-2 min-h-11 px-2 border-b border-surface-700/60 bg-surface-900 shrink-0">
           <button
             type="button"
@@ -131,24 +216,27 @@ export const MobileMainPane = memo(function MobileMainPane({
               />
             </Suspense>
           ) : (
-            // Reserve the bottom home-indicator inset on this wrapper (the App
-            // root no longer does; see index.css .safe-area-inset) so the last
-            // terminal row clears it. Kept off the pane root itself, which owns
-            // the keyboard-open lift and must stay inset-free when closed (#1432).
-            // Collapses to 0 with the keyboard open (iOS reports the inset as 0)
-            // and on desktop.
-            <div
-              className="flex-1 flex flex-col min-h-0 overflow-hidden"
-              style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
-            >
-              <TerminalSessionStack
-                activeSessionId={activeSessionId!}
-                sessions={terminalSessions}
-                persistent={webSettings.persistentTerminals}
-                maxPersistentTerminals={webSettings.maxPersistentTerminals}
-                active={view === "agent"}
-              />
-            </div>
+            <MobileAgentPane
+              session={activeSession!}
+              sessions={terminalSessions}
+              persistent={webSettings.persistentTerminals}
+              maxPersistentTerminals={webSettings.maxPersistentTerminals}
+              active={view === "agent"}
+              hideMobileHeader={hideMobileHeader}
+              mobileAgentView={mobileAgentView}
+              onMobileAgentViewChange={onMobileAgentViewChange}
+              onSessionStarted={onSessionStarted}
+              canUseDiff={canUseDiff}
+              diffCount={diffCount ?? diffFiles.length}
+              canUseTerminal={canUseTerminal}
+              onOpenDiff={handleOpenDiff}
+              onOpenFiles={handleOpenFiles}
+              onOpenPairedTerminal={handleOpenPaired}
+              onOpenSessionActions={onOpenSessionActions}
+              onOpenChannels={onOpenDrawer}
+              nextAttentionSession={nextAttentionSession}
+              onJumpToAttention={onJumpToAttention}
+            />
           )}
         </div>
 
@@ -163,7 +251,8 @@ export const MobileMainPane = memo(function MobileMainPane({
             className={layerClass(view === "paired")}
             inert={view !== "paired"}
             data-testid="mobile-paired-layer"
-            style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
+            data-no-swipe-drawer="true"
+            style={safeBottomStyle}
           >
             <PairedShellPane session={activeSession} sessionId={activeSessionId} active={view === "paired"} />
           </div>
@@ -174,7 +263,7 @@ export const MobileMainPane = memo(function MobileMainPane({
           // does; see index.css .safe-area-inset) so the last diff row clears it.
           <div
             className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900 animate-fade-in overscroll-y-contain"
-            style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
+            style={safeBottomStyle}
           >
             {selectedFilePath && activeSessionId ? (
               <Suspense fallback={null}>
@@ -218,6 +307,18 @@ export const MobileMainPane = memo(function MobileMainPane({
           </div>
         )}
 
+        {view === "files" && (
+          <div
+            className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900 animate-fade-in overscroll-y-contain"
+            data-testid="mobile-files-layer"
+            style={safeBottomStyle}
+          >
+            <Suspense fallback={null}>
+              <FilesPane key={activeSessionId ?? "none"} sessionId={activeSessionId} />
+            </Suspense>
+          </div>
+        )}
+
         {activePluginPane && (
           // Reserve the bottom home-indicator inset here too (see the diff and
           // paired wrappers); the App root no longer does. Collapses to 0 with
@@ -225,10 +326,28 @@ export const MobileMainPane = memo(function MobileMainPane({
           <div
             className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900 animate-fade-in overscroll-y-contain"
             data-testid="mobile-plugin-layer"
-            style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
+            style={safeBottomStyle}
           >
             <PluginPaneBody entry={activePluginPane.entry} />
           </div>
+        )}
+
+        {/* Bottom thumb-zone return pill for sub-views (Diff, Files, Paired, Plugin) */}
+        {showThumbBackPill && (
+          <button
+            type="button"
+            onClick={handleThumbBack}
+            aria-label={backPillToDiffList ? "Back to diff list" : "Back to chat"}
+            data-testid="mobile-thumb-back-to-chat"
+            className={`mobile-tap mobile-thumb-glass absolute z-20 inline-flex min-h-[44px] items-center gap-1.5 rounded-full border border-surface-600/80 px-3.5 text-xs font-semibold text-text-primary shadow-lg active:scale-95 transition-transform cursor-pointer ${
+              view === "paired"
+                ? "bottom-[4.25rem] left-3"
+                : "bottom-[max(0.75rem,calc(env(safe-area-inset-bottom,0px)-8px))] right-3"
+            }`}
+          >
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{backPillToDiffList ? "Diff" : "Chat"}</span>
+          </button>
         )}
       </div>
       {sendDialogOpen && commentsEnabled && activeSessionId && (

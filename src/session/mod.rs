@@ -23,6 +23,9 @@ pub(crate) mod container_config;
 pub mod conversation_summary;
 pub mod deletion;
 pub(crate) mod environment;
+#[cfg(any(feature = "serve", test))]
+#[cfg_attr(not(feature = "serve"), allow(dead_code))]
+pub(crate) mod feed;
 pub mod fork;
 mod groups;
 pub mod idle_reap;

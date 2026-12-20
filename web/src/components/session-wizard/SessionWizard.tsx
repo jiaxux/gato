@@ -1,5 +1,9 @@
-import { useCallback, useEffect, useReducer, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import type { CreateSessionRequest, SessionResponse } from "../../lib/types";
+import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
+import { isMobileViewportRootLocked } from "../../hooks/useMobileViewportLock";
+import { mobileComposerBottomStyle } from "../../lib/mobileComposerLayout";
+import { isIOS, isStandalone } from "../../lib/platform";
 import {
   fetchAgents,
   fetchGroups,
@@ -148,8 +152,26 @@ function buildInitialState(prefill: WizardPrefill | undefined): WizardState {
   };
 }
 
+const SHEET_DISMISS_DRAG_PX = 56;
+
 export function SessionWizard({ onClose, onCreated, prefill, nameOnly = false }: Props) {
   const [state, dispatch] = useReducer(reducer, prefill, buildInitialState);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const scrollBodyRef = useRef<HTMLDivElement | null>(null);
+  const dragStartYRef = useRef<number | null>(null);
+  const dragStartXRef = useRef<number | null>(null);
+  const dragDeltaYRef = useRef(0);
+  const { isMobile, keyboardOpen, keyboardHeight, iosPwaAccessoryOverlap } = useMobileKeyboard();
+  const effectiveAccessoryOverlap =
+    iosPwaAccessoryOverlap ?? (keyboardOpen && isIOS() && isStandalone() && keyboardHeight === 0);
+  const mobileFooterBottomStyle = isMobile
+    ? mobileComposerBottomStyle({
+        keyboardOpen,
+        keyboardHeight,
+        rootLockedToVisualViewport: isMobileViewportRootLocked(),
+        iosPwaAccessoryOverlap: effectiveAccessoryOverlap,
+      })
+    : undefined;
 
   // "More options" fold. Local UI state (not reducer/domain data),
   // persisted per browser so it stays open for users who expanded it.
@@ -419,24 +441,102 @@ export function SessionWizard({ onClose, onCreated, prefill, nameOnly = false }:
     dispatch({ type: "SUBMIT_CANCEL" });
   };
 
+  // Interactive 1:1 swipe-down dismissal on mobile (< md) from the drag handle
+  // or when scrolled to the top of the wizard form.
+  const handleSheetTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (!t) return;
+    const target = e.target instanceof HTMLElement ? e.target : null;
+    const inBody = Boolean(scrollBodyRef.current && target && scrollBodyRef.current.contains(target));
+    if (inBody && scrollBodyRef.current && scrollBodyRef.current.scrollTop > 0) return;
+    dragStartYRef.current = t.clientY;
+    dragStartXRef.current = t.clientX;
+    dragDeltaYRef.current = 0;
+  }, []);
+
+  const handleSheetTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    const startY = dragStartYRef.current;
+    const startX = dragStartXRef.current;
+    if (startY === null || startX === null || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (!t) return;
+    const dy = t.clientY - startY;
+    const dx = Math.abs(t.clientX - startX);
+    if (dragDeltaYRef.current === 0 && (dy <= 0 || dx > dy)) {
+      if (dy < -8 || dx > 12) {
+        dragStartYRef.current = null;
+        dragStartXRef.current = null;
+      }
+      return;
+    }
+    const clampedDy = Math.max(0, dy);
+    dragDeltaYRef.current = clampedDy;
+    const sheet = sheetRef.current;
+    if (sheet) {
+      sheet.style.transition = "none";
+      sheet.style.willChange = "transform";
+      sheet.style.transform = clampedDy > 0 ? `translate3d(0, ${clampedDy}px, 0)` : "";
+    }
+  }, []);
+
+  const handleSheetTouchEnd = useCallback(() => {
+    if (dragStartYRef.current === null) return;
+    const dy = dragDeltaYRef.current;
+    dragStartYRef.current = null;
+    dragStartXRef.current = null;
+    dragDeltaYRef.current = 0;
+    const sheet = sheetRef.current;
+    if (dy >= SHEET_DISMISS_DRAG_PX) {
+      if (sheet) {
+        sheet.style.willChange = "";
+        sheet.style.transform = "";
+        sheet.style.transition = "";
+      }
+      onClose();
+      return;
+    }
+    if (sheet && dy > 0) {
+      sheet.style.transition = "transform 220ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1))";
+      sheet.style.transform = "translate3d(0, 0, 0)";
+      sheet.style.willChange = "";
+    }
+  }, [onClose]);
+
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center">
-      <div className="absolute inset-0 bg-black/60" onClick={onClose} />
+    <div
+      className="fixed inset-x-0 z-[60] flex items-end md:items-center justify-center overscroll-none"
+      style={{ top: "var(--mobile-vv-top, 0px)", height: "var(--mobile-vv-height, 100%)" }}
+      data-no-swipe-drawer="true"
+    >
+      <div className="absolute inset-0 bg-black/60 animate-fade-in" onClick={onClose} />
       <div
+        ref={sheetRef}
+        onTouchStart={handleSheetTouchStart}
+        onTouchMove={handleSheetTouchMove}
+        onTouchEnd={handleSheetTouchEnd}
+        onTouchCancel={handleSheetTouchEnd}
         data-testid="session-wizard"
-        className="relative w-full max-w-lg bg-surface-800 border border-surface-700/30 rounded-lg flex flex-col max-h-[min(720px,90vh)]"
+        className="relative w-full max-w-lg bg-surface-800 border-t md:border border-surface-700/30 rounded-t-2xl md:rounded-lg flex flex-col max-h-[92%] md:max-h-[min(720px,90vh)] shadow-2xl animate-sheet-up md:animate-none overscroll-contain pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] md:pl-0 md:pr-0"
       >
-        <div className="flex items-center justify-between px-5 py-4 border-b border-surface-700/20">
+        {/* Mobile-only swipe-down drag handle */}
+        <div data-testid="session-wizard-drag-handle" className="md:hidden flex shrink-0 justify-center pt-2.5 pb-1">
+          <span className="h-1 w-10 rounded-full bg-surface-500/55" aria-hidden="true" />
+        </div>
+        <div className="flex shrink-0 items-center justify-between px-4 md:px-5 py-2.5 md:py-4 border-b border-surface-700/20">
           <h1 className="text-sm font-medium text-text-secondary">New session</h1>
           <button
             onClick={onClose}
-            className="w-8 h-8 flex items-center justify-center text-text-dim hover:text-text-secondary cursor-pointer rounded-md hover:bg-surface-700/50 transition-colors"
+            className="min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 md:w-8 md:h-8 -mr-2 md:mr-0 flex items-center justify-center text-lg md:text-base text-text-dim hover:text-text-secondary cursor-pointer rounded-xl md:rounded-md hover:bg-surface-700/50 active:bg-surface-700 transition-colors touch-manipulation"
             aria-label="Close"
           >
             &times;
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto px-5 py-5 space-y-6">
+        <div
+          ref={scrollBodyRef}
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 md:px-5 py-4 md:py-5 space-y-6 [-webkit-overflow-scrolling:touch]"
+        >
           {!nameOnly && (
             <ProjectStep
               data={state.data}
@@ -509,12 +609,16 @@ export function SessionWizard({ onClose, onCreated, prefill, nameOnly = false }:
             </div>
           )}
         </div>
-        <div className="px-5 py-4 border-t border-surface-700/20">
+        <div
+          className="shrink-0 px-4 md:px-5 pt-3 md:pt-4 pb-3 md:pb-4 border-t border-surface-700/20"
+          style={mobileFooterBottomStyle}
+        >
           <LaunchFooter
             data={state.data}
             isSubmitting={state.isSubmitting}
             error={state.error}
             onSubmit={handleSubmit}
+            onCancel={!hooksTrust && !globConfirm ? onClose : undefined}
             nameOnly={nameOnly}
           />
         </div>

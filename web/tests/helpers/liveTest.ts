@@ -139,6 +139,18 @@ export const test = base.extend<LiveFixtures>({
     await h.stop();
   },
   page: async ({ page }, use, testInfo) => {
+    // Phones open terminal agents in the chat view by default. The live specs
+    // predate it and drive the terminal, so start there; a spec for the chat
+    // view sets this key back to "chat" in its own init script.
+    await page.addInitScript(() => {
+      try {
+        if (!window.localStorage.getItem("gato.mobile.agentView")) {
+          window.localStorage.setItem("gato.mobile.agentView", "terminal");
+        }
+      } catch {
+        // localStorage may be unavailable depending on origin state.
+      }
+    });
     const started = await startCoverage(page);
     await use(page);
     await stopAndWriteCoverage(page, testInfo.titlePath.join(" > "), started);

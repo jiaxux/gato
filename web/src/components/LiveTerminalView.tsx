@@ -3,6 +3,7 @@ import { useFocusTerminalTarget } from "../hooks/useFocusTerminalTarget";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
+import { isMobileViewportRootLocked } from "../hooks/useMobileViewportLock";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { KeyboardFab } from "./KeyboardFab";
@@ -175,11 +176,10 @@ export function LiveTerminalView({ session, active = true, surface = "agent", te
     );
   }
 
-  // Keyboard-open lift only. The pane root deliberately carries no inset while
-  // the keyboard is closed (#1432): home-indicator clearance is reserved by an
-  // ancestor (see the terminal wrapper in MobileMainPane), not here, so the
-  // mobile-keyboard specs can read a bare `${keyboardHeight}px` off this node.
-  const rootStyle = keyboardHeight > 0 ? { paddingBottom: keyboardHeight } : undefined;
+  // Keyboard-open lift only (skipped when `#root` already tracks visualViewport
+  // via useMobileViewportLock so the pane never double-shrinks).
+  const effectiveKeyboardHeight = isMobileViewportRootLocked() ? 0 : keyboardHeight;
+  const rootStyle = effectiveKeyboardHeight > 0 ? { paddingBottom: effectiveKeyboardHeight } : undefined;
 
   return (
     <div

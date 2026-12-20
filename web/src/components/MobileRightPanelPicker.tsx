@@ -11,6 +11,7 @@ interface Entry {
 const ENTRIES: Entry[] = [
   { view: "agent", label: "Agent terminal", hint: "The session's main view" },
   { view: "diff", label: "Diff", hint: "Changed files and review" },
+  { view: "files", label: "Files", hint: "Browse project files" },
   { view: "paired", label: "Paired terminal", hint: "Host or container shell" },
 ];
 
@@ -100,7 +101,11 @@ export const MobileRightPanelPicker = memo(function MobileRightPanelPicker({
 
   if (!open) return null;
   return (
-    <div className="md:hidden fixed inset-0 z-50 flex flex-col justify-end overscroll-none">
+    <div
+      className="md:hidden fixed inset-x-0 z-50 flex flex-col justify-end overscroll-none"
+      style={{ top: "var(--mobile-vv-top, 0px)", height: "var(--mobile-vv-height, 100%)" }}
+      data-no-swipe-drawer="true"
+    >
       <div
         className="absolute inset-0 bg-black/55 animate-fade-in"
         onClick={onClose}
@@ -112,7 +117,10 @@ export const MobileRightPanelPicker = memo(function MobileRightPanelPicker({
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchEnd}
-        className="relative bg-surface-900 border-t border-surface-700/40 rounded-t-2xl shadow-2xl animate-sheet-up overscroll-contain pb-[max(0.5rem,env(safe-area-inset-bottom))] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
+        className="relative bg-surface-900 border-t border-surface-700/40 rounded-t-2xl shadow-2xl animate-sheet-up overscroll-contain pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
+        style={{
+          paddingBottom: "var(--mobile-nav-bottom-pad, max(0.5rem, calc(env(safe-area-inset-bottom, 0px) - 14px)))",
+        }}
         role="dialog"
         aria-modal="true"
         aria-label="Select view"

@@ -1,0 +1,155 @@
+/* --- Mobile Slack-like PWA shell styles (< 768px) -------------------------- */
+
+:root {
+  --mobile-nav-bg: color-mix(in srgb, var(--color-surface-900) 88%, transparent);
+  --mobile-header-bg: color-mix(in srgb, var(--color-surface-900) 94%, transparent);
+  --mobile-hairline: color-mix(in srgb, var(--color-surface-700) 60%, transparent);
+  /* Snug iPhone Home Indicator clearance for Standalone Home Screen PWA:
+     Face ID iPhones report 34px for env(safe-area-inset-bottom) even though the
+     home indicator pill occupies only the bottom 13px (5px pill, 8px inset).
+     Trimming the excess keeps bottom nav & composers crisp and flush without a
+     bloated empty dark slab underneath. */
+  --mobile-home-indicator-pad: max(0.5rem, calc(env(safe-area-inset-bottom, 0px) - 16px));
+  --mobile-nav-bottom-pad: max(0.375rem, calc(env(safe-area-inset-bottom, 0px) - 14px));
+}
+
+:root[data-theme-appearance="light"] {
+  --mobile-nav-bg: color-mix(in srgb, var(--color-surface-900) 92%, #ffffff);
+  --mobile-header-bg: color-mix(in srgb, var(--color-surface-900) 96%, #ffffff);
+}
+
+.mobile-slack-scroll {
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.mobile-header-bar {
+  min-height: 52px;
+  background-color: var(--mobile-header-bg);
+  border-bottom: 1px solid var(--mobile-hairline);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
+}
+
+/* Keep CollapsibleRegion's CSS grid strictly bounded to viewport width so flex
+   children inside MobileChannelHeader truncate instead of expanding past 390px. */
+#conversation-header {
+  grid-template-columns: minmax(0, 1fr);
+}
+#conversation-header > div {
+  min-width: 0;
+}
+
+.mobile-bottom-nav {
+  background-color: var(--mobile-nav-bg);
+  border-top: 1px solid var(--mobile-hairline);
+  padding-bottom: var(--mobile-nav-bottom-pad, max(0.375rem, calc(env(safe-area-inset-bottom, 0px) - 14px)));
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  backdrop-filter: blur(22px) saturate(165%);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .mobile-header-bar,
+  .mobile-bottom-nav {
+    background-color: var(--color-surface-900);
+  }
+}
+
+.mobile-chip-strip {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.mobile-chip-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.mobile-header-bar,
+.mobile-bottom-nav,
+.mobile-chip-strip,
+.mobile-tap {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.mobile-tap {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Crisp slide-in feel for mobile views */
+@keyframes mobile-view-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.mobile-view-enter {
+  animation: mobile-view-in 150ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+@keyframes mobile-attention-ring {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-status-waiting) 45%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-status-waiting) 0%, transparent);
+  }
+}
+
+.mobile-attention-pulse {
+  animation: mobile-attention-ring 2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mobile-view-enter,
+  .mobile-attention-pulse,
+  .mobile-action-tray-enter {
+    animation: none;
+  }
+}
+
+/* Floating one-handed thumb dock pills & composer action tray */
+.mobile-thumb-glass {
+  background-color: color-mix(in srgb, var(--color-surface-850) 90%, transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(18px) saturate(160%);
+}
+
+:root[data-theme-appearance="light"] .mobile-thumb-glass {
+  background-color: color-mix(in srgb, var(--color-surface-850) 95%, #ffffff);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .mobile-thumb-glass {
+    background-color: var(--color-surface-850);
+  }
+}
+
+@keyframes mobile-tray-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.mobile-action-tray-enter {
+  animation: mobile-tray-up 150ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}

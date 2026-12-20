@@ -42,6 +42,7 @@ import { clearDraft, clearDraftAttachments, getDraft, setDraft } from "../../lib
 import { isIOS, isStandalone } from "../../lib/platform";
 import { TOUR_ANCHORS, tourAnchor } from "../../lib/tourSteps";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
+import { isMobileViewportRootLocked } from "../../hooks/useMobileViewportLock";
 import { useAgentProfile, useClearAliases } from "../../lib/agentProfileContext";
 import { resolveModeChannel } from "../../lib/modeChannel";
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
@@ -52,11 +53,7 @@ import { composerDraftOperation, type ComposerDraftOperation } from "../plugin/c
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
 import { sessionEntries } from "../../lib/pluginUi";
 
-export {
-  DICTATION_BURST_TIMEOUT_MS,
-  decideDictationAction,
-  type DictationBurstState,
-} from "./useDictationBurstGuard";
+export { DICTATION_BURST_TIMEOUT_MS, decideDictationAction, type DictationBurstState } from "./useDictationBurstGuard";
 
 /** Live handle onto the composer scope: the slice of `aui.composer` this file
  *  drives. Replaces the `useComposerRuntime()` hook dropped in
@@ -487,14 +484,14 @@ export const Composer = memo(function Composer({
   // already physically occludes, leaving a visible gap between the
   // composer and the top of the keyboard. Cancel that reservation and
   // drop our own bottom padding while the keyboard is open. See #1143.
-  const { keyboardOpen } = useMobileKeyboard();
+  const { keyboardOpen, keyboardHeight, iosPwaAccessoryOverlap } = useMobileKeyboard();
 
-  // On an installed iOS PWA the keyboard's accessory bar (predictive / AutoFill
-  // strip) floats over the bottom of the page and covers Send, because the
-  // layout viewport shrinks for the keys but not that strip. Reserve clearance
-  // for it there; regular iOS Safari lifts the whole composer via keyboardHeight
-  // already, so this stays PWA-only to avoid a double gap. See #1143.
+  // On an installed iOS PWA the keyboard's accessory bar (predictive / AutoFill /
+  // `< > ✓` strip) floats over the bottom of the page and covers the composer
+  // when the layout viewport shrinks for the keys only. Reserve clearance only
+  // in that case to avoid a double gap. See #1143.
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
+  const needsAccessoryClearance = iosPwaAccessoryOverlap ?? (keyboardOpen && iosPwa && (keyboardHeight ?? 0) === 0);
 
   // Touch-primary device flag for the Enter-key decision matrix.
   // Re-evaluated on `(pointer: coarse)` / `(any-pointer: fine)`
@@ -971,15 +968,11 @@ export const Composer = memo(function Composer({
 
   const wrapperLayout = composerWrapperLayout({
     keyboardOpen,
-    accessoryBarPx: iosPwa ? IOS_ACCESSORY_BAR_PX : 0,
+    accessoryBarPx: needsAccessoryClearance ? IOS_ACCESSORY_BAR_PX : 0,
   });
   return (
     <div className={wrapperLayout.className} style={wrapperLayout.style}>
-      <ComposerDraftSync
-        sessionId={sessionId}
-        onSyncComposer={syncComposerSnapshot}
-        getDraftText={getDraftText}
-      />
+      <ComposerDraftSync sessionId={sessionId} onSyncComposer={syncComposerSnapshot} getDraftText={getDraftText} />
       <div
         {...tourAnchor(TOUR_ANCHORS.composer)}
         className="mx-auto max-w-3xl xl:max-w-4xl 2xl:max-w-5xl"
@@ -1075,14 +1068,10 @@ export const Composer = memo(function Composer({
               }
               onInput={onInput}
               onFocus={() => {
-                // Defensive scrollIntoView for mobile soft-keyboard cycles.
-                // The App root no longer pins height for structured view (#1177),
-                // so `h-dvh` shrinks with the keyboard and the composer
-                // should naturally lift into view; this is a belt-and-
-                // braces hop after the keyboard animation completes so
-                // any UA that lags the layout-viewport update still ends
-                // up scrolled to the composer.
-                if (!isMobile) return;
+                // Defensive scrollIntoView only when the root is NOT locked to
+                // visualViewport; calling scrollIntoView inside a visualViewport-
+                // locked iOS Standalone PWA shell forces WebKit to pan offsetTop.
+                if (!isMobile || isMobileViewportRootLocked()) return;
                 window.setTimeout(() => {
                   taRef.current?.scrollIntoView({
                     block: "end",

@@ -41,6 +41,11 @@ vi.mock("../diff/comments/SendCommentsDialog", () => ({
 vi.mock("../acp/StructuredView", () => ({
   StructuredView: () => <div data-testid="acp-view" />,
 }));
+vi.mock("../FilesPane", () => ({
+  FilesPane: ({ sessionId }: { sessionId: string | null }) => (
+    <div data-testid="files-pane" data-session-id={sessionId ?? ""} />
+  ),
+}));
 
 import { MobileMainPane } from "../MobileMainPane";
 
@@ -114,6 +119,7 @@ function setup(overrides: Partial<Parameters<typeof MobileMainPane>[0]> = {}) {
     onOpenSendDialog: vi.fn(),
     onCloseSendDialog: vi.fn(),
     onClearSelectedFile: vi.fn(),
+    mobileAgentView: "terminal",
     ...overrides,
   };
   render(<MobileMainPane {...props} />);
@@ -176,6 +182,7 @@ describe("MobileMainPane", () => {
       onOpenSendDialog: vi.fn(),
       onCloseSendDialog: vi.fn(),
       onClearSelectedFile: vi.fn(),
+      mobileAgentView: "terminal",
     };
     const { rerender } = render(<MobileMainPane {...baseProps} />);
     expect(screen.getByTestId("agent-terminal").getAttribute("data-active")).toBe("false");
@@ -190,6 +197,18 @@ describe("MobileMainPane", () => {
     setup({ view: "diff" });
     expect(screen.getByTestId("diff-list")).toBeDefined();
     expect(screen.getByText("Diff")).toBeDefined();
+  });
+
+  it("suppresses the internal back header when hideMobileHeader is true", () => {
+    setup({ view: "diff", hideMobileHeader: true });
+    expect(screen.getByTestId("diff-list")).toBeDefined();
+    expect(screen.queryByTestId("mobile-back-to-agent")).toBeNull();
+  });
+
+  it("renders the files pane in files view", async () => {
+    setup({ view: "files" });
+    expect(await screen.findByTestId("files-pane")).toBeDefined();
+    expect(screen.getByText("Files")).toBeDefined();
   });
 
   it("renders the plugin pane body and its title for a plugin view", () => {

@@ -172,6 +172,7 @@ function propsFor(view: "agent" | "paired", pairedMounted: boolean): Parameters<
     onOpenSendDialog: vi.fn(),
     onCloseSendDialog: vi.fn(),
     onClearSelectedFile: vi.fn(),
+    mobileAgentView: "terminal",
   };
 }
 

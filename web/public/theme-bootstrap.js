@@ -30,6 +30,11 @@
     // themed surface instead of a white flash under the React shell skeleton.
     // The var was just set above, so it resolves immediately.
     root.style.backgroundColor = "var(--color-surface-900)";
+    var surface900 = theme && theme.web && theme.web.cssVars && theme.web.cssVars["--color-surface-900"];
+    if (surface900) {
+      var metaTheme = document.querySelector('meta[name="theme-color"]');
+      if (metaTheme) metaTheme.setAttribute("content", surface900);
+    }
     if (theme && theme.name) root.dataset.theme = theme.name;
     if (theme && theme.appearance) {
       root.dataset.themeAppearance = theme.appearance;

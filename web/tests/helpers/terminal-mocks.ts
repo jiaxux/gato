@@ -47,7 +47,7 @@ export function makeLiveFrame(opts: { rows?: number; history?: number; window?: 
 
 export async function mockTerminalApis(
   page: Page,
-  opts: { liveHistory?: number; delayLiveWindowShrinkMs?: number; tool?: string } = {},
+  opts: { liveHistory?: number; delayLiveWindowShrinkMs?: number; tool?: string; status?: string } = {},
 ): Promise<MockHandle> {
   const liveSockets: Array<{ send: (data: string) => void }> = [];
   const handle: MockHandle = {
@@ -86,7 +86,7 @@ export async function mockTerminalApis(
             project_path: "/tmp/pinch-test",
             group_path: "/tmp",
             tool: opts.tool ?? "claude",
-            status: "Running",
+            status: opts.status ?? "Running",
             yolo_mode: false,
             created_at: new Date().toISOString(),
             last_accessed_at: null,
@@ -104,6 +104,9 @@ export async function mockTerminalApis(
     });
   });
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
+  // No chat feed, so a phone-sized page shows the terminal these specs drive.
+  // Chat-feed specs register their own handler, which takes precedence.
+  await page.route("**/api/sessions/*/feed*", (r) => r.fulfill({ json: { supported: false } }));
   // Matches the bare path plus the `?index=N` query (#2437) for POST ensure and
   // DELETE kill, and the container-terminal variant.
   await page.route("**/api/sessions/*/terminal*", (r) => r.fulfill({ status: 200, body: "" }));

@@ -85,6 +85,7 @@ import { useRespawnSession, type RespawnState } from "../../hooks/useRespawnSess
 import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
+import { isMobileViewportRootLocked } from "../../hooks/useMobileViewportLock";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { conversationFontSizeRem } from "../../lib/conversationFontSize";
@@ -350,16 +351,21 @@ function structuredViewFontStyle(
  *  runtime, mirroring the #1282 rate-limit-recovery extraction. */
 export function StructuredViewRoot({ children }: { children: React.ReactNode }) {
   const { keyboardHeight } = useMobileKeyboard();
+  const effectiveKeyboardHeight = isMobileViewportRootLocked() ? 0 : keyboardHeight;
   const { settings } = useWebSettings();
   const style = useMemo(
     () =>
-      structuredViewFontStyle(keyboardHeight, settings.structuredMobileFontSize, settings.structuredDesktopFontSize),
-    [keyboardHeight, settings.structuredMobileFontSize, settings.structuredDesktopFontSize],
+      structuredViewFontStyle(
+        effectiveKeyboardHeight,
+        settings.structuredMobileFontSize,
+        settings.structuredDesktopFontSize,
+      ),
+    [effectiveKeyboardHeight, settings.structuredMobileFontSize, settings.structuredDesktopFontSize],
   );
   return (
     <div
       data-testid="structured-view-root"
-      className="acp-conversation-scope flex h-full flex-col bg-surface-900 text-text-primary"
+      className="acp-conversation-scope flex h-full min-h-0 flex-col overflow-hidden bg-surface-900 text-text-primary"
       style={style}
     >
       {children}
@@ -964,7 +970,7 @@ function AcpChrome({
       <ThreadPrimitive.Root className="flex flex-1 flex-col min-h-0">
         {/* Positioned wrapper so the mobile jump-to-bottom button can float at
             the bottom of the scroll area, just above the composer. */}
-        <div className="relative flex min-h-0 flex-1 flex-col">
+        <div className="relative z-0 flex min-h-0 flex-1 flex-col overflow-hidden">
           <ThreadPrimitive.Viewport
             autoScroll={false}
             ref={viewportRef}
@@ -1071,8 +1077,10 @@ function AcpChrome({
             so they keep their composer. See #2529. */}
         <div
           ref={belowViewportRef}
-          className="bg-surface-900"
-          style={keyboardOpen ? undefined : { paddingBottom: "env(safe-area-inset-bottom)" }}
+          className="relative z-10 shrink-0 bg-surface-900"
+          style={
+            keyboardOpen ? undefined : { paddingBottom: "max(0px, calc(env(safe-area-inset-bottom, 0px) - 20px))" }
+          }
         >
           {!trashedAt && (
             <>
@@ -1223,9 +1231,7 @@ const AssistantText = memo(function AssistantText({ text }: { text: string }) {
   // localStorage cache on reload, or replayed from the server on session
   // switch) render with `smooth={false}` and `defer={false}` so the user
   // doesn't watch the entire transcript type itself out again. See #1132.
-  const isRunning = useAuiState(
-    (s) => (s.part?.status?.type ?? s.message?.status?.type) === "running",
-  );
+  const isRunning = useAuiState((s) => (s.part?.status?.type ?? s.message?.status?.type) === "running");
   if (!text) return null;
   return <Markdown defer={isRunning} smooth={isRunning ? STREAMING_SMOOTH_OPTIONS : false} />;
 });
@@ -1292,7 +1298,8 @@ const AssistantToolCall = memo(function AssistantToolCall(props: ToolCallProps) 
     ) {
       return { tool: null, result: undefined };
     }
-    const parsedArgs = props.args ?? (props.argsText ? (parseJsonObjectCached(props.argsText) ?? undefined) : undefined);
+    const parsedArgs =
+      props.args ?? (props.argsText ? (parseJsonObjectCached(props.argsText) ?? undefined) : undefined);
     const rawStartedAt = pickStartedAt(parsedArgs, props.argsText);
     const rawEndedAt = pickEndedAt(props.result);
     const startedAt = rawStartedAt ?? toolCallTimestamp(props.toolCallId);
@@ -1352,10 +1359,7 @@ const ASSISTANT_PART_COMPONENTS = {
 
 const AssistantMessage = memo(function AssistantMessage() {
   return (
-    <MessagePrimitive.Root
-      style={MESSAGE_CONTENT_VISIBILITY_STYLE}
-      className="group mt-4 mr-auto w-full min-w-0"
-    >
+    <MessagePrimitive.Root style={MESSAGE_CONTENT_VISIBILITY_STYLE} className="group mt-4 mr-auto w-full min-w-0">
       <div className="min-w-0 text-sm text-text-primary leading-relaxed">
         <MessagePrimitive.Parts components={ASSISTANT_PART_COMPONENTS} />
       </div>
@@ -1850,7 +1854,7 @@ const PlanStrip = memo(function PlanStrip({ plan }: PlanStripProps) {
   const allDone = completed === totalSteps;
 
   return (
-    <div className="border-b border-surface-800 bg-surface-900">
+    <div className="relative z-10 shrink-0 border-b border-surface-800 bg-surface-900">
       <button
         type="button"
         className="flex w-full min-h-11 md:min-h-0 items-center gap-3 px-4 py-2.5 md:py-2 text-left text-sm hover:bg-surface-800/40 touch-manipulation"
@@ -1872,7 +1876,7 @@ const PlanStrip = memo(function PlanStrip({ plan }: PlanStripProps) {
       </button>
 
       {expanded && (
-        <div className="max-h-64 overflow-y-auto border-t border-surface-800 px-4 py-2 text-sm">
+        <div className="max-h-40 md:max-h-64 overflow-y-auto border-t border-surface-800 px-4 py-2 text-sm">
           <ul className="space-y-1">
             {plan.steps.map((step) => (
               <li key={step.id} className="flex items-start gap-2 text-text-secondary">

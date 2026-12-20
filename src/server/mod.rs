@@ -1887,6 +1887,11 @@ fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/sessions/{id}/ensure", post(api::ensure_session))
         .route("/api/sessions/{id}/send", post(api::send_message))
+        .route("/api/sessions/{id}/feed", get(api::session_feed))
+        .route(
+            "/api/sessions/{id}/permission",
+            post(api::respond_permission),
+        )
         .route(
             "/api/sessions/{id}/paste-image",
             // A base64 screenshot blows past the global 1 MiB cap. 8 MiB
@@ -2810,6 +2815,7 @@ const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     // Terminal surface.
     ("POST", "/api/sessions/{id}/ensure"),
     ("POST", "/api/sessions/{id}/send"),
+    ("POST", "/api/sessions/{id}/permission"),
     ("POST", "/api/sessions/{id}/terminal"),
     ("DELETE", "/api/sessions/{id}/terminal"),
     ("POST", "/api/sessions/{id}/container-terminal"),

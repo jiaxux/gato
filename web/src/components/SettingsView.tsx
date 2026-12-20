@@ -1,5 +1,6 @@
 /* eslint-disable react-refresh/only-export-components */
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { useServerDown, OFFLINE_TITLE } from "../lib/connectionState";
 import { ConnectedDevices } from "./ConnectedDevices";
 import { McpServers } from "./McpServers";
@@ -320,6 +321,16 @@ export function SettingsView({
   cityhall = false,
 }: Props) {
   const offline = useServerDown();
+  const { keyboardOpen } = useMobileKeyboard();
+  const settingsRootRef = useRef<HTMLDivElement | null>(null);
+  const edgeSwipeRef = useRef<{
+    tracking: boolean;
+    locked: boolean;
+    startX: number;
+    startY: number;
+    startTime: number;
+    lastDx: number;
+  }>({ tracking: false, locked: false, startX: 0, startY: 0, startTime: 0, lastDx: 0 });
   const [settings, setSettings] = useState<Record<string, unknown> | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -889,8 +900,117 @@ export function SettingsView({
 
   const currentTabLabel = tabs.find((t) => t.id === activeNavId)?.label ?? "";
 
+  // Left-edge swipe-right closes Settings one-handed without stretching to the
+  // top-left Back button.
+  const clearEdgeTransform = useCallback((animateBack: boolean) => {
+    const el = settingsRootRef.current;
+    if (!el) return;
+    if (animateBack) {
+      el.style.transition = "transform 220ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1))";
+      el.style.transform = "translate3d(0, 0, 0)";
+      el.style.willChange = "";
+    } else {
+      el.style.transition = "";
+      el.style.transform = "";
+      el.style.willChange = "";
+    }
+  }, []);
+
+  const handleSettingsEdgeStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (!t || t.clientX > 36) return;
+    const target = e.target instanceof HTMLElement ? e.target : null;
+    if (
+      target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.closest('[data-testid="mobile-settings-bottom-bar"]'))
+    ) {
+      return;
+    }
+    edgeSwipeRef.current = {
+      tracking: true,
+      locked: false,
+      startX: t.clientX,
+      startY: t.clientY,
+      startTime: performance.now(),
+      lastDx: 0,
+    };
+  }, []);
+
+  const handleSettingsEdgeMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const state = edgeSwipeRef.current;
+      if (!state.tracking) return;
+      if (e.touches.length !== 1) {
+        if (state.locked) clearEdgeTransform(false);
+        state.tracking = false;
+        state.locked = false;
+        return;
+      }
+      const t = e.touches[0];
+      if (!t) return;
+      const dx = t.clientX - state.startX;
+      const dy = Math.abs(t.clientY - state.startY);
+      if (!state.locked) {
+        if (dy > 16 && dy >= Math.abs(dx)) {
+          state.tracking = false;
+          return;
+        }
+        if (dx > 14 && dx > dy * 1.4) {
+          state.locked = true;
+          const active = document.activeElement;
+          if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+            active.blur();
+          }
+        } else if (dx < -12) {
+          state.tracking = false;
+          return;
+        } else {
+          return;
+        }
+      }
+      state.lastDx = Math.max(0, dx);
+      const el = settingsRootRef.current;
+      if (el) {
+        el.style.transition = "none";
+        el.style.willChange = "transform";
+        el.style.transform = `translate3d(${Math.min(state.lastDx, 180)}px, 0, 0)`;
+      }
+    },
+    [clearEdgeTransform],
+  );
+
+  const handleSettingsEdgeEnd = useCallback(() => {
+    const state = edgeSwipeRef.current;
+    if (!state.tracking) return;
+    const wasLocked = state.locked;
+    const dx = state.lastDx;
+    const elapsed = Math.max(1, performance.now() - state.startTime);
+    const velocity = dx / elapsed;
+    state.tracking = false;
+    state.locked = false;
+    state.lastDx = 0;
+    if (!wasLocked) return;
+    if (dx >= 64 || velocity >= 0.45) {
+      clearEdgeTransform(false);
+      onClose();
+    } else {
+      clearEdgeTransform(true);
+    }
+  }, [clearEdgeTransform, onClose]);
+
   return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-surface-900">
+    <div
+      ref={settingsRootRef}
+      onTouchStart={handleSettingsEdgeStart}
+      onTouchMove={handleSettingsEdgeMove}
+      onTouchEnd={handleSettingsEdgeEnd}
+      onTouchCancel={handleSettingsEdgeEnd}
+      className="flex-1 flex flex-col min-h-0 overflow-hidden bg-surface-900"
+    >
       <SettingsHeader
         onClose={onClose}
         saving={saving}
@@ -905,30 +1025,6 @@ export function SettingsView({
         profiles={profiles}
         onProfilesChanged={refreshProfiles}
       />
-
-      {/* Mobile tabs (horizontal scroll) */}
-      <div className="md:hidden border-b border-surface-700 bg-surface-850 overflow-x-auto">
-        <div className="flex items-center">
-          {sidebar.map((item) =>
-            item.kind === "divider" ? (
-              <div key={item.label} className="h-4 w-px bg-surface-700 mx-1 shrink-0" />
-            ) : (
-              <button
-                key={item.id}
-                onClick={() => onSelectTab(item.id)}
-                className={`flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                  activeNavId === item.id
-                    ? "text-brand-500 border-b-2 border-brand-500"
-                    : "text-text-secondary hover:text-text-primary"
-                }`}
-              >
-                {item.icon}
-                {item.label}
-              </button>
-            ),
-          )}
-        </div>
-      </div>
 
       {/* Desktop: sidebar tabs + content */}
       <div className="flex-1 flex min-h-0">
@@ -959,13 +1055,13 @@ export function SettingsView({
           )}
         </nav>
 
-        {/* Content area. Owns its bottom home-indicator clearance now that the
-            App root no longer reserves it (see index.css .safe-area-inset). */}
-        <div className="flex-1 overflow-y-auto" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
+        {/* Content area — on mobile (< md), the bottom thumb dock owns the
+            snug home-indicator clearance so we never double-apply safe-area. */}
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain [-webkit-overflow-scrolling:touch]">
           {/* Skills renders its own two-pane layout and needs the full window
               width; every other tab keeps a generous but capped width so
               label-to-control gaps don't stretch across an ultrawide monitor. */}
-          <div className={activeNavId === "skills" ? "p-6 space-y-5" : "p-6 max-w-5xl mx-auto space-y-5"}>
+          <div className={activeNavId === "skills" ? "p-4 md:p-6 space-y-5" : "p-4 md:p-6 max-w-5xl mx-auto space-y-5"}>
             <h2 className="text-lg font-semibold text-text-bright">{currentTabLabel}</h2>
 
             {offline && (
@@ -994,6 +1090,50 @@ export function SettingsView({
           </div>
         </div>
       </div>
+
+      {/* Mobile bottom thumb dock: sticky ← Done + horizontally scrollable category strip */}
+      {!keyboardOpen && (
+        <div
+          data-testid="mobile-settings-bottom-bar"
+          className="md:hidden shrink-0 flex items-center border-t border-surface-700/70 bg-surface-850/95 backdrop-blur-md"
+          style={{
+            paddingBottom: "var(--mobile-nav-bottom-pad, max(0.375rem, calc(env(safe-area-inset-bottom, 0px) - 14px)))",
+          }}
+        >
+          <button
+            type="button"
+            onClick={onClose}
+            data-testid="mobile-settings-done"
+            className="mobile-tap shrink-0 inline-flex min-h-[44px] items-center gap-1 border-r border-surface-700/70 px-3.5 text-xs font-semibold text-brand-400 active:bg-surface-800 cursor-pointer"
+          >
+            <span aria-hidden="true">&larr;</span>
+            <span>Done</span>
+          </button>
+          <div className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            <div className="flex items-center">
+              {sidebar.map((item) =>
+                item.kind === "divider" ? (
+                  <div key={item.label} className="h-4 w-px bg-surface-700 mx-1 shrink-0" />
+                ) : (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onSelectTab(item.id)}
+                    className={`mobile-tap flex min-h-[44px] items-center gap-1.5 px-3.5 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                      activeNavId === item.id
+                        ? "text-brand-400 border-t-2 border-brand-500 font-semibold"
+                        : "text-text-secondary hover:text-text-primary active:bg-surface-800"
+                    }`}
+                  >
+                    {item.icon}
+                    {item.label}
+                  </button>
+                ),
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

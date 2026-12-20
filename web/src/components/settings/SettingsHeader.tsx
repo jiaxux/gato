@@ -45,7 +45,11 @@ export function SettingsHeader({
       data-testid="settings-header"
       className="bg-surface-850 border-b border-surface-700 shrink-0 flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2 md:flex-nowrap md:h-12 md:py-0"
     >
-      <button onClick={onClose} className="text-brand-500 cursor-pointer text-sm shrink-0">
+      <button
+        type="button"
+        onClick={onClose}
+        className="mobile-tap inline-flex min-h-[44px] md:min-h-0 items-center pr-1.5 md:pr-0 text-brand-500 cursor-pointer text-sm shrink-0 rounded-lg active:bg-surface-800 md:active:bg-transparent"
+      >
         &larr; Back
       </button>
       <span className="text-xs font-mono text-text-bright shrink-0">Settings</span>

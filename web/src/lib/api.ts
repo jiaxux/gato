@@ -15,6 +15,7 @@ import type {
   SettingsFieldDescriptor,
 } from "./types";
 import type { ConfigOptionDescriptor } from "./acpTypes";
+import type { FeedPage } from "./chatFeed";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
 
 // GET a JSON endpoint; returns null on non-2xx or network/parse errors.
@@ -144,12 +145,58 @@ export async function ensureSession(id: string, signal?: AbortSignal): Promise<E
   }
 }
 
-export async function ensureTerminal(
+/** A page of a terminal agent's chat feed. `null` means this session has no
+ *  feed (unsupported agent, sandboxed, no conversation yet) and the terminal
+ *  view should be used. Throws on network or server errors so the caller can
+ *  keep what it has and retry. */
+export async function fetchSessionFeed(
   id: string,
-  index = 0,
-  container = false,
+  window: { from?: number; before?: number; limit?: number },
   signal?: AbortSignal,
-): Promise<boolean> {
+): Promise<FeedPage | null> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(window)) {
+    if (value !== undefined) params.set(key, String(value));
+  }
+  const query = params.size > 0 ? `?${params}` : "";
+  const res = await fetch(sessionPath(id, `/feed${query}`), { signal });
+  // A server without the endpoint (older build, or one that closes it) has no
+  // feed to offer; anything else is worth retrying.
+  if (res.status === 404 || res.status === 403) return null;
+  if (!res.ok) throw new Error(`feed request failed (${res.status})`);
+  const body = await res.json().catch(() => null);
+  return body?.supported ? (body as FeedPage) : null;
+}
+
+/** Type `message` into a terminal agent and submit it. Resolves to an error
+ *  message on failure. */
+export async function sendSessionMessage(id: string, message: string): Promise<string | null> {
+  try {
+    const res = await fetch(sessionPath(id, "/send"), jsonInit("POST", { message }));
+    if (res.ok) return null;
+    const body = await res.json().catch(() => ({}));
+    return typeof body.message === "string" ? body.message : `Could not send (${res.status})`;
+  } catch {
+    return "Could not reach the server";
+  }
+}
+
+export type PermissionChoice = "allow" | "allow_always" | "deny";
+
+/** Answer the agent's own permission prompt. Resolves to an error message on
+ *  failure. */
+export async function respondToPermission(id: string, choice: PermissionChoice): Promise<string | null> {
+  try {
+    const res = await fetch(sessionPath(id, "/permission"), jsonInit("POST", { choice }));
+    if (res.ok) return null;
+    const body = await res.json().catch(() => ({}));
+    return typeof body.message === "string" ? body.message : `Could not answer (${res.status})`;
+  } catch {
+    return "Could not reach the server";
+  }
+}
+
+export async function ensureTerminal(id: string, index = 0, container = false, signal?: AbortSignal): Promise<boolean> {
   const path = container ? "container-terminal" : "terminal";
   try {
     const res = await fetch(sessionPath(id, `/${path}?index=${index}`), {
@@ -2279,7 +2326,10 @@ export async function setWorktreeName(
   renameBranch: boolean,
 ): Promise<{ ok: boolean; message?: string }> {
   try {
-    const res = await fetch(sessionPath(id, "/worktree-name"), jsonInit("PATCH", { name, rename_branch: renameBranch }));
+    const res = await fetch(
+      sessionPath(id, "/worktree-name"),
+      jsonInit("PATCH", { name, rename_branch: renameBranch }),
+    );
     if (res.ok) return { ok: true };
     let message: string | undefined;
     try {
@@ -2439,11 +2489,7 @@ export function setSessionColor(id: string, color: string | null): Promise<Sessi
  *  omitted), the server tears down all tmux sessions and shuts down the
  *  ACP worker for acp-mode sessions. Sending a message auto-unarchives.
  *  See #1581, #1868. */
-export function setSessionArchive(
-  id: string,
-  archived: boolean,
-  killPane = true,
-): Promise<SessionResponse | null> {
+export function setSessionArchive(id: string, archived: boolean, killPane = true): Promise<SessionResponse | null> {
   return fetchJson<SessionResponse>(sessionPath(id, "/archive"), jsonInit("PATCH", { archived, kill_pane: killPane }));
 }
 

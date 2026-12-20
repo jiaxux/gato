@@ -18,7 +18,7 @@ import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { clearAcpCache } from "./lib/acpStateCache";
 import { clearDraft, clearDraftAttachments, sweepOrphanDrafts } from "./lib/acpDrafts";
 import { AcpPrefsProvider } from "./lib/acpPrefs";
-import { safeGetItem, safeRemoveItem } from "./lib/safeStorage";
+import { safeGetItem, safeRemoveItem, safeSetItem } from "./lib/safeStorage";
 import { isAutomatedSession } from "./lib/onboarding";
 import { useWorkspaces } from "./hooks/useWorkspaces";
 import { useLastSessionRestore } from "./hooks/useLastSessionRestore";
@@ -50,8 +50,10 @@ import { usePluginCommands } from "./hooks/usePluginCommands";
 import { buildClientFontSettingsCommands, useSettingsCommands } from "./hooks/useSettingsCommands";
 import { useEdgeSwipe } from "./hooks/useEdgeSwipe";
 import { useIsCoarsePointer } from "./hooks/useIsCoarsePointer";
+import { useMobileKeyboard } from "./hooks/useMobileKeyboard";
 import { useMobileViewportLock } from "./hooks/useMobileViewportLock";
 import { useIsWideViewport } from "./hooks/useIsWideViewport";
+import { useAgentChatUnread } from "./hooks/useAgentChatUnread";
 import type { RightPanelView } from "./lib/rightPanelView";
 import { usePaneLayout, dockTabs, dockGroups, dockOf, isActiveTab, isDockCollapsed } from "./lib/paneLayout";
 import { isPluginPaneId, resolvePaneIcon, usePluginPanes, type PluginPane } from "./lib/pluginPanes";
@@ -156,6 +158,21 @@ import { PairedShellPane } from "./components/PairedTerminal";
 import { BUILTIN_PANES, isTerminalTabId, terminalIndexOf, terminalTabId, type DockLocation } from "./lib/panes";
 import { MobileRightPanelPicker } from "./components/MobileRightPanelPicker";
 import { MobileMainPane } from "./components/MobileMainPane";
+import { MobileBottomNav, type MobileTab } from "./components/mobile/MobileBottomNav";
+import { MobileHomeView } from "./components/mobile/MobileHomeView";
+import { MobileActivityView } from "./components/mobile/MobileActivityView";
+import { MobileChannelHeader } from "./components/mobile/MobileChannelHeader";
+import { MobileSwipeDrawer } from "./components/mobile/MobileSwipeDrawer";
+const MobileAgentHub = lazy(() =>
+  import("./components/agent-chat/MobileAgentHub").then((m) => ({
+    default: m.MobileAgentHub,
+  })),
+);
+const SessionActionsSheet = lazy(() =>
+  import("./components/chat/SessionActionsSheet").then((m) => ({
+    default: m.SessionActionsSheet,
+  })),
+);
 import { ChromeCollapseHandle, CollapsibleRegion } from "./components/CollapsibleChrome";
 const DiffFileViewer = lazy(() =>
   import("./components/diff/DiffFileViewer").then((m) => ({ default: m.DiffFileViewer })),
@@ -739,6 +756,14 @@ function AppContent({
   // pane shows one of agent / diff / paired, chosen via the picker (#1452).
   const isMdUp = useIsWideViewport();
   const singlePane = !isMdUp;
+  const { keyboardOpen: mobileKeyboardOpen } = useMobileKeyboard();
+  const [mobileTab, setMobileTab] = useState<MobileTab>("home");
+  const [mobileHubInChannel, setMobileHubInChannel] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [mobileAgentView, setMobileAgentView] = useState<"chat" | "terminal">(() =>
+    safeGetItem("gato.mobile.agentView") === "terminal" ? "terminal" : "chat",
+  );
+  const [actionSheetSession, setActionSheetSession] = useState<SessionResponse | null>(null);
   const [rightPanelView, setRightPanelView] = useState<RightPanelView>("agent");
   const [pickerOpen, setPickerOpen] = useState(false);
   // Reading mode for the phone conversation view: the top bar folds away so the
@@ -795,6 +820,35 @@ function AppContent({
   // client; the capability flags gate the terminal/diff panes, project
   // management, the wizard, and settings from one place. See #7.
   const caps = useMemo(() => getClientCapabilities(serverAbout), [serverAbout]);
+  const hubUnread = useAgentChatUnread(singlePane && !caps.cityhall && !(mobileTab === "hub" && !activeSessionId));
+  const resolvedActionSheetSession = useMemo(
+    () => (actionSheetSession ? (sessions.find((s) => s.id === actionSheetSession.id) ?? actionSheetSession) : null),
+    [actionSheetSession, sessions],
+  );
+  const mobileCounts = useMemo(() => {
+    if (!singlePane) {
+      return { waiting: 0, unread: 0, activityBadge: 0, otherAttention: 0 };
+    }
+    let waiting = 0;
+    let unread = 0;
+    let otherAttention = 0;
+    for (const s of sessions) {
+      if (s.trashed_at || s.archived_at != null || s.snoozed_until != null) continue;
+      const isWaiting = s.status === "Waiting";
+      const isUnread = s.unread === true || s.urgent === true;
+      if (isWaiting) waiting++;
+      if (isUnread) unread++;
+      if (s.id !== activeSessionId && (isWaiting || isUnread || (s.chat_unread ?? 0) > 0)) {
+        otherAttention++;
+      }
+    }
+    return {
+      waiting,
+      unread,
+      activityBadge: waiting + unread,
+      otherAttention,
+    };
+  }, [singlePane, sessions, activeSessionId]);
 
   const activeWorkspace = useMemo(() => {
     if (!activeSessionId) return undefined;
@@ -1011,7 +1065,12 @@ function AppContent({
         transitionKeyboardProxy(sessionId);
         navigate(`/session/${encodeURIComponent(sessionId)}`);
         focusSelectedSession(picked);
-        if (window.innerWidth < 768) setSidebarOpen(false);
+        if (window.innerWidth < 768) {
+          setSidebarOpen(false);
+          setMobileDrawerOpen(false);
+          setActionSheetSession(null);
+          setMobileHubInChannel(false);
+        }
       }
     },
     [navigate, workspaces, focusSelectedSession, transitionKeyboardProxy],
@@ -1516,10 +1575,135 @@ function AppContent({
   }, []);
 
   const handleToggleSidebar = useCallback(() => {
-    setSidebarOpen((o) => !o);
+    if (singlePane) {
+      setMobileDrawerOpen((o) => !o);
+    } else {
+      setSidebarOpen((o) => !o);
+    }
+  }, [singlePane]);
+
+  const handleMobileAgentViewChange = useCallback((mode: "chat" | "terminal") => {
+    setMobileAgentView(mode);
+    safeSetItem("gato.mobile.agentView", mode);
   }, []);
 
-  const openSidebar = useCallback(() => setSidebarOpen(true), []);
+  const handleToggleMobileAgentView = useCallback(() => {
+    handleMobileAgentViewChange(mobileAgentView === "terminal" ? "chat" : "terminal");
+  }, [handleMobileAgentViewChange, mobileAgentView]);
+
+  const handleSelectMobileTab = useCallback(
+    (tab: MobileTab) => {
+      setMobileTab(tab);
+      if (tab !== "hub") setMobileHubInChannel(false);
+      setMobileDrawerOpen(false);
+      if (activeSessionId) {
+        navigate("/");
+        setSelectedFile(null);
+      }
+    },
+    [activeSessionId, navigate],
+  );
+
+  const handleStartSessionBySession = useCallback(
+    async (session: SessionResponse) => {
+      if (serverAbout?.read_only) return;
+      setSessionStatus(session.id, "Starting");
+      const result = await startSession(session.id);
+      if (!result) {
+        setSessionStatus(session.id, "Error");
+        toastBus.handler?.error("Failed to start session", { tool: session.tool });
+        return;
+      }
+      toastBus.handler?.info("Session started", { tool: session.tool });
+    },
+    [serverAbout?.read_only, setSessionStatus],
+  );
+
+  const handleStopSessionBySession = useCallback(
+    (session: SessionResponse) => {
+      const ws = workspaces.find((w) => w.sessions.some((s) => s.id === session.id));
+      if (ws) setStoppingWorkspaceId(ws.id);
+    },
+    [workspaces],
+  );
+
+  const handleRestartSessionBySession = useCallback(
+    async (session: SessionResponse) => {
+      if (serverAbout?.read_only) return;
+      setSessionStatus(session.id, "Starting");
+      await stopSession(session.id);
+      const started = await startSession(session.id);
+      if (!started) {
+        setSessionStatus(session.id, "Error");
+        toastBus.handler?.error("Failed to restart session", { tool: session.tool });
+        return;
+      }
+      toastBus.handler?.info("Session restarted", { tool: session.tool });
+    },
+    [serverAbout?.read_only, setSessionStatus],
+  );
+
+  const handlePinSessionBySession = useCallback(
+    async (session: SessionResponse) => {
+      const nextPinned = session.pinned_at == null;
+      const result = await setSessionPin(session.id, nextPinned);
+      if (result) applySession(result);
+      else reportError(`Failed to ${nextPinned ? "pin" : "unpin"} session`, { tool: session.tool });
+    },
+    [applySession],
+  );
+
+  const handleArchiveSessionBySession = useCallback(
+    async (session: SessionResponse) => {
+      const nextArchived = session.archived_at == null;
+      const result = await setSessionArchive(session.id, nextArchived);
+      if (result) applySession(result);
+      else reportError(`Failed to ${nextArchived ? "archive" : "unarchive"} session`, { tool: session.tool });
+    },
+    [applySession],
+  );
+
+  const handleToggleUnreadBySession = useCallback(
+    async (session: SessionResponse) => {
+      const nextUnread = !session.unread;
+      const result = await setSessionUnread(session.id, nextUnread);
+      if (result) applySession(result);
+      else reportError("Failed to update unread state", { tool: session.tool });
+    },
+    [applySession],
+  );
+
+  const handleMarkSessionRead = useCallback(
+    (sessionId: string) => {
+      void setSessionUnread(sessionId, false).then((result) => {
+        if (result) applySession(result);
+      });
+    },
+    [applySession],
+  );
+
+  const handleDeleteSessionBySession = useCallback(
+    (session: SessionResponse) => {
+      const ws = workspaces.find((w) => w.sessions.some((s) => s.id === session.id));
+      if (ws) setDeletingWorkspaceId(ws.id);
+    },
+    [workspaces],
+  );
+
+  const handleOpenPanelForSession = useCallback(
+    (session: SessionResponse, panel: RightPanelView, agentMode?: "chat" | "terminal") => {
+      setActionSheetSession(null);
+      if (agentMode) handleMobileAgentViewChange(agentMode);
+      if (session.id === activeSessionId) {
+        setRightPanelView(panel);
+      } else {
+        handleSelectSession(session.id);
+        requestAnimationFrame(() => setRightPanelView(panel));
+      }
+    },
+    [activeSessionId, handleMobileAgentViewChange, handleSelectSession],
+  );
+
   const openDiff = useCallback(() => {
     if (isMdUp) {
       openTab("diff", "right");
@@ -1527,21 +1711,16 @@ function AppContent({
       setPickerOpen(true);
     }
   }, [isMdUp, openTab]);
-  useEdgeSwipe({
-    edge: "left",
-    // The swipe-right-to-open gesture only makes sense for a left-anchored
-    // drawer; with the sidebar on the right edge it would slide in from the
-    // opposite side of the drag, so disable it there (#2244).
-    enabled: !sidebarOpen && webSettings.sidebarSide !== "right",
-    onSwipe: openSidebar,
-    blurOnSwipe: true,
-    // A swipe-right anywhere on screen opens the sidebar, not just from the
-    // left edge. The right-edge (diff) swipe stays edge-only below.
-    anywhere: true,
-  });
+  const mobileChatDirectDiffSwipe =
+    singlePane &&
+    rightPanelView === "agent" &&
+    !!activeSession &&
+    activeSession.view !== "structured" &&
+    mobileAgentView !== "terminal" &&
+    caps.canUseDiff;
   useEdgeSwipe({
     edge: "right",
-    enabled: rightDockCollapsed && !!activeSessionId,
+    enabled: rightDockCollapsed && !!activeSessionId && !mobileChatDirectDiffSwipe,
     onSwipe: openDiff,
   });
 
@@ -1671,6 +1850,56 @@ function AppContent({
     if (next) handleSelectSession(next);
   }, [attentionJump, activeSessionId, handleSelectSession]);
 
+  const nextAttentionSession = useMemo(() => {
+    if (!singlePane) return null;
+    const rankOf = (s: SessionResponse): number | null => {
+      if (s.id === activeSessionId) return null;
+      if (s.trashed_at || s.archived_at != null || s.snoozed_until != null) return null;
+      if (s.status === "Stopped" || s.status === "Error") return null;
+      if (s.status === "Waiting") return 0;
+      if (s.urgent === true) return 1;
+      if (s.unread === true || (s.chat_unread ?? 0) > 0) return 2;
+      return null;
+    };
+    const tsOf = (s: SessionResponse): number => {
+      let best = 0;
+      for (const raw of [s.last_accessed_at, s.idle_entered_at, s.created_at]) {
+        if (!raw) continue;
+        const ms = Date.parse(raw);
+        if (Number.isFinite(ms) && ms > best) best = ms;
+      }
+      return best;
+    };
+
+    let best: SessionResponse | null = null;
+    let bestRank = Number.POSITIVE_INFINITY;
+    let bestTs = -1;
+    for (const s of sessions) {
+      const rank = rankOf(s);
+      if (rank === null) continue;
+      const ts = tsOf(s);
+      if (
+        best === null ||
+        rank < bestRank ||
+        (rank === bestRank && (ts > bestTs || (ts === bestTs && s.title.localeCompare(best.title) < 0)))
+      ) {
+        best = s;
+        bestRank = rank;
+        bestTs = ts;
+      }
+    }
+    if (!best) return null;
+    return {
+      id: best.id,
+      title: best.title,
+      waiting: best.status === "Waiting",
+    };
+  }, [singlePane, activeSessionId, sessions]);
+
+  const handleMobileJumpToAttention = useCallback(() => {
+    if (nextAttentionSession) handleSelectSession(nextAttentionSession.id);
+  }, [nextAttentionSession, handleSelectSession]);
+
   useKeyboardShortcuts(
     useCallback(
       () => ({
@@ -1685,6 +1914,14 @@ function AppContent({
         // abort. Cancel/stop must stay behind an explicit gesture
         // (the assistant-ui Stop button in the composer).
         onEscape: () => {
+          if (actionSheetSession) {
+            setActionSheetSession(null);
+            return;
+          }
+          if (mobileDrawerOpen) {
+            setMobileDrawerOpen(false);
+            return;
+          }
           if (askAgentSeed) {
             setAskAgentSeed(null);
             return;
@@ -1746,6 +1983,8 @@ function AppContent({
         showPalette,
         showFleet,
         askAgentSeed,
+        actionSheetSession,
+        mobileDrawerOpen,
         showAgentChat,
         snoozeTargetId,
         sendDialogOpen,
@@ -1812,6 +2051,11 @@ function AppContent({
   );
 
   const handleBackToAgent = useCallback(() => setRightPanelView("agent"), []);
+  const handleOpenMobileDrawer = useCallback(() => setMobileDrawerOpen(true), []);
+  const handleOpenActiveSessionActions = useMemo(
+    () => (activeSession ? () => setActionSheetSession(activeSession) : undefined),
+    [activeSession],
+  );
   const handleOpenSendDialog = useCallback(() => setSendDialogOpen(true), []);
   const handleCloseSendDialog = useCallback(() => setSendDialogOpen(false), []);
   const handleClearSelectedFile = useCallback(() => setSelectedFile(null), []);
@@ -1866,6 +2110,56 @@ function AppContent({
     }
 
     if (!activeWorkspace || !activeSession) {
+      if (singlePane) {
+        if (mobileTab === "hub" && !caps.cityhall) {
+          return (
+            <Suspense fallback={<MainPaneSkeleton />}>
+              <MobileAgentHub
+                sessions={sessions}
+                selectedSessionId={activeSessionId}
+                onJumpToSession={handleSelectSession}
+                onChannelOpenChange={setMobileHubInChannel}
+                unreadState={hubUnread}
+              />
+            </Suspense>
+          );
+        }
+        if (mobileTab === "activity") {
+          return (
+            <MobileActivityView
+              sessions={sessions}
+              hubMessages={hubUnread.latestMessages}
+              hubUnreadCount={hubUnread.unreadCount}
+              readOnly={!!serverAbout?.read_only}
+              onSelectSession={handleSelectSession}
+              onOpenHub={() => handleSelectMobileTab("hub")}
+              onStartSession={handleStartSessionBySession}
+              onMarkSessionRead={handleMarkSessionRead}
+              onMarkAllHubRead={hubUnread.markAllRead}
+            />
+          );
+        }
+        return (
+          <MobileHomeView
+            sessions={sessions}
+            activeSessionId={activeSessionId}
+            profile={serverAbout?.profile || undefined}
+            isOffline={!!error}
+            isDevBuild={isDebugBuild(serverAbout)}
+            readOnly={!!serverAbout?.read_only}
+            onSelectSession={handleSelectSession}
+            onOpenSearch={handleOpenPalette}
+            onNewSession={handleNewSession}
+            onOpenSettings={handleOpenSettings}
+            onOpenSessionActions={setActionSheetSession}
+            onStartSession={handleStartSessionBySession}
+            onPinSession={serverAbout?.read_only ? undefined : handlePinSessionBySession}
+            onToggleUnread={handleToggleUnreadBySession}
+            onStopSession={serverAbout?.read_only ? undefined : handleStopSessionBySession}
+            onArchiveSession={serverAbout?.read_only ? undefined : handleArchiveSessionBySession}
+          />
+        );
+      }
       return (
         <Dashboard
           sessions={sessions}
@@ -1881,8 +2175,8 @@ function AppContent({
     }
 
     // Below the md breakpoint there is no room for the side-by-side split.
-    // Render one full-viewport pane and let the picker choose which view
-    // occupies it (#1452). The agent terminal (and the paired shell, once
+    // Render one full-viewport pane and let the header / sheet choose which
+    // view occupies it (#1452). The agent terminal (and the paired shell, once
     // first opened) stay mounted but hidden so their PTY, scrollback, and
     // focus survive view switches; the diff view has no xterm so it mounts
     // on demand. Inactive layers use visibility, never display:none, which
@@ -1920,6 +2214,18 @@ function AppContent({
           onOpenSendDialog={handleOpenSendDialog}
           onCloseSendDialog={handleCloseSendDialog}
           onClearSelectedFile={handleClearSelectedFile}
+          hideMobileHeader
+          mobileAgentView={mobileAgentView}
+          onMobileAgentViewChange={handleMobileAgentViewChange}
+          onSessionStarted={applySession}
+          onSelectPanel={setRightPanelView}
+          canUseDiff={caps.canUseDiff}
+          canUseTerminal={caps.canUseTerminal}
+          diffCount={diffFiles.length}
+          onOpenSessionActions={handleOpenActiveSessionActions}
+          onOpenDrawer={handleOpenMobileDrawer}
+          nextAttentionSession={nextAttentionSession}
+          onJumpToAttention={handleMobileJumpToAttention}
         />
       );
     }
@@ -2278,7 +2584,7 @@ function AppContent({
   // before caps.cityhall settles. Early return (matching the other loading
   // gates) rather than a wrapper so the shell markup stays unindented. See #7.
   if (!serverAboutLoaded) {
-    return <div className="h-dvh bg-surface-900 safe-area-inset" />;
+    return <div className="h-full bg-surface-900 safe-area-inset" />;
   }
 
   // The header collapse is a phone affordance for the conversation view only:
@@ -2291,54 +2597,108 @@ function AppContent({
     activeSession?.view === "structured" &&
     rightPanelView === "agent";
 
+  const inMobileTerminalView =
+    !!activeWorkspace && !!activeSession && activeSession.view !== "structured" && mobileAgentView === "terminal";
+
+  const mobileSwipeDrawerEnabled =
+    singlePane &&
+    !showSettings &&
+    !showPalette &&
+    !showSessionWizard &&
+    !showHelp &&
+    !showFleet &&
+    !showAgentChat &&
+    !askAgentSeed &&
+    !showAbout &&
+    !projectForm &&
+    !deletingWorkspaceId &&
+    !stoppingWorkspaceId &&
+    !switchViewTarget &&
+    !snoozeTargetId &&
+    !sendDialogOpen &&
+    !pickerOpen &&
+    !resolvedActionSheetSession &&
+    !(mobileTab === "hub" && mobileHubInChannel) &&
+    !(activeWorkspace && activeSession && (rightPanelView !== "agent" || inMobileTerminalView));
+
+  const showMobileBottomNav =
+    singlePane &&
+    !showSettings &&
+    !(activeWorkspace && activeSession) &&
+    !mobileKeyboardOpen &&
+    !(mobileTab === "hub" && mobileHubInChannel);
+
   return (
     <AcpPrefsProvider value={acpPrefs}>
       {/* The daemon now owns the prompt queue and drains it server-side even
           with no tab open, so the old headless background drainers are gone.
           See docs/development/server-side-prompt-queue.md. */}
       <div
-        className="h-dvh flex flex-col bg-surface-900 text-text-primary overflow-hidden safe-area-inset"
+        className="h-full flex flex-col bg-surface-900 text-text-primary overflow-hidden safe-area-inset"
         style={
           {
             "--aoe-mobile-header-offset":
               headerCollapsible && headerCollapsed
                 ? "env(safe-area-inset-top, 0px)"
-                : "calc(3rem + env(safe-area-inset-top, 0px))",
+                : singlePane
+                  ? "calc(3.25rem + env(safe-area-inset-top, 0px))"
+                  : "calc(3rem + env(safe-area-inset-top, 0px))",
           } as React.CSSProperties
         }
       >
-        {/* Wrapped unconditionally, not behind the `headerCollapsible`
-            ternary: swapping the element type at this position would remount
-            `TopBar` (and reset its overflow menu) every time the boundary
-            flips, e.g. opening settings on a phone. An expanded region is a
-            `1fr` grid row around a fixed-height bar, so the wrapper is inert
-            for every view that cannot collapse. */}
-        <CollapsibleRegion id="conversation-header" collapsed={headerCollapsible && headerCollapsed}>
-          <TopBar
-            activeWorkspace={activeWorkspace}
-            activeSession={activeSession ?? null}
-            onToggleSidebar={handleToggleSidebar}
-            onOpenPalette={handleOpenPalette}
-            onToggleDiff={toggleDiff}
-            paneIds={allPaneIds}
-            paneDescriptor={paneDescriptor}
-            isPaneOpen={isPaneOpen}
-            onTogglePane={togglePaneAny}
-            onOpenHelp={handleOpenHelp}
-            onOpenFleet={handleOpenFleet}
-            onOpenAgentChat={handleOpenAgentChat}
-            onOpenAbout={handleOpenAbout}
-            onStartTutorial={tour.startTour}
-            onLogout={onLogout}
-            loginRequired={loginRequired}
-            isOffline={!!error}
-            isDevBuild={isDebugBuild(serverAbout)}
-            onOpenTips={tips.open}
-            onGoDashboard={handleGoDashboard}
-            sidebarColumnVisible={!showSettings && sidebarOpen}
-            rightColumnVisible={isMdUp && !showSettings && !!activeWorkspace && !!activeSession && !rightDockCollapsed}
-          />
-        </CollapsibleRegion>
+        {/* Desktop TopBar (>= md); on mobile (< md), active sessions render the
+            single unified 52px MobileChannelHeader so there is never a stacked
+            double header. */}
+        {!singlePane ? (
+          <CollapsibleRegion id="conversation-header" collapsed={false}>
+            <TopBar
+              activeWorkspace={activeWorkspace}
+              activeSession={activeSession ?? null}
+              onToggleSidebar={handleToggleSidebar}
+              onOpenPalette={handleOpenPalette}
+              onToggleDiff={toggleDiff}
+              paneIds={allPaneIds}
+              paneDescriptor={paneDescriptor}
+              isPaneOpen={isPaneOpen}
+              onTogglePane={togglePaneAny}
+              onOpenHelp={handleOpenHelp}
+              onOpenFleet={handleOpenFleet}
+              onOpenAgentChat={handleOpenAgentChat}
+              onOpenAbout={handleOpenAbout}
+              onStartTutorial={tour.startTour}
+              onLogout={onLogout}
+              loginRequired={loginRequired}
+              isOffline={!!error}
+              isDevBuild={isDebugBuild(serverAbout)}
+              onOpenTips={tips.open}
+              onGoDashboard={handleGoDashboard}
+              sidebarColumnVisible={!showSettings && sidebarOpen}
+              rightColumnVisible={
+                isMdUp && !showSettings && !!activeWorkspace && !!activeSession && !rightDockCollapsed
+              }
+            />
+          </CollapsibleRegion>
+        ) : (
+          !showSettings &&
+          activeWorkspace &&
+          activeSession && (
+            <CollapsibleRegion id="conversation-header" collapsed={headerCollapsible && headerCollapsed}>
+              <MobileChannelHeader
+                session={activeSession}
+                backBadgeCount={mobileCounts.otherAttention}
+                rightPanelView={rightPanelView}
+                mobileAgentView={mobileAgentView}
+                diffCount={diffFiles.length}
+                canUseDiff={caps.canUseDiff}
+                isOffline={!!error}
+                onBack={handleGoDashboard}
+                onSelectPanel={setRightPanelView}
+                onToggleAgentView={handleToggleMobileAgentView}
+                onOpenActions={() => setActionSheetSession(activeSession)}
+              />
+            </CollapsibleRegion>
+          )
+        )}
 
         <DisconnectBanner />
         <UpdateBanner />
@@ -2361,7 +2721,7 @@ function AppContent({
         )}
 
         <div className="app-workspace-shell flex flex-1 min-h-0">
-          {!showSettings && (
+          {!showSettings && !singlePane && (
             <WorkspaceSidebar
               groups={sidebarGroups}
               nestedGroups={nestedGroups}
@@ -2407,6 +2767,61 @@ function AppContent({
 
           <div className="flex-1 flex flex-col min-h-0 min-w-0">{renderContent()}</div>
         </div>
+
+        {singlePane && (
+          <MobileBottomNav
+            activeTab={mobileTab}
+            onSelectTab={handleSelectMobileTab}
+            onOpenSearch={handleOpenPalette}
+            hubUnreadCount={hubUnread.unreadCount}
+            activityBadgeCount={mobileCounts.activityBadge}
+            activityUrgent={mobileCounts.waiting > 0}
+            showHub={!caps.cityhall}
+            hidden={!showMobileBottomNav}
+          />
+        )}
+
+        {singlePane && (
+          <MobileSwipeDrawer
+            open={mobileDrawerOpen}
+            onOpenChange={setMobileDrawerOpen}
+            swipeEnabled={mobileSwipeDrawerEnabled}
+            sessions={sessions}
+            activeSessionId={activeSessionId}
+            activeTab={mobileTab}
+            hubUnreadCount={hubUnread.unreadCount}
+            activityBadgeCount={mobileCounts.activityBadge}
+            showHub={!caps.cityhall}
+            profile={serverAbout?.profile || undefined}
+            readOnly={!!serverAbout?.read_only}
+            onSelectSession={handleSelectSession}
+            onSelectTab={handleSelectMobileTab}
+            onNewSession={handleNewSession}
+            onOpenSettings={handleOpenSettings}
+            onOpenSearch={handleOpenPalette}
+          />
+        )}
+
+        {singlePane && resolvedActionSheetSession && (
+          <Suspense fallback={null}>
+            <SessionActionsSheet
+              open
+              onClose={() => setActionSheetSession(null)}
+              session={resolvedActionSheetSession}
+              onStart={serverAbout?.read_only ? undefined : handleStartSessionBySession}
+              onStop={serverAbout?.read_only ? undefined : handleStopSessionBySession}
+              onRestart={serverAbout?.read_only ? undefined : handleRestartSessionBySession}
+              onPin={serverAbout?.read_only ? undefined : handlePinSessionBySession}
+              onArchive={serverAbout?.read_only ? undefined : handleArchiveSessionBySession}
+              onToggleUnread={handleToggleUnreadBySession}
+              onOpenTerminal={(s) => handleOpenPanelForSession(s, "agent", "terminal")}
+              onOpenDiff={caps.canUseDiff ? (s) => handleOpenPanelForSession(s, "diff") : undefined}
+              onOpenFiles={caps.canUseDiff ? (s) => handleOpenPanelForSession(s, "files") : undefined}
+              onOpenPairedTerminal={caps.canUseTerminal ? (s) => handleOpenPanelForSession(s, "paired") : undefined}
+              onDelete={serverAbout?.read_only ? undefined : handleDeleteSessionBySession}
+            />
+          </Suspense>
+        )}
 
         {showSessionWizard && (
           <Suspense fallback={null}>

@@ -1,0 +1,737 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Bell, GitBranch, Home, MessageSquare, Pin, Plus, Search, Settings, Sparkles, X } from "lucide-react";
+import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
+import { isMobileViewportRootLocked } from "../../hooks/useMobileViewportLock";
+import { getAgentDisplayName, getAgentIconUrl } from "../../lib/agentIcons";
+import { mobileComposerBottomStyle } from "../../lib/mobileComposerLayout";
+import { isIOS, isStandalone } from "../../lib/platform";
+import { getStatusDotClass } from "../../lib/session";
+import type { SessionResponse } from "../../lib/types";
+import type { MobileTab } from "./MobileBottomNav";
+
+export interface MobileSwipeDrawerProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** Disable global swipe-to-open while desktop, settings, or another modal is open. */
+  swipeEnabled: boolean;
+  sessions: SessionResponse[];
+  activeSessionId: string | null;
+  activeTab: MobileTab;
+  hubUnreadCount: number;
+  activityBadgeCount: number;
+  showHub?: boolean;
+  profile?: string;
+  readOnly?: boolean;
+  onSelectSession: (sessionId: string) => void;
+  onSelectTab: (tab: MobileTab) => void;
+  onNewSession: () => void;
+  onOpenSettings: () => void;
+  onOpenSearch: () => void;
+}
+
+const MOBILE_BREAKPOINT = 768;
+const LEFT_ZONE_PX = 72;
+const LEFT_ZONE_ACTIVATE_DX = 12;
+const ANYWHERE_ACTIVATE_DX = 36;
+const VERTICAL_CANCEL_PX = 16;
+const DRAWER_MAX_WIDTH = 320;
+const OPEN_SNAP_PROGRESS = 0.32;
+const CLOSE_SNAP_PROGRESS = 0.72;
+const SNAP_VELOCITY_PX_MS = 0.45;
+
+const EMPTY_SESSION_LIST: SessionResponse[] = [];
+
+function drawerSessionRank(s: SessionResponse): number {
+  if (s.status === "Waiting") return 0;
+  if (s.status === "Running" || s.status === "Starting") return 1;
+  if (s.unread || (s.chat_unread ?? 0) > 0) return 2;
+  if (s.pinned_at != null || s.favorited) return 3;
+  return 4;
+}
+
+function repoBasename(path: string | null | undefined): string {
+  if (!path) return "Workspace";
+  const trimmed = path.replace(/\/+$/, "");
+  const idx = trimmed.lastIndexOf("/");
+  return idx >= 0 ? trimmed.slice(idx + 1) || trimmed : trimmed;
+}
+
+function sessionTimeMs(s: SessionResponse): number {
+  const raw = s.last_accessed_at ?? s.idle_entered_at ?? s.created_at;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function isSunk(s: SessionResponse): boolean {
+  return s.trashed_at != null || s.archived_at != null || s.snoozed_until != null;
+}
+
+/**
+ * Return true if the touch starts inside an element that owns horizontal gestures
+ * (code blocks, tables, xterm, sliders, or explicit `data-no-swipe-drawer` guards).
+ */
+function shouldBlockSwipeDrawer(target: EventTarget | null): boolean {
+  let el: HTMLElement | null = target instanceof HTMLElement ? target : null;
+  while (el && el !== document.body && el !== document.documentElement) {
+    if (el.hasAttribute("data-no-swipe-drawer")) return true;
+    const tag = el.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (tag === "PRE" || tag === "CODE" || tag === "TABLE") {
+      if (el.scrollWidth > el.clientWidth + 1) return true;
+    }
+    if (el.classList.contains("xterm") || el.classList.contains("xterm-screen")) return true;
+    if (el.scrollWidth > el.clientWidth + 1) {
+      const ox = window.getComputedStyle(el).overflowX;
+      if ((ox === "auto" || ox === "scroll") && el.scrollLeft > 0) {
+        return true;
+      }
+    }
+    el = el.parentElement;
+  }
+  return false;
+}
+
+function blurActiveInput(): void {
+  const active = document.activeElement;
+  if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+    active.blur();
+  }
+}
+
+/**
+ * Slack iOS-style left slide-over menu & fast channel switcher.
+ * Supports live finger-tracking swipe-right from the left side (or horizontal
+ * right-swipe in body content) to open, and swipe-left / backdrop tap to close.
+ */
+export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
+  open,
+  onOpenChange,
+  swipeEnabled,
+  sessions,
+  activeSessionId,
+  activeTab,
+  hubUnreadCount,
+  activityBadgeCount,
+  showHub = true,
+  profile,
+  readOnly = false,
+  onSelectSession,
+  onSelectTab,
+  onNewSession,
+  onOpenSettings,
+  onOpenSearch,
+}: MobileSwipeDrawerProps) {
+  const drawerRef = useRef<HTMLDivElement | null>(null);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const openRef = useRef(open);
+  const onOpenChangeRef = useRef(onOpenChange);
+  const [filter, setFilter] = useState("");
+  const [showInactive, setShowInactive] = useState(false);
+  const { keyboardOpen, keyboardHeight, iosPwaAccessoryOverlap } = useMobileKeyboard();
+  const effectiveAccessoryOverlap =
+    iosPwaAccessoryOverlap ?? (keyboardOpen && isIOS() && isStandalone() && keyboardHeight === 0);
+  const dockBottomStyle = mobileComposerBottomStyle({
+    keyboardOpen,
+    keyboardHeight,
+    rootLockedToVisualViewport: isMobileViewportRootLocked(),
+    iosPwaAccessoryOverlap: effectiveAccessoryOverlap,
+  });
+
+  // Scroll-to-dismiss keyboard inside drawer list
+  const listTouchStartYRef = useRef<number | null>(null);
+  const listDismissedRef = useRef(false);
+
+  useEffect(() => {
+    openRef.current = open;
+  }, [open]);
+
+  useEffect(() => {
+    onOpenChangeRef.current = onOpenChange;
+  }, [onOpenChange]);
+
+  // Escape key closes drawer
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onOpenChange(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onOpenChange]);
+
+  // Live finger-tracking swipe gesture: swipe right to open, swipe left to close.
+  useEffect(() => {
+    if (!swipeEnabled && !open) return;
+
+    let tracking = false;
+    let locked = false;
+    let mode: "opening" | "closing" = "opening";
+    let startX = 0;
+    let startY = 0;
+    let startTime = 0;
+    let lastDx = 0;
+    let startedInLeftZone = false;
+    let drawerWidth = DRAWER_MAX_WIDTH;
+
+    const clearInlineDragStyles = () => {
+      const drawer = drawerRef.current;
+      const backdrop = backdropRef.current;
+      if (drawer) {
+        drawer.style.transition = "";
+        drawer.style.transform = "";
+        drawer.style.willChange = "";
+      }
+      if (backdrop) {
+        backdrop.style.transition = "";
+        backdrop.style.opacity = "";
+        backdrop.style.pointerEvents = "";
+      }
+    };
+
+    const applyProgress = (progress: number) => {
+      const clamped = Math.max(0, Math.min(1, progress));
+      const drawer = drawerRef.current;
+      const backdrop = backdropRef.current;
+      if (drawer) {
+        drawer.style.transition = "none";
+        drawer.style.willChange = "transform";
+        const offsetPx = (clamped - 1) * drawerWidth;
+        drawer.style.transform = `translate3d(${offsetPx}px, 0, 0)`;
+      }
+      if (backdrop) {
+        backdrop.style.transition = "none";
+        backdrop.style.opacity = String(clamped);
+        backdrop.style.pointerEvents = clamped > 0.05 ? "auto" : "none";
+      }
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (window.innerWidth >= MOBILE_BREAKPOINT || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      if (!t) return;
+
+      const isOpen = openRef.current;
+      if (!isOpen) {
+        if (!swipeEnabled) return;
+        if (shouldBlockSwipeDrawer(e.target)) return;
+        mode = "opening";
+        startedInLeftZone = t.clientX <= LEFT_ZONE_PX;
+      } else {
+        mode = "closing";
+        startedInLeftZone = false;
+      }
+
+      drawerWidth = drawerRef.current?.offsetWidth || Math.min(DRAWER_MAX_WIDTH, Math.round(window.innerWidth * 0.84));
+      startX = t.clientX;
+      startY = t.clientY;
+      startTime = performance.now();
+      lastDx = 0;
+      tracking = true;
+      locked = false;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (!tracking) return;
+      if (e.touches.length !== 1) {
+        if (locked) clearInlineDragStyles();
+        tracking = false;
+        locked = false;
+        return;
+      }
+      const t = e.touches[0];
+      if (!t) return;
+
+      const dx = t.clientX - startX;
+      const dy = t.clientY - startY;
+      const absDx = Math.abs(dx);
+      const absDy = Math.abs(dy);
+
+      if (!locked) {
+        if (absDy > VERTICAL_CANCEL_PX && absDy >= absDx) {
+          tracking = false;
+          return;
+        }
+        if (mode === "opening") {
+          const threshold = startedInLeftZone ? LEFT_ZONE_ACTIVATE_DX : ANYWHERE_ACTIVATE_DX;
+          const ratio = startedInLeftZone ? 1.35 : 1.5;
+          if (dx > threshold && dx > absDy * ratio) {
+            locked = true;
+            blurActiveInput();
+          } else if (dx < -14) {
+            tracking = false;
+            return;
+          } else {
+            return;
+          }
+        } else {
+          // Closing: swipe left
+          if (dx < -14 && absDx > absDy * 1.25) {
+            locked = true;
+            blurActiveInput();
+          } else if (dx > 18) {
+            tracking = false;
+            return;
+          } else {
+            return;
+          }
+        }
+      }
+
+      lastDx = dx;
+      const progress = mode === "opening" ? dx / drawerWidth : 1 + dx / drawerWidth;
+      applyProgress(progress);
+    };
+
+    const onTouchEnd = () => {
+      if (!tracking) return;
+      const wasLocked = locked;
+      const elapsed = Math.max(1, performance.now() - startTime);
+      const velocity = lastDx / elapsed;
+      tracking = false;
+      locked = false;
+
+      if (!wasLocked) return;
+
+      const progress = mode === "opening" ? lastDx / drawerWidth : 1 + lastDx / drawerWidth;
+      const shouldOpen =
+        mode === "opening"
+          ? progress >= OPEN_SNAP_PROGRESS || velocity >= SNAP_VELOCITY_PX_MS
+          : !(progress <= CLOSE_SNAP_PROGRESS || velocity <= -SNAP_VELOCITY_PX_MS);
+
+      clearInlineDragStyles();
+      if (shouldOpen !== openRef.current) {
+        if (shouldOpen) blurActiveInput();
+        onOpenChangeRef.current(shouldOpen);
+      }
+    };
+
+    window.addEventListener("touchstart", onTouchStart, { passive: true });
+    window.addEventListener("touchmove", onTouchMove, { passive: true });
+    window.addEventListener("touchend", onTouchEnd, { passive: true });
+    window.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    return () => {
+      clearInlineDragStyles();
+      window.removeEventListener("touchstart", onTouchStart);
+      window.removeEventListener("touchmove", onTouchMove);
+      window.removeEventListener("touchend", onTouchEnd);
+      window.removeEventListener("touchcancel", onTouchEnd);
+    };
+  }, [swipeEnabled, open]);
+
+  const { activeList, inactiveList } = useMemo(() => {
+    // Skip O(N log N) filtering & timestamp parsing while the drawer is closed
+    // so 3s fleet polls cost zero work offscreen.
+    if (!open) {
+      return { activeList: EMPTY_SESSION_LIST, inactiveList: EMPTY_SESSION_LIST };
+    }
+    const q = filter.trim().toLowerCase();
+    const active: { session: SessionResponse; rank: number; ts: number }[] = [];
+    const inactive: { session: SessionResponse; ts: number }[] = [];
+
+    for (const s of sessions) {
+      if (isSunk(s)) continue;
+      if (q) {
+        const hay =
+          `${s.title} ${repoBasename(s.main_repo_path || s.project_path)} ${s.branch ?? ""} ${s.tool}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      const ts = sessionTimeMs(s);
+      if (s.status === "Stopped" || s.status === "Error") {
+        inactive.push({ session: s, ts });
+      } else {
+        active.push({ session: s, rank: drawerSessionRank(s), ts });
+      }
+    }
+
+    active.sort((a, b) => a.rank - b.rank || b.ts - a.ts);
+    inactive.sort((a, b) => b.ts - a.ts);
+    return {
+      activeList: active.map((entry) => entry.session),
+      inactiveList: inactive.map((entry) => entry.session),
+    };
+  }, [open, sessions, filter]);
+
+  const handleClose = useCallback(() => onOpenChange(false), [onOpenChange]);
+
+  const handlePickSession = useCallback(
+    (id: string) => {
+      onOpenChange(false);
+      onSelectSession(id);
+    },
+    [onOpenChange, onSelectSession],
+  );
+
+  const handlePickTab = useCallback(
+    (tab: MobileTab) => {
+      onOpenChange(false);
+      onSelectTab(tab);
+    },
+    [onOpenChange, onSelectTab],
+  );
+
+  const handleListTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    listTouchStartYRef.current = e.touches[0]?.clientY ?? null;
+    listDismissedRef.current = false;
+  }, []);
+
+  const handleListTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (listDismissedRef.current || listTouchStartYRef.current === null || e.touches.length !== 1) return;
+    const y = e.touches[0]?.clientY;
+    if (y === undefined) return;
+    if (Math.abs(y - listTouchStartYRef.current) > 12) {
+      listDismissedRef.current = true;
+      blurActiveInput();
+    }
+  }, []);
+
+  const handleListTouchEnd = useCallback(() => {
+    listTouchStartYRef.current = null;
+    listDismissedRef.current = false;
+  }, []);
+
+  return (
+    <div className="md:hidden">
+      {/* Dimmed backdrop */}
+      <div
+        ref={backdropRef}
+        onClick={handleClose}
+        aria-hidden={!open}
+        data-testid="mobile-swipe-drawer-backdrop"
+        className={`fixed inset-x-0 z-40 bg-black/55 transition-opacity duration-250 ease-out ${
+          open ? "opacity-100 pointer-events-auto" : "opacity-0 pointer-events-none"
+        }`}
+        style={{
+          top: "var(--mobile-vv-top, 0px)",
+          height: "var(--mobile-vv-height, 100%)",
+        }}
+      />
+
+      {/* Slide-over Slack channel/menu drawer */}
+      <aside
+        ref={drawerRef}
+        role="dialog"
+        aria-modal={open}
+        aria-label="Workspace menu"
+        aria-hidden={!open}
+        inert={!open ? true : undefined}
+        data-testid="mobile-swipe-drawer"
+        data-open={open ? "true" : "false"}
+        className={`fixed left-0 z-50 flex w-[min(84vw,320px)] flex-col bg-surface-900 border-r border-surface-700/60 shadow-2xl transition-transform duration-[260ms] [transition-timing-function:var(--ease-ios-spring,cubic-bezier(0.22,1,0.36,1))] ${
+          open ? "translate-x-0" : "-translate-x-full"
+        }`}
+        style={{
+          top: "var(--mobile-vv-top, 0px)",
+          height: "var(--mobile-vv-height, 100%)",
+          paddingTop: "env(safe-area-inset-top, 0px)",
+          paddingLeft: "env(safe-area-inset-left, 0px)",
+        }}
+      >
+        {/* Minimal calm workspace header (high-frequency actions live in the bottom thumb dock) */}
+        <div className="shrink-0 flex items-center gap-2 border-b border-surface-700/60 px-3.5 py-2">
+          <img src="/icon-192.png" alt="" width={24} height={24} className="rounded-md shrink-0" />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span className="truncate text-[16px] font-bold text-text-bright">gato</span>
+              {profile && (
+                <span className="rounded bg-surface-850 px-1.5 py-0.5 font-mono text-[10px] text-text-dim border border-surface-700/60">
+                  {profile}
+                </span>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleClose}
+            aria-label="Close menu"
+            data-testid="mobile-swipe-drawer-close"
+            className="mobile-tap grid size-9 place-items-center rounded-xl text-text-dim active:bg-surface-800 cursor-pointer"
+          >
+            <X className="h-5 w-5" aria-hidden="true" />
+          </button>
+        </div>
+
+        {/* Scrollable channel switcher — inner justify-end rests short active lists
+            naturally in the lower thumb zone while long lists scroll cleanly */}
+        <div
+          className="mobile-slack-scroll flex-1 min-h-0 px-2 py-2"
+          onTouchStart={handleListTouchStart}
+          onTouchMove={handleListTouchMove}
+          onTouchEnd={handleListTouchEnd}
+          onTouchCancel={handleListTouchEnd}
+        >
+          <div className="flex min-h-full flex-col justify-end space-y-2.5">
+            {inactiveList.length > 0 && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowInactive((v) => !v)}
+                  className="mobile-tap flex w-full min-h-[36px] items-center justify-between rounded-lg px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-text-dim active:bg-surface-850 cursor-pointer"
+                >
+                  <span>Stopped &amp; Errors · {inactiveList.length}</span>
+                  <span className="font-mono text-[11px]">{showInactive || filter.trim() ? "Hide" : "Show"}</span>
+                </button>
+                {(showInactive || filter.trim().length > 0) && (
+                  <div className="mt-0.5 space-y-0.5">
+                    {inactiveList.slice(0, 40).map((s) => (
+                      <DrawerSessionRow
+                        key={s.id}
+                        session={s}
+                        selected={s.id === activeSessionId}
+                        onSelect={handlePickSession}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeList.length > 0 && (
+              <div>
+                <div className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-text-dim">
+                  Active channels · {activeList.length}
+                </div>
+                <div className="space-y-0.5">
+                  {activeList.map((s) => (
+                    <DrawerSessionRow
+                      key={s.id}
+                      session={s}
+                      selected={s.id === activeSessionId}
+                      onSelect={handlePickSession}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {activeList.length === 0 && inactiveList.length === 0 && (
+              <p className="px-3 py-8 text-center text-xs text-text-dim">No matching channels.</p>
+            )}
+          </div>
+        </div>
+
+        {/* Bottom-anchored thumb dock: filter input, Home/Hub/Activity tiles, and + New / Search / Settings */}
+        <div
+          data-testid="mobile-drawer-thumb-dock"
+          className="shrink-0 border-t border-surface-700/60 bg-surface-900/95 px-3 pt-2.5 space-y-2"
+          style={dockBottomStyle}
+        >
+          {/* Quick filter input (16px prevents iOS auto-zoom) */}
+          <div className="flex items-center gap-2 rounded-xl border border-surface-700/70 bg-surface-850 px-2.5 min-h-[42px] focus-within:border-brand-500">
+            <Search className="h-4 w-4 shrink-0 text-text-dim" aria-hidden="true" />
+            <input
+              type="search"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="Switch channel…"
+              aria-label="Filter channels"
+              data-testid="mobile-drawer-filter"
+              className="min-w-0 flex-1 bg-transparent py-1.5 text-[16px] leading-snug text-text-primary placeholder:text-text-dim outline-none"
+            />
+            {filter && (
+              <button
+                type="button"
+                onClick={() => setFilter("")}
+                aria-label="Clear filter"
+                className="mobile-tap grid size-8 place-items-center rounded-md text-text-dim active:bg-surface-800 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+
+          {/* Quick Nav destinations */}
+          {!keyboardOpen && (
+            <div className={`grid gap-1.5 ${showHub ? "grid-cols-3" : "grid-cols-2"}`}>
+              <DrawerNavTile
+                icon={<Home className="h-4 w-4" aria-hidden="true" />}
+                label="Home"
+                active={!activeSessionId && activeTab === "home"}
+                onClick={() => handlePickTab("home")}
+              />
+              {showHub && (
+                <DrawerNavTile
+                  icon={<MessageSquare className="h-4 w-4" aria-hidden="true" />}
+                  label="Hub"
+                  badge={hubUnreadCount}
+                  active={!activeSessionId && activeTab === "hub"}
+                  onClick={() => handlePickTab("hub")}
+                />
+              )}
+              <DrawerNavTile
+                icon={<Bell className="h-4 w-4" aria-hidden="true" />}
+                label="Activity"
+                badge={activityBadgeCount}
+                active={!activeSessionId && activeTab === "activity"}
+                onClick={() => handlePickTab("activity")}
+              />
+            </div>
+          )}
+
+          {/* Primary thumb action bar: + New, Search all, Settings */}
+          {!keyboardOpen && (
+            <div className="flex items-center gap-1.5">
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenChange(false);
+                    onNewSession();
+                  }}
+                  aria-label="New session"
+                  data-testid="mobile-drawer-new-session"
+                  className="mobile-tap flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-brand-600 px-3 text-xs font-semibold text-text-on-brand active:scale-95 cursor-pointer"
+                >
+                  <Plus className="h-4 w-4" strokeWidth={2.4} aria-hidden="true" />
+                  <span>New</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenChange(false);
+                  onOpenSearch();
+                }}
+                className="mobile-tap flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-surface-850 px-3 text-xs font-medium text-text-secondary active:bg-surface-800 cursor-pointer"
+              >
+                <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Search</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenChange(false);
+                  onOpenSettings();
+                }}
+                aria-label="Settings"
+                className="mobile-tap grid min-h-[44px] min-w-[44px] shrink-0 place-items-center rounded-xl bg-surface-850 px-2.5 text-text-secondary active:bg-surface-800 cursor-pointer"
+              >
+                <Settings className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+        </div>
+      </aside>
+    </div>
+  );
+});
+
+function DrawerNavTile({
+  icon,
+  label,
+  badge = 0,
+  active,
+  onClick,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  badge?: number;
+  active: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`mobile-tap relative flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-xl px-2 py-1.5 text-[11px] font-medium transition-colors active:scale-95 cursor-pointer ${
+        active
+          ? "bg-brand-600/18 text-brand-300 ring-1 ring-brand-500/40"
+          : "bg-surface-850/80 text-text-secondary active:bg-surface-800"
+      }`}
+    >
+      {icon}
+      <span>{label}</span>
+      {badge > 0 && (
+        <span className="absolute right-1.5 top-1 min-w-[16px] h-4 px-1 rounded-full bg-brand-500 text-text-on-brand text-[9.5px] font-bold leading-4 text-center tabular-nums">
+          {badge > 99 ? "99+" : badge}
+        </span>
+      )}
+    </button>
+  );
+}
+
+const DrawerSessionRow = memo(function DrawerSessionRow({
+  session,
+  selected,
+  onSelect,
+}: {
+  session: SessionResponse;
+  selected: boolean;
+  onSelect: (id: string) => void;
+}) {
+  const icon = getAgentIconUrl(session.tool);
+  const name = getAgentDisplayName(session.tool) ?? session.tool;
+  const dotClass = getStatusDotClass(session);
+  const isWaiting = session.status === "Waiting";
+  const isWorking = session.status === "Running" || session.status === "Starting";
+  const isUnread = session.unread === true;
+  const chatUnread = session.chat_unread ?? 0;
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(session.id)}
+      data-testid="mobile-drawer-session-row"
+      className={`mobile-tap flex w-full min-h-[48px] items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition-colors active:scale-[0.99] cursor-pointer ${
+        selected ? "bg-brand-600/15 ring-1 ring-brand-500/35" : "active:bg-surface-850"
+      }`}
+    >
+      <span className="relative shrink-0">
+        {icon ? (
+          <img
+            src={icon}
+            alt=""
+            className="size-8 rounded-lg bg-surface-800 object-contain p-1 ring-1 ring-surface-700/60"
+          />
+        ) : (
+          <span
+            aria-hidden="true"
+            className="grid size-8 place-items-center rounded-lg bg-surface-800 text-xs font-bold text-text-primary"
+          >
+            {name.slice(0, 1).toUpperCase()}
+          </span>
+        )}
+        <span
+          aria-hidden="true"
+          className={`absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full ring-2 ring-surface-900 ${dotClass} ${
+            isWaiting || isWorking ? "motion-safe:animate-pulse" : ""
+          }`}
+        />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-1">
+          {(session.pinned_at != null || session.favorited) && (
+            <Pin className="h-2.5 w-2.5 shrink-0 -rotate-45 text-brand-400" aria-hidden="true" />
+          )}
+          <span
+            className={`truncate text-[14px] leading-snug ${
+              isUnread || isWaiting ? "font-bold text-text-bright" : "font-medium text-text-primary"
+            }`}
+          >
+            {session.title}
+          </span>
+        </span>
+        <span className="flex items-center gap-1 truncate text-[11px] text-text-dim">
+          <span className="truncate">{repoBasename(session.main_repo_path || session.project_path)}</span>
+          {session.branch && (
+            <>
+              <span aria-hidden="true">·</span>
+              <GitBranch className="h-2.5 w-2.5 shrink-0 opacity-70" aria-hidden="true" />
+              <span className="truncate font-mono">{session.branch}</span>
+            </>
+          )}
+        </span>
+      </span>
+      {chatUnread > 0 && (
+        <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-brand-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-brand-300">
+          <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
+          {chatUnread}
+        </span>
+      )}
+      {isUnread && !isWaiting && <span className="size-2 shrink-0 rounded-full bg-status-unread" aria-label="Unread" />}
+    </button>
+  );
+});
