@@ -319,4 +319,69 @@ describe("RemoteMachinesModal", () => {
       expect(autoStaging.disabled).toBe(false);
     });
   });
+
+  it("renders amber needs_login state with gato ssh login hint and linger_warning banners", () => {
+    const machinesWithLoginAndLinger: RemoteMachineStatus[] = [
+      {
+        host: "corp-mfa",
+        label: "Corp MFA",
+        auto_connect: true,
+        status: "needs_login",
+        mode: "none",
+        session_count: 0,
+        needs_login: true,
+        error: "Interactive SSH login required",
+      },
+      {
+        host: "linux-gpu",
+        label: "Linux GPU",
+        auto_connect: true,
+        status: "connected",
+        mode: "daemon",
+        session_count: 2,
+        linger_status: "no",
+        linger_warning:
+          "systemd linger is disabled on linux-gpu; remote sessions may stop when SSH disconnects. Run on linux-gpu: sudo loginctl enable-linger $USER",
+      },
+      {
+        host: "healthy-box",
+        label: "Healthy Box",
+        auto_connect: true,
+        status: "connected",
+        mode: "daemon",
+        session_count: 1,
+        linger_status: "yes",
+        linger_warning: null,
+      },
+    ];
+
+    const { getByTestId, queryByTestId, getByText } = render(
+      <RemoteMachinesModal
+        open={true}
+        machines={machinesWithLoginAndLinger}
+        sshHosts={[]}
+        onClose={vi.fn()}
+        onConnect={vi.fn()}
+        onDisconnect={vi.fn()}
+        onRemove={vi.fn()}
+        onSetAutoConnect={vi.fn()}
+        onSyncAll={vi.fn()}
+      />
+    );
+
+    // MFA / needs_login surfaces amber indicator + exact `gato ssh login <host>` command
+    expect(getByText("Interactive login / MFA required")).toBeTruthy();
+    const loginHint = getByTestId("remote-machine-login-hint-corp-mfa");
+    expect(loginHint.textContent).toContain("gato ssh login corp-mfa");
+
+    const mfaRow = getByTestId("remote-machine-row-corp-mfa");
+    const statusDot = mfaRow.querySelector("span.rounded-full") as HTMLElement | null;
+    expect(statusDot?.style.backgroundColor).toBe("var(--gato-waiting)");
+
+    // Linger warning displays when `linger_warning` is set, and is omitted when healthy
+    const lingerBanner = getByTestId("remote-machine-linger-warning-linux-gpu");
+    expect(lingerBanner.textContent).toContain("sudo loginctl enable-linger $USER");
+    expect(queryByTestId("remote-machine-linger-warning-healthy-box")).toBeNull();
+    expect(queryByTestId("remote-machine-login-hint-healthy-box")).toBeNull();
+  });
 });

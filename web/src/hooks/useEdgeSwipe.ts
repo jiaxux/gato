@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { useIosEdgeSwipeGuard } from "./useIosEdgeSwipeGuard";
 
 interface EdgeSwipeOptions {
   edge: "left" | "right";
@@ -57,6 +58,7 @@ function isInsideHorizontalScroller(target: EventTarget | null, edge: "left" | "
  * a full-width swipe-right opens the sidebar). Mobile-only (below 768px).
  */
 export function useEdgeSwipe({ edge, enabled, onSwipe, blurOnSwipe = false, anywhere = false }: EdgeSwipeOptions) {
+  useIosEdgeSwipeGuard(enabled && !anywhere);
   const onSwipeRef = useRef(onSwipe);
   useEffect(() => {
     onSwipeRef.current = onSwipe;

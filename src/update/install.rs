@@ -142,14 +142,14 @@ fn probe_brew_aoe_path_with_timeout(timeout: std::time::Duration) -> Option<Path
 /// Return the platform string used in release tarball asset names
 /// (e.g. `linux-amd64`). `os` matches `std::env::consts::OS`,
 /// `arch` matches `std::env::consts::ARCH`.
-fn platform_string_for(os: &str, arch: &str) -> Result<&'static str> {
+pub fn platform_string_for(os: &str, arch: &str) -> Result<&'static str> {
     let os_norm = match os {
         "linux" => "linux",
-        "macos" => "darwin",
+        "macos" | "darwin" => "darwin",
         other => anyhow::bail!("unsupported OS: {other}"),
     };
     let arch_norm = match arch {
-        "x86_64" => "amd64",
+        "x86_64" | "amd64" => "amd64",
         "aarch64" | "arm64" => "arm64",
         other => anyhow::bail!("unsupported architecture: {other}"),
     };
@@ -163,16 +163,39 @@ fn platform_string_for(os: &str, arch: &str) -> Result<&'static str> {
     })
 }
 
+/// Map POSIX `uname -s` and `uname -m` output from a remote machine to a
+/// Gato release tarball platform string (e.g. `Linux` + `x86_64` -> `linux-amd64`).
+pub fn uname_sm_to_platform(uname_s: &str, uname_m: &str) -> Result<&'static str> {
+    let os = uname_s.trim().to_ascii_lowercase();
+    let arch = uname_m.trim().to_ascii_lowercase();
+    platform_string_for(&os, &arch)
+}
+
 pub fn current_platform_string() -> Result<&'static str> {
     platform_string_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 const DEFAULT_RELEASE_BASE: &str = "https://github.com/jiaxux/gato/releases/download";
+const DEFAULT_LATEST_RELEASE_BASE: &str = "https://github.com/jiaxux/gato/releases/latest/download";
 
-fn release_tarball_url(version: &str, platform: &str) -> String {
+pub fn release_tarball_url(version: &str, platform: &str) -> String {
     let base =
         std::env::var("AOE_UPDATE_BASE_URL").unwrap_or_else(|_| DEFAULT_RELEASE_BASE.to_string());
-    format!("{base}/v{version}/gato-{platform}.tar.gz")
+    let ver = version.trim().trim_start_matches('v');
+    format!("{base}/v{ver}/gato-{platform}.tar.gz")
+}
+
+/// Direct download URL for the latest release tarball of `jiaxux/gato` for
+/// `platform` (honors `AOE_UPDATE_BASE_URL` for hermetic tests).
+pub fn latest_release_tarball_url(platform: &str) -> String {
+    if let Ok(base) = std::env::var("AOE_UPDATE_BASE_URL") {
+        let trimmed = base.trim_end_matches('/');
+        if let Some(prefix) = trimmed.strip_suffix("/releases/download") {
+            return format!("{prefix}/releases/latest/download/gato-{platform}.tar.gz");
+        }
+        return format!("{trimmed}/latest/gato-{platform}.tar.gz");
+    }
+    format!("{DEFAULT_LATEST_RELEASE_BASE}/gato-{platform}.tar.gz")
 }
 
 /// Download a release tarball to `dest`. Streams bytes; reports
@@ -894,6 +917,36 @@ mod tests {
             url,
             "https://github.com/jiaxux/gato/releases/download/v0.5.0/gato-linux-amd64.tar.gz"
         );
+        // Leading `v` is normalized cleanly without duplicating `vv`.
+        assert_eq!(
+            release_tarball_url("v0.5.0", "linux-amd64"),
+            "https://github.com/jiaxux/gato/releases/download/v0.5.0/gato-linux-amd64.tar.gz"
+        );
+        assert_eq!(
+            latest_release_tarball_url("darwin-arm64"),
+            "https://github.com/jiaxux/gato/releases/latest/download/gato-darwin-arm64.tar.gz"
+        );
+    }
+
+    #[test]
+    fn uname_sm_to_platform_maps_linux_and_darwin_targets() {
+        assert_eq!(
+            uname_sm_to_platform("Linux", "x86_64").unwrap(),
+            "linux-amd64"
+        );
+        assert_eq!(
+            uname_sm_to_platform("Linux", "aarch64").unwrap(),
+            "linux-arm64"
+        );
+        assert_eq!(
+            uname_sm_to_platform("Darwin", "x86_64").unwrap(),
+            "darwin-amd64"
+        );
+        assert_eq!(
+            uname_sm_to_platform("Darwin", "arm64").unwrap(),
+            "darwin-arm64"
+        );
+        assert!(uname_sm_to_platform("FreeBSD", "x86_64").is_err());
     }
 
     #[test]

@@ -24,6 +24,14 @@
   -webkit-overflow-scrolling: touch;
 }
 
+@media (max-width: 767.98px) {
+  html,
+  body,
+  #root {
+    overscroll-behavior-x: none;
+  }
+}
+
 .mobile-header-bar {
   min-height: 52px;
   background-color: var(--mobile-header-bg);

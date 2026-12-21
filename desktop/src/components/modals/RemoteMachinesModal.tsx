@@ -8,11 +8,15 @@ import {
 } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
+  Check,
+  Copy,
   Loader2,
   Plug,
   PlugZap,
   RefreshCw,
   Server,
+  ShieldAlert,
   Trash2,
   Unplug,
   X,
@@ -20,7 +24,14 @@ import {
 import type { RemoteMachineStatus } from "../../lib/ipc";
 import type { RemoteMachinesModalProps } from "../../lib/uiTypes";
 
-function statusColor(status: string): string {
+function isNeedsLogin(machine: RemoteMachineStatus): boolean {
+  return machine.status === "needs_login" || Boolean(machine.needs_login);
+}
+
+function statusColor(status: string, needsLogin?: boolean): string {
+  if (status === "needs_login" || needsLogin) {
+    return "var(--gato-waiting)";
+  }
   switch (status) {
     case "connected":
       return "var(--gato-running)";
@@ -34,6 +45,9 @@ function statusColor(status: string): string {
 }
 
 function statusSummary(machine: RemoteMachineStatus): string {
+  if (isNeedsLogin(machine)) {
+    return "Interactive login / MFA required";
+  }
   if (machine.status === "connected") {
     const count =
       machine.session_count === 1
@@ -77,11 +91,35 @@ function RemoteMachinesModalInner({
   const [autoConnectInput, setAutoConnectInput] = useState(true);
   const [busyHosts, setBusyHosts] = useState<Record<string, boolean>>({});
   const [busyAutoHosts, setBusyAutoHosts] = useState<Record<string, boolean>>({});
+  const [copiedLoginHost, setCopiedLoginHost] = useState<string | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
 
   const hostInputRef = useRef<HTMLInputElement>(null);
   const inFlightHostsRef = useRef<Set<string>>(new Set());
   const inFlightAutoHostsRef = useRef<Set<string>>(new Set());
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyLoginCommand = (host: string) => {
+    const command = `gato ssh login ${host}`;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(command).catch(() => {});
+    }
+    setCopiedLoginHost(host);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedLoginHost((cur) => (cur === host ? null : cur));
+    }, 1800);
+  };
 
   useEffect(() => {
     hostInputRef.current?.focus();
@@ -404,7 +442,10 @@ function RemoteMachinesModalInner({
                     machine.status === "connecting";
                   const isAutoBusy = isBusy || Boolean(busyAutoHosts[machine.host]);
                   const isConnected = machine.status === "connected";
-                  const hasError = machine.status === "error";
+                  const needsLogin = isNeedsLogin(machine);
+                  const hasError = !needsLogin && machine.status === "error";
+                  const loginCommand = `gato ssh login ${machine.host}`;
+                  const lingerWarning = machine.linger_warning?.trim() || null;
 
                   return (
                     <div
@@ -418,7 +459,10 @@ function RemoteMachinesModalInner({
                             <span
                               className="h-2 w-2 shrink-0 rounded-full"
                               style={{
-                                backgroundColor: statusColor(machine.status),
+                                backgroundColor: statusColor(
+                                  machine.status,
+                                  needsLogin
+                                ),
                               }}
                               aria-hidden="true"
                             />
@@ -439,15 +483,20 @@ function RemoteMachinesModalInner({
 
                           <div
                             className={`mt-1 flex items-center gap-1.5 text-[11px] ${
-                              hasError
-                                ? "text-[var(--gato-error)]"
-                                : isConnected
-                                  ? "text-[var(--gato-running)]"
-                                  : "text-[var(--gato-dimmed)]"
+                              needsLogin
+                                ? "text-[var(--gato-waiting)]"
+                                : hasError
+                                  ? "text-[var(--gato-error)]"
+                                  : isConnected
+                                    ? "text-[var(--gato-running)]"
+                                    : "text-[var(--gato-dimmed)]"
                             }`}
                           >
                             {isBusy && (
                               <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                            )}
+                            {needsLogin && !isBusy && (
+                              <ShieldAlert className="h-3 w-3 shrink-0" />
                             )}
                             {hasError && (
                               <AlertCircle className="h-3 w-3 shrink-0" />
@@ -535,6 +584,57 @@ function RemoteMachinesModalInner({
                           </button>
                         </div>
                       </div>
+
+                      {needsLogin && (
+                        <div
+                          data-testid={`remote-machine-login-hint-${machine.host}`}
+                          className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-[rgb(var(--gato-waiting-rgb)/0.42)] bg-[rgb(var(--gato-waiting-rgb)/0.1)] px-2.5 py-1.5 text-[11px] text-[var(--gato-waiting)]"
+                        >
+                          <div className="min-w-0 leading-snug">
+                            <span>Authenticate in a terminal: </span>
+                            <code className="rounded bg-[var(--gato-bg)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--gato-text)]">
+                              {loginCommand}
+                            </code>
+                            <span className="ml-1.5 text-[10.5px] opacity-85">
+                              (auto-reconnects once signed in)
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyLoginCommand(machine.host)}
+                            aria-label={`Copy login command for ${machine.host}`}
+                            title={`Copy: ${loginCommand}`}
+                            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-[rgb(var(--gato-waiting-rgb)/0.45)] bg-[var(--gato-bg)] px-2 font-mono text-[10px] text-[var(--gato-waiting)] transition-opacity hover:opacity-90 cursor-pointer"
+                          >
+                            {copiedLoginHost === machine.host ? (
+                              <>
+                                <Check className="h-3 w-3" />
+                                <span>Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                <span>Copy</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
+
+                      {lingerWarning && (
+                        <div
+                          data-testid={`remote-machine-linger-warning-${machine.host}`}
+                          className="mt-2 flex items-start gap-2 rounded-lg border border-[rgb(var(--gato-waiting-rgb)/0.38)] bg-[rgb(var(--gato-waiting-rgb)/0.08)] px-2.5 py-1.5 text-[11px] leading-snug text-[var(--gato-waiting)]"
+                        >
+                          <AlertTriangle
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span className="min-w-0 break-words">
+                            {lingerWarning}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   );
                 })}

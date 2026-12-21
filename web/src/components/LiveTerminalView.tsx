@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { useFocusTerminalTarget } from "../hooks/useFocusTerminalTarget";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
+import { useIsWideViewport } from "../hooks/useIsWideViewport";
 import { useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { isMobileViewportRootLocked } from "../hooks/useMobileViewportLock";
@@ -60,8 +61,14 @@ export function LiveTerminalView({ session, active = true, surface = "agent", te
   // pointless with a physical keyboard, so it stays off fine-pointer devices
   // now that this view also renders on desktop.
   const coarse = useIsCoarsePointer();
+  // Narrow (<768px) viewports default to non-resizing observer mode so opening
+  // a session on a phone never squishes an active desktop/TUI PTY. Users can
+  // opt into "Fit to screen" (or back to Observe) on demand.
+  const isWide = useIsWideViewport();
+  const [fitToScreen, setFitToScreen] = useState<boolean | null>(null);
   const [ensureState, setEnsureState] = useState<"pending" | "ready" | "error">("pending");
   const [ensureError, setEnsureError] = useState<string | null>(null);
+  const [previewMediaPath, setPreviewMediaPath] = useState<string | null>(null);
   const clipboardArmRef = useRef<ArmedClipboardWrite | null>(null);
   const receiveAgentClipboard = useCallback((text: string) => {
     const armed = clipboardArmRef.current;
@@ -79,7 +86,19 @@ export function LiveTerminalView({ session, active = true, surface = "agent", te
     },
     [],
   );
-  const live = useLiveTerminal(ensureState === "ready" ? session.id : null, wsPath, receiveAgentClipboard);
+  const ensureKey = `${session.id}:${surface}:${terminalIndex}`;
+  const [trackedEnsureKey, setTrackedEnsureKey] = useState(ensureKey);
+  if (ensureKey !== trackedEnsureKey) {
+    setTrackedEnsureKey(ensureKey);
+    setEnsureState("pending");
+    setEnsureError(null);
+    setPreviewMediaPath(null);
+    setFitToScreen(null);
+  }
+  const effectiveObserve = !(fitToScreen ?? isWide);
+  const live = useLiveTerminal(ensureState === "ready" ? session.id : null, wsPath, receiveAgentClipboard, {
+    observe: effectiveObserve,
+  });
   // The viewport hook supplies the iOS-regular-Safari bottom inset and
   // the occlusion-based keyboardOpen used to gate the pane's sizing
   // latch (occlusion is what shrinks the container, whichever element is
@@ -95,15 +114,6 @@ export function LiveTerminalView({ session, active = true, surface = "agent", te
     ctrlActiveRef.current = ctrlActive;
   }, [ctrlActive]);
 
-  const [previewMediaPath, setPreviewMediaPath] = useState<string | null>(null);
-  const ensureKey = `${session.id}:${surface}:${terminalIndex}`;
-  const [trackedEnsureKey, setTrackedEnsureKey] = useState(ensureKey);
-  if (ensureKey !== trackedEnsureKey) {
-    setTrackedEnsureKey(ensureKey);
-    setEnsureState("pending");
-    setEnsureError(null);
-    setPreviewMediaPath(null);
-  }
   const [ensureAttempt, setEnsureAttempt] = useState(0);
   const lastEnsuredKeyRef = useRef<string | null>(null);
 
@@ -211,31 +221,66 @@ export function LiveTerminalView({ session, active = true, surface = "agent", te
         onRetry={live.manualReconnect}
       />
 
-      {live.state.connected && live.state.ownerKnown && !live.state.isOwner && (
-        <div className="absolute left-0 right-0 top-3 flex justify-center z-20 px-3">
+      {live.state.connected && (!isWide || effectiveObserve) && (
+        <div className="absolute top-2 right-[max(0.5rem,env(safe-area-inset-right))] z-20">
           <button
             type="button"
-            onClick={live.claim}
-            data-live-takeover
-            className="flex items-center gap-1.5 text-xs font-semibold text-white bg-brand-600 hover:bg-brand-500 active:bg-brand-700 border border-brand-400/50 rounded-full px-4 py-2 shadow-lg cursor-pointer animate-fade-in"
+            data-live-fit-toggle
+            data-observing={effectiveObserve ? "true" : "false"}
+            aria-pressed={!effectiveObserve}
+            title={
+              effectiveObserve
+                ? live.state.frame?.cols
+                  ? `Observing (${live.state.frame.cols} cols) without resizing desktop PTY. Tap to fit to screen.`
+                  : "Observing without resizing desktop PTY. Tap to fit to screen."
+                : "Resizing session to fit this screen. Tap to switch back to non-resizing Observe mode."
+            }
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setFitToScreen(effectiveObserve)}
+            className={`flex items-center gap-1.5 text-[11px] font-medium rounded-full px-2.5 py-1 border shadow-md cursor-pointer select-none touch-manipulation transition-colors ${
+              effectiveObserve
+                ? "bg-surface-900/85 hover:bg-surface-800/95 border-surface-700/60 text-text-secondary"
+                : "bg-brand-600/90 hover:bg-brand-500/95 border-brand-400/50 text-white"
+            }`}
           >
-            <svg
-              width="13"
-              height="13"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
+            <span
               aria-hidden="true"
-            >
-              <path d="M9 18l6-6-6-6" />
-            </svg>
-            Live on another device. Take over
+              className={`w-1.5 h-1.5 rounded-full ${effectiveObserve ? "bg-emerald-400" : "bg-white"}`}
+            />
+            {effectiveObserve ? "Observe" : "Fit to screen"}
           </button>
         </div>
       )}
+
+      {live.state.connected &&
+        live.state.ownerKnown &&
+        !live.state.isOwner &&
+        !effectiveObserve &&
+        !live.state.observing && (
+          <div className="absolute left-0 right-0 top-11 md:top-3 flex justify-center z-20 px-3">
+            <button
+              type="button"
+              onClick={live.claim}
+              data-live-takeover
+              className="flex items-center gap-1.5 text-xs font-semibold text-white bg-brand-600 hover:bg-brand-500 active:bg-brand-700 border border-brand-400/50 rounded-full px-4 py-2 shadow-lg cursor-pointer animate-fade-in"
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M9 18l6-6-6-6" />
+              </svg>
+              Live on another device. Take over
+            </button>
+          </div>
+        )}
 
       <div className="flex-1 overflow-hidden bg-[var(--term-bg)] relative">
         <MobileLiveTerminal

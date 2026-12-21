@@ -201,6 +201,10 @@ fn command_needs_async(command: &Option<Commands>) -> bool {
         | Some(Commands::Killall(_))
         | Some(Commands::Plugin { .. })
         | Some(Commands::Sounds { .. })
+        | Some(Commands::Machine { .. })
+        | Some(Commands::Ssh { .. })
+        | Some(Commands::Forward(_))
+        | Some(Commands::Connect(_))
         | Some(Commands::Update(_)) => true,
         Some(Commands::Session { command }) => cli::session::command_needs_async(command),
         #[cfg(feature = "serve")]
@@ -627,6 +631,10 @@ async fn run_async(
         #[cfg(feature = "serve")]
         Some(Commands::LogLevel(args)) => return cli::log_level::run(args).await,
         Some(Commands::Sounds { command }) => return cli::sounds::run(command).await,
+        Some(Commands::Machine { command }) => return cli::machine::run(command).await,
+        Some(Commands::Ssh { command }) => return cli::ssh::run(command).await,
+        Some(Commands::Forward(args)) => return cli::forward::run(args).await,
+        Some(Commands::Connect(args)) => return cli::connect::run(args).await,
         Some(Commands::Update(args)) => return cli::update::run(args).await,
         _ => {}
     }

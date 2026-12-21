@@ -4338,4 +4338,125 @@ mod tests {
         assert!(plain.contains("hello before handover"), "plain={plain:?}");
         assert!(plain.contains("buffered tail line"), "plain={plain:?}");
     }
+
+    #[test]
+    fn resize_arbitrated_locked_protects_fullscreen_and_size_owner_from_narrow_resizes() {
+        let pane = ManagedPane::new_shell_state(
+            "observer-resize-guard".to_string(),
+            160,
+            48,
+            200,
+            VtEngineMode::Vt100,
+            None,
+        );
+
+        // 1. Active Fullscreen subscriber protects desktop geometry from narrow Web/Preview resizes.
+        let (_sub_rx, _lagged, _snap, _exit_gen) = pane
+            .attach_subscriber(1, ClientRole::Fullscreen, false, 0, 0)
+            .expect("attach fullscreen subscriber");
+
+        {
+            let _guard = pane.resize_lock.lock().unwrap();
+            assert!(
+                !pane
+                    .resize_arbitrated_locked(48, 30, ClientRole::Web, None)
+                    .unwrap(),
+                "narrow Web resize must not shrink active Fullscreen pane"
+            );
+            assert!(
+                !pane
+                    .resize_arbitrated_locked(48, 30, ClientRole::Web, Some("mobile-1"))
+                    .unwrap(),
+                "narrow Web resize with owner id must not shrink active Fullscreen pane"
+            );
+            assert!(
+                !pane
+                    .resize_arbitrated_locked(40, 20, ClientRole::Preview, None)
+                    .unwrap(),
+                "narrow Preview resize must not shrink active Fullscreen pane"
+            );
+        }
+        assert_eq!(
+            (
+                pane.cols.load(Ordering::Acquire),
+                pane.rows.load(Ordering::Acquire)
+            ),
+            (160, 48)
+        );
+        assert_eq!(pane.vt.lock().unwrap().size(), (160, 48));
+
+        // 2. Even without Fullscreen attached, an active `@aoe_size_owner` lease protects the
+        //    holder's geometry from narrow Web/Preview resizes from other clients.
+        pane.remove_subscriber(1);
+        {
+            let mut opts = pane.options.lock().unwrap();
+            opts.insert(SIZE_OWNER_OPT.to_string(), "desktop-web-1".to_string());
+            opts.insert(SIZE_OWNER_HB_OPT.to_string(), now_ms().to_string());
+        }
+
+        {
+            let _guard = pane.resize_lock.lock().unwrap();
+            assert!(
+                !pane
+                    .resize_arbitrated_locked(48, 30, ClientRole::Web, None)
+                    .unwrap(),
+                "unowned narrow Web resize must not stomp active @aoe_size_owner"
+            );
+            assert!(
+                !pane
+                    .resize_arbitrated_locked(48, 30, ClientRole::Web, Some("mobile-web-2"))
+                    .unwrap(),
+                "non-owner narrow Web resize must not stomp active @aoe_size_owner"
+            );
+            assert!(
+                !pane
+                    .resize_arbitrated_locked(44, 28, ClientRole::Preview, None)
+                    .unwrap(),
+                "narrow Preview resize must not stomp active @aoe_size_owner"
+            );
+        }
+        assert_eq!(
+            (
+                pane.cols.load(Ordering::Acquire),
+                pane.rows.load(Ordering::Acquire)
+            ),
+            (160, 48)
+        );
+        assert_eq!(pane.vt.lock().unwrap().size(), (160, 48));
+
+        // 3. The active `@aoe_size_owner` itself (and Fullscreen) remain permitted to resize.
+        {
+            let _guard = pane.resize_lock.lock().unwrap();
+            assert!(
+                pane.resize_arbitrated_locked(140, 42, ClientRole::Web, Some("desktop-web-1"))
+                    .unwrap(),
+                "matching @aoe_size_owner should be allowed to resize"
+            );
+        }
+        assert_eq!(
+            (
+                pane.cols.load(Ordering::Acquire),
+                pane.rows.load(Ordering::Acquire)
+            ),
+            (140, 42)
+        );
+        assert_eq!(pane.vt.lock().unwrap().size(), (140, 42));
+
+        {
+            let _guard = pane.resize_lock.lock().unwrap();
+            assert!(
+                pane.resize_arbitrated_locked(180, 52, ClientRole::Fullscreen, None)
+                    .unwrap(),
+                "Fullscreen should override @aoe_size_owner"
+            );
+        }
+        assert_eq!(
+            (
+                pane.cols.load(Ordering::Acquire),
+                pane.rows.load(Ordering::Acquire)
+            ),
+            (180, 52)
+        );
+        assert_eq!(pane.vt.lock().unwrap().size(), (180, 52));
+    }
 }

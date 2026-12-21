@@ -46,6 +46,8 @@ export interface LivePaneExtent {
 
 export interface LiveFrame {
   content: string;
+  /** Pane width in columns reported by the server, when available. */
+  cols?: number;
   /** Pane height in rows; the content's last `rows` lines are the live
    *  screen. 0 if the pane geometry probe failed. */
   rows: number;
@@ -90,6 +92,17 @@ export interface LiveTerminalState {
    * Until then input is buffered and the UI must not present a takeover
    * banner as though another viewer had been confirmed. */
   ownerKnown: boolean;
+  /** True when the server confirmed this connection is in non-resizing
+   *  observer mode (never claims size ownership or resizes the shared PTY,
+   *  while still allowing interactive input). */
+  observing: boolean;
+}
+
+export interface UseLiveTerminalOptions {
+  /** Connect in non-resizing observer mode: append `?observe=1`, never claim
+   *  size ownership or emit `resize` frames, while still allowing input.
+   *  Defaults to false. */
+  observe?: boolean;
 }
 
 const INITIAL_STATE: LiveTerminalState = {
@@ -101,13 +114,17 @@ const INITIAL_STATE: LiveTerminalState = {
   reading: false,
   isOwner: false,
   ownerKnown: false,
+  observing: false,
 };
 
 export function useLiveTerminal(
   sessionId: string | null,
   wsPath: string = "live-ws",
   onClipboard?: (text: string) => void,
+  options?: UseLiveTerminalOptions,
 ) {
+  const observe = options?.observe ?? false;
+  const observeRef = useRef(observe);
   const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
   const wsRef = useRef<WebSocket | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -170,6 +187,30 @@ export function useLiveTerminal(
       ws.send(JSON.stringify({ type: "window", lines }));
     }
   };
+
+  // Synchronize live observe-mode toggles onto the open WebSocket without
+  // tearing down the connection. Declared BEFORE the connect effect so
+  // `observeRef.current` is always current when a simultaneous session switch
+  // dials a new socket.
+  useEffect(() => {
+    const prev = observeRef.current;
+    observeRef.current = observe;
+    /* eslint-disable react-you-might-not-need-an-effect/no-event-handler */
+    if (prev === observe) return;
+    const ws = wsRef.current;
+    if (ws?.readyState !== WebSocket.OPEN) return;
+    if (observe) {
+      ws.send(JSON.stringify({ type: "observe", observe: true }));
+    } else {
+      ws.send(JSON.stringify({ type: "observe", observe: false }));
+      ws.send(JSON.stringify({ type: "claim" }));
+      const desiredResize = desiredRef.current.resize;
+      if (desiredResize) {
+        ws.send(JSON.stringify({ type: "resize", ...desiredResize }));
+      }
+    }
+    /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
+  }, [observe]);
 
   useEffect(() => {
     wsRef.current?.close();
@@ -249,9 +290,10 @@ export function useLiveTerminal(
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       // A leading-slash `wsPath` is an absolute relay path; otherwise it is a
       // per-session suffix under `/sessions/<id>/`.
-      const url = wsPath.startsWith("/")
+      const baseUrl = wsPath.startsWith("/")
         ? `${proto}//${location.host}${wsPath}`
         : `${proto}//${location.host}/sessions/${sessionId}/${wsPath}`;
+      const url = observeRef.current ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}observe=1` : baseUrl;
       const token = getToken();
       let bindingSecret: string | null = null;
       try {
@@ -286,15 +328,19 @@ export function useLiveTerminal(
           connected: true,
           reconnecting: false,
         }));
-        // Negotiate ownership even if mobile keyboard occlusion has deferred
-        // the first safe resize. The server claims only a vacant lock here;
-        // an explicit takeover remains a separate user action.
-        ws.send(JSON.stringify({ type: "claim_if_vacant" }));
-        // Replay the component's desired geometry so a reconnected
-        // server-side handler matches the client immediately.
         const desired = desiredRef.current;
-        if (desired.resize) {
-          ws.send(JSON.stringify({ type: "resize", ...desired.resize }));
+        if (observeRef.current) {
+          ws.send(JSON.stringify({ type: "observe", observe: true }));
+        } else {
+          // Negotiate ownership even if mobile keyboard occlusion has deferred
+          // the first safe resize. The server claims only a vacant lock here;
+          // an explicit takeover remains a separate user action.
+          ws.send(JSON.stringify({ type: "claim_if_vacant" }));
+          // Replay the component's desired geometry so a reconnected
+          // server-side handler matches the client immediately.
+          if (desired.resize) {
+            ws.send(JSON.stringify({ type: "resize", ...desired.resize }));
+          }
         }
         if (desired.window != null) {
           ws.send(JSON.stringify({ type: "window", lines: desired.window }));
@@ -318,10 +364,12 @@ export function useLiveTerminal(
           type?: string;
           content?: string;
           text?: string;
+          cols?: number;
           rows?: number;
           history?: number;
           cursor?: LiveCursor | null;
           is_owner?: boolean;
+          observing?: boolean;
           altScreen?: boolean;
           mouse?: boolean;
           mouseSgr?: boolean;
@@ -334,11 +382,14 @@ export function useLiveTerminal(
         }
         if (msg.type === "size_owner") {
           const owner = msg.is_owner ?? true;
+          const observing = msg.observing ?? false;
           ownerKnownRef.current = true;
           setState((prev) =>
-            prev.isOwner === owner && prev.ownerKnown ? prev : { ...prev, isOwner: owner, ownerKnown: true },
+            prev.isOwner === owner && prev.ownerKnown && prev.observing === observing
+              ? prev
+              : { ...prev, isOwner: owner, ownerKnown: true, observing },
           );
-          if (owner) {
+          if (owner || observing) {
             flushPendingInput();
           } else {
             pendingInputRef.current = [];
@@ -359,6 +410,7 @@ export function useLiveTerminal(
         }
         const incoming: LiveFrame = {
           content: msg.content ?? "",
+          ...(typeof msg.cols === "number" ? { cols: msg.cols } : {}),
           rows: msg.rows ?? 0,
           history: msg.history ?? 0,
           cursor: msg.cursor ?? null,
@@ -400,7 +452,7 @@ export function useLiveTerminal(
         cancelPendingFrame();
         disposeInflater();
         ownerKnownRef.current = false;
-        setState((prev) => ({ ...prev, connected: false, isOwner: false, ownerKnown: false }));
+        setState((prev) => ({ ...prev, connected: false, isOwner: false, ownerKnown: false, observing: false }));
         if (event.code === CLOSE_CODE_PTY_DEAD) {
           retryCountRef.current = MAX_RETRIES;
         }
@@ -479,15 +531,17 @@ export function useLiveTerminal(
 
   const sendData = useCallback((data: string) => {
     const ws = wsRef.current;
-    const canSend = ownerKnownRef.current && storeRef.current!.snapshot.isOwner;
+    const snapshot = storeRef.current!.snapshot;
+    const canSend = ownerKnownRef.current && (snapshot.isOwner || snapshot.observing);
     if (canSend && ws?.readyState === WebSocket.OPEN) {
       ws.send(textEncoder.encode(data));
       return;
     }
-    // A confirmed non-owner must not leave keystrokes queued for a later
-    // takeover. Only the short, unresolved initial handshake (or a socket
-    // reconnect while we were the owner) may retain input.
-    if (ownerKnownRef.current && !storeRef.current!.snapshot.isOwner) return;
+    // A confirmed non-owner who is not observing must not leave keystrokes
+    // queued for a later takeover. Only the short, unresolved initial
+    // handshake (or a socket reconnect while we were the owner/observer) may
+    // retain input.
+    if (ownerKnownRef.current && !snapshot.isOwner && !snapshot.observing) return;
     const bytes = textEncoder.encode(data);
     const pending = pendingInputRef.current;
     const used = pending.reduce((total, item) => total + item.byteLength, 0);
@@ -536,6 +590,7 @@ export function useLiveTerminal(
     const prev = desiredRef.current.resize;
     if (prev && prev.cols === cols && prev.rows === rows) return;
     desiredRef.current.resize = { cols, rows };
+    if (observeRef.current) return;
     const ws = wsRef.current;
     if (ws?.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "resize", cols, rows }));

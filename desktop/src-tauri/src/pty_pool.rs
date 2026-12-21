@@ -2051,6 +2051,17 @@ impl PtyPool {
             })
             .context("openpty failed")?;
 
+        if let Some(ssh_host) = req
+            .ssh_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok((dest, port)) = parse_ssh_destination(ssh_host) {
+                let _ = crate::remote_machines::recover_stale_control_master_sync(&dest, port);
+            }
+        }
+
         let cmd = build_direct_command_with_app_dir(&self.app_dir, req)?;
         let label = if matches!(
             req.pane_kind,
@@ -2800,9 +2811,11 @@ fn build_ssh_pty_command(host: &str, remote_cmd: Option<&str>) -> Result<Command
     let mut b = CommandBuilder::new("ssh");
     b.arg("-t");
     b.arg("-o");
-    b.arg("ServerAliveInterval=15");
+    b.arg("ServerAliveInterval=10");
     b.arg("-o");
     b.arg("ServerAliveCountMax=3");
+    b.arg("-o");
+    b.arg("TCPKeepAlive=no");
     b.arg("-o");
     b.arg("ConnectTimeout=10");
     b.arg("-o");
@@ -3379,7 +3392,17 @@ mod tests {
             .collect();
         assert_eq!(remote_argv[0], "ssh");
         assert!(remote_argv.contains(&"-t".to_string()));
-        assert!(remote_argv.contains(&"ServerAliveInterval=15".to_string()));
+        assert!(remote_argv.contains(&"ServerAliveInterval=10".to_string()));
+        assert!(remote_argv.contains(&"ServerAliveCountMax=3".to_string()));
+        assert!(remote_argv.contains(&"TCPKeepAlive=no".to_string()));
+        #[cfg(unix)]
+        {
+            assert!(remote_argv.contains(&"ControlMaster=auto".to_string()));
+            assert!(remote_argv.contains(&"ControlPersist=600".to_string()));
+            assert!(remote_argv
+                .iter()
+                .any(|a| a.starts_with("ControlPath=/tmp/gato-cm-") && a.ends_with("/%C")));
+        }
         assert!(remote_argv.contains(&"2222".to_string()));
         assert_eq!(remote_argv[remote_argv.len() - 3], "--");
         assert_eq!(remote_argv[remote_argv.len() - 2], "ubuntu@gpu-box");

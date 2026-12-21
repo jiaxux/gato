@@ -3632,36 +3632,62 @@ fn find_in_path_env(binary: &str) -> Option<std::path::PathBuf> {
     which::which(binary).ok()
 }
 
-/// Best-effort enumeration of node bin dirs the user is likely to have
-/// the adapter installed into. Order matters only for tie-breaking; the
+/// Best-effort enumeration of node / toolchain bin dirs the user is likely to
+/// have the adapter installed into. Order matters only for tie-breaking; the
 /// first hit wins, but in practice each binary only lives in one place.
 fn node_search_dirs() -> Vec<std::path::PathBuf> {
+    node_search_dirs_for_home(dirs::home_dir().as_deref())
+}
+
+fn node_search_dirs_for_home(home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        // nvm: `~/.nvm/versions/node/v<ver>/bin/<binary>`
+    if let Some(home) = home {
+        // nvm: `~/.nvm/versions/node/v<ver>/bin/<binary>` (newest first)
         push_subdirs(&mut out, &home.join(".nvm/versions/node"), "bin");
-        // fnm: `~/.fnm/node-versions/v<ver>/installation/bin/<binary>`
+        // fnm: both legacy `~/.fnm` and XDG `~/.local/share/fnm`
+        out.push(home.join(".fnm/aliases/default/bin"));
+        out.push(home.join(".local/share/fnm/aliases/default/bin"));
         push_subdirs(
             &mut out,
             &home.join(".fnm/node-versions"),
             "installation/bin",
         );
-        // mise: `~/.local/share/mise/installs/node/<ver>/bin/<binary>`
+        push_subdirs(
+            &mut out,
+            &home.join(".local/share/fnm/node-versions"),
+            "installation/bin",
+        );
+        // mise: shims + versioned node installs
+        out.push(home.join(".local/share/mise/shims"));
+        out.push(home.join(".mise/shims"));
         push_subdirs(
             &mut out,
             &home.join(".local/share/mise/installs/node"),
             "bin",
         );
-        // asdf: `~/.asdf/installs/nodejs/<ver>/bin/<binary>`
+        // asdf: shims + versioned nodejs installs
+        out.push(home.join(".asdf/shims"));
         push_subdirs(&mut out, &home.join(".asdf/installs/nodejs"), "bin");
-        // Volta + user-scoped npm prefixes
+        // Volta, Bun, npm-global, Cargo, Go, and user-scoped bins
         out.push(home.join(".volta/bin"));
+        out.push(home.join(".bun/bin"));
         out.push(home.join(".npm-global/bin"));
         out.push(home.join(".local/bin"));
+        out.push(home.join(".cargo/bin"));
+        out.push(home.join("go/bin"));
         out.push(home.join("bin"));
+        // Conda / Mamba environments
+        out.push(home.join("miniforge3/bin"));
+        out.push(home.join("mambaforge/bin"));
+        out.push(home.join("miniconda3/bin"));
+        out.push(home.join("anaconda3/bin"));
+        out.push(home.join(".conda/bin"));
     }
-    out.push(std::path::PathBuf::from("/usr/local/bin"));
+    out.push(std::path::PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+    out.push(std::path::PathBuf::from("/home/linuxbrew/.linuxbrew/sbin"));
     out.push(std::path::PathBuf::from("/opt/homebrew/bin"));
+    out.push(std::path::PathBuf::from("/opt/homebrew/sbin"));
+    out.push(std::path::PathBuf::from("/usr/local/bin"));
     out.push(std::path::PathBuf::from("/usr/bin"));
     out
 }
@@ -3670,12 +3696,14 @@ fn push_subdirs(out: &mut Vec<std::path::PathBuf>, root: &std::path::Path, leaf:
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
-    for entry in entries.flatten() {
-        let bin = entry.path().join(leaf);
-        if bin.is_dir() {
-            out.push(bin);
-        }
-    }
+    let mut dirs: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path().join(leaf))
+        .filter(|bin| bin.is_dir())
+        .collect();
+    // Deterministic descending order so newer semver dirs win ties.
+    dirs.sort_by(|a, b| b.cmp(a));
+    out.extend(dirs);
 }
 
 /// Spawn the `aoe __acp-runner` shim as a detached process. The
@@ -16740,5 +16768,37 @@ done
                 assert!(!alive, "timed-out stdio child pid {pid} must be killed");
             }
         }
+    }
+
+    #[test]
+    fn node_search_dirs_includes_linuxbrew_mise_fnm_bun_conda_and_sorted_nvm() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join(".nvm/versions/node/v18.20.0/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".nvm/versions/node/v22.11.0/bin")).unwrap();
+        std::fs::create_dir_all(
+            home.join(".local/share/fnm/node-versions/v20.0.0/installation/bin"),
+        )
+        .unwrap();
+
+        let dirs = node_search_dirs_for_home(Some(home));
+        let idx_v22 = dirs
+            .iter()
+            .position(|d| d == &home.join(".nvm/versions/node/v22.11.0/bin"))
+            .expect("nvm v22 present");
+        let idx_v18 = dirs
+            .iter()
+            .position(|d| d == &home.join(".nvm/versions/node/v18.20.0/bin"))
+            .expect("nvm v18 present");
+        assert!(idx_v22 < idx_v18, "newest nvm version must sort first");
+        assert!(
+            dirs.contains(&home.join(".local/share/fnm/node-versions/v20.0.0/installation/bin"))
+        );
+        assert!(dirs.contains(&home.join(".local/share/mise/shims")));
+        assert!(dirs.contains(&home.join(".bun/bin")));
+        assert!(dirs.contains(&home.join(".volta/bin")));
+        assert!(dirs.contains(&home.join("miniforge3/bin")));
+        assert!(dirs.contains(&home.join("miniconda3/bin")));
+        assert!(dirs.contains(&std::path::PathBuf::from("/home/linuxbrew/.linuxbrew/bin")));
     }
 }

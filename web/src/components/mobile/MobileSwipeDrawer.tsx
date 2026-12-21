@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bell, GitBranch, Home, MessageSquare, Pin, Plus, Search, Settings, Sparkles, X } from "lucide-react";
+import { shouldSuppressIosEdgeSwipe, useIosEdgeSwipeGuard } from "../../hooks/useIosEdgeSwipeGuard";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { isMobileViewportRootLocked } from "../../hooks/useMobileViewportLock";
 import { getAgentDisplayName, getAgentIconUrl } from "../../lib/agentIcons";
@@ -15,6 +16,8 @@ export interface MobileSwipeDrawerProps {
   /** Disable global swipe-to-open while desktop, settings, or another modal is open. */
   swipeEnabled: boolean;
   sessions: SessionResponse[];
+  /** Optional persisted manual workspace ordering from `/api/sessions`. */
+  workspaceOrdering?: readonly string[];
   activeSessionId: string | null;
   activeTab: MobileTab;
   hubUnreadCount: number;
@@ -32,7 +35,7 @@ export interface MobileSwipeDrawerProps {
 const MOBILE_BREAKPOINT = 768;
 const LEFT_ZONE_PX = 72;
 const LEFT_ZONE_ACTIVATE_DX = 12;
-const ANYWHERE_ACTIVATE_DX = 36;
+const ANYWHERE_ACTIVATE_DX = 32;
 const VERTICAL_CANCEL_PX = 16;
 const DRAWER_MAX_WIDTH = 320;
 const OPEN_SNAP_PROGRESS = 0.32;
@@ -41,14 +44,6 @@ const SNAP_VELOCITY_PX_MS = 0.45;
 
 const EMPTY_SESSION_LIST: SessionResponse[] = [];
 
-function drawerSessionRank(s: SessionResponse): number {
-  if (s.status === "Waiting") return 0;
-  if (s.status === "Running" || s.status === "Starting") return 1;
-  if (s.unread || (s.chat_unread ?? 0) > 0) return 2;
-  if (s.pinned_at != null || s.favorited) return 3;
-  return 4;
-}
-
 function repoBasename(path: string | null | undefined): string {
   if (!path) return "Workspace";
   const trimmed = path.replace(/\/+$/, "");
@@ -56,10 +51,41 @@ function repoBasename(path: string | null | undefined): string {
   return idx >= 0 ? trimmed.slice(idx + 1) || trimmed : trimmed;
 }
 
-function sessionTimeMs(s: SessionResponse): number {
-  const raw = s.last_accessed_at ?? s.idle_entered_at ?? s.created_at;
-  const ms = Date.parse(raw);
+function workspaceIdForSession(s: SessionResponse): string {
+  const repoPath = (s.main_repo_path || s.project_path).replace(/\/+$/, "");
+  return s.branch ? `${repoPath}::${s.branch}` : `${repoPath}::__session__::${s.id}`;
+}
+
+function createdAtMs(s: SessionResponse): number {
+  const ms = Date.parse(s.created_at);
   return Number.isFinite(ms) ? ms : 0;
+}
+
+interface SortableDrawerSession {
+  session: SessionResponse;
+  pinned: number;
+  workspaceRank: number;
+  createdAt: number;
+}
+
+/**
+ * Deterministic, fixed channel order for the mobile drawer:
+ * 1. Explicitly pinned / favorited sessions first
+ * 2. Persisted manual workspace ordering when available
+ * 3. Immutable creation time descending (newest first, matching TUI/desktop default)
+ * 4. Immutable session id ascending as final tie-breaker
+ *
+ * Intentionally ignores dynamic status (`Waiting`/`Running`/`Idle`),
+ * `unread`, `chat_unread`, `urgent`, `last_accessed_at`, and `idle_entered_at`
+ * so channels never jump around while agents work or when tapped.
+ */
+function compareDrawerSessions(a: SortableDrawerSession, b: SortableDrawerSession): number {
+  if (a.pinned !== b.pinned) return a.pinned - b.pinned;
+  if (a.workspaceRank !== b.workspaceRank) {
+    return a.workspaceRank < b.workspaceRank ? -1 : 1;
+  }
+  if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt;
+  return a.session.id.localeCompare(b.session.id);
 }
 
 function isSunk(s: SessionResponse): boolean {
@@ -71,7 +97,7 @@ function isSunk(s: SessionResponse): boolean {
  * (code blocks, tables, xterm, sliders, or explicit `data-no-swipe-drawer` guards).
  */
 function shouldBlockSwipeDrawer(target: EventTarget | null): boolean {
-  let el: HTMLElement | null = target instanceof HTMLElement ? target : null;
+  let el: Element | null = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
   while (el && el !== document.body && el !== document.documentElement) {
     if (el.hasAttribute("data-no-swipe-drawer")) return true;
     const tag = el.tagName;
@@ -108,6 +134,7 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
   onOpenChange,
   swipeEnabled,
   sessions,
+  workspaceOrdering,
   activeSessionId,
   activeTab,
   hubUnreadCount,
@@ -127,6 +154,7 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
   const onOpenChangeRef = useRef(onOpenChange);
   const [filter, setFilter] = useState("");
   const [showInactive, setShowInactive] = useState(false);
+  useIosEdgeSwipeGuard(swipeEnabled || open);
   const { keyboardOpen, keyboardHeight, iosPwaAccessoryOverlap } = useMobileKeyboard();
   const effectiveAccessoryOverlap =
     iosPwaAccessoryOverlap ?? (keyboardOpen && isIOS() && isStandalone() && keyboardHeight === 0);
@@ -173,7 +201,10 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
     let startY = 0;
     let startTime = 0;
     let lastDx = 0;
+    let maxAbsMove = 0;
     let startedInLeftZone = false;
+    let startedOnBackdrop = false;
+    let backdropTouchSuppressed = false;
     let drawerWidth = DRAWER_MAX_WIDTH;
 
     const clearInlineDragStyles = () => {
@@ -219,9 +250,13 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
         if (shouldBlockSwipeDrawer(e.target)) return;
         mode = "opening";
         startedInLeftZone = t.clientX <= LEFT_ZONE_PX;
+        startedOnBackdrop = false;
+        backdropTouchSuppressed = false;
       } else {
         mode = "closing";
         startedInLeftZone = false;
+        startedOnBackdrop = e.target === backdropRef.current;
+        backdropTouchSuppressed = startedOnBackdrop && (e.defaultPrevented || shouldSuppressIosEdgeSwipe(e));
       }
 
       drawerWidth = drawerRef.current?.offsetWidth || Math.min(DRAWER_MAX_WIDTH, Math.round(window.innerWidth * 0.84));
@@ -229,6 +264,7 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
       startY = t.clientY;
       startTime = performance.now();
       lastDx = 0;
+      maxAbsMove = 0;
       tracking = true;
       locked = false;
     };
@@ -248,6 +284,8 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
       const dy = t.clientY - startY;
       const absDx = Math.abs(dx);
       const absDy = Math.abs(dy);
+      if (absDx > maxAbsMove) maxAbsMove = absDx;
+      if (absDy > maxAbsMove) maxAbsMove = absDy;
 
       if (!locked) {
         if (absDy > VERTICAL_CANCEL_PX && absDy >= absDx) {
@@ -280,12 +318,13 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
         }
       }
 
+      if (e.cancelable) e.preventDefault();
       lastDx = dx;
       const progress = mode === "opening" ? dx / drawerWidth : 1 + dx / drawerWidth;
       applyProgress(progress);
     };
 
-    const onTouchEnd = () => {
+    const onTouchEnd = (e: TouchEvent) => {
       if (!tracking) return;
       const wasLocked = locked;
       const elapsed = Math.max(1, performance.now() - startTime);
@@ -293,7 +332,21 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
       tracking = false;
       locked = false;
 
-      if (!wasLocked) return;
+      if (!wasLocked) {
+        // When a tap lands on the far-right 24px strip of the backdrop, the iOS
+        // edge guard cancels `touchstart` (which suppresses the synthetic click);
+        // close the drawer cleanly on stationary touchend instead.
+        if (
+          e.type === "touchend" &&
+          startedOnBackdrop &&
+          backdropTouchSuppressed &&
+          maxAbsMove < 10 &&
+          openRef.current
+        ) {
+          onOpenChangeRef.current(false);
+        }
+        return;
+      }
 
       const progress = mode === "opening" ? lastDx / drawerWidth : 1 + lastDx / drawerWidth;
       const shouldOpen =
@@ -309,7 +362,7 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
     };
 
     window.addEventListener("touchstart", onTouchStart, { passive: true });
-    window.addEventListener("touchmove", onTouchMove, { passive: true });
+    window.addEventListener("touchmove", onTouchMove, { passive: false });
     window.addEventListener("touchend", onTouchEnd, { passive: true });
     window.addEventListener("touchcancel", onTouchEnd, { passive: true });
     return () => {
@@ -328,8 +381,12 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
       return { activeList: EMPTY_SESSION_LIST, inactiveList: EMPTY_SESSION_LIST };
     }
     const q = filter.trim().toLowerCase();
-    const active: { session: SessionResponse; rank: number; ts: number }[] = [];
-    const inactive: { session: SessionResponse; ts: number }[] = [];
+    const workspaceRankMap =
+      workspaceOrdering && workspaceOrdering.length > 0
+        ? new Map(workspaceOrdering.map((id, idx) => [id, idx] as const))
+        : null;
+    const active: SortableDrawerSession[] = [];
+    const inactive: SortableDrawerSession[] = [];
 
     for (const s of sessions) {
       if (isSunk(s)) continue;
@@ -338,21 +395,26 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
           `${s.title} ${repoBasename(s.main_repo_path || s.project_path)} ${s.branch ?? ""} ${s.tool}`.toLowerCase();
         if (!hay.includes(q)) continue;
       }
-      const ts = sessionTimeMs(s);
+      const entry: SortableDrawerSession = {
+        session: s,
+        pinned: s.pinned_at != null || s.favorited ? 0 : 1,
+        workspaceRank: workspaceRankMap ? (workspaceRankMap.get(workspaceIdForSession(s)) ?? Infinity) : Infinity,
+        createdAt: createdAtMs(s),
+      };
       if (s.status === "Stopped" || s.status === "Error") {
-        inactive.push({ session: s, ts });
+        inactive.push(entry);
       } else {
-        active.push({ session: s, rank: drawerSessionRank(s), ts });
+        active.push(entry);
       }
     }
 
-    active.sort((a, b) => a.rank - b.rank || b.ts - a.ts);
-    inactive.sort((a, b) => b.ts - a.ts);
+    active.sort(compareDrawerSessions);
+    inactive.sort(compareDrawerSessions);
     return {
       activeList: active.map((entry) => entry.session),
       inactiveList: inactive.map((entry) => entry.session),
     };
-  }, [open, sessions, filter]);
+  }, [open, sessions, filter, workspaceOrdering]);
 
   const handleClose = useCallback(() => onOpenChange(false), [onOpenChange]);
 
@@ -675,6 +737,7 @@ const DrawerSessionRow = memo(function DrawerSessionRow({
       type="button"
       onClick={() => onSelect(session.id)}
       data-testid="mobile-drawer-session-row"
+      data-session-id={session.id}
       className={`mobile-tap flex w-full min-h-[48px] items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition-colors active:scale-[0.99] cursor-pointer ${
         selected ? "bg-brand-600/15 ring-1 ring-brand-500/35" : "active:bg-surface-850"
       }`}

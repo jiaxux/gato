@@ -188,6 +188,8 @@ pub struct RemoteMachineConfig {
     pub remote_bin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_connected_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 /// Live connection & sync status of a configured remote machine surfaced to the UI.
@@ -196,7 +198,7 @@ pub struct RemoteMachineStatus {
     pub host: String,
     pub label: String,
     pub auto_connect: bool,
-    /// `"disconnected" | "connecting" | "connected" | "error"`
+    /// `"disconnected" | "connecting" | "connected" | "needs_login" | "error"`
     pub status: String,
     /// `"daemon" | "cli" | "none"`
     pub mode: String,
@@ -211,6 +213,26 @@ pub struct RemoteMachineStatus {
     pub last_synced_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub needs_login: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linger_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linger_warning: Option<String>,
+}
+
+/// Result of installing or upgrading the `gato` CLI binary on a remote machine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteGatoInstallResult {
+    pub host: String,
+    pub remote_bin: String,
+    pub platform: String,
+    pub version: String,
+    /// `"local_upload" | "remote_release" | "local_release_upload"`
+    pub source: String,
+    pub serve_restarted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<RemoteMachineStatus>,
 }
 
 /// Request payload for `POST /api/sessions` (Local, Worktree, Sandbox, Scratch,
@@ -1335,5 +1357,57 @@ mod tests {
         tl_live.saved_at_ms = None;
         let tv_live = serde_json::to_value(&tl_live).expect("serialize live SessionChatTimeline");
         assert!(tv_live.get("savedAtMs").is_none());
+    }
+
+    #[test]
+    fn remote_machine_config_and_status_are_backward_and_forward_compatible() {
+        let legacy_cfg_json = r#"{
+            "host": "gpu-box",
+            "label": "GPU Box",
+            "auto_connect": true
+        }"#;
+        let legacy_cfg: RemoteMachineConfig =
+            serde_json::from_str(legacy_cfg_json).expect("decode legacy RemoteMachineConfig");
+        assert_eq!(legacy_cfg.host, "gpu-box");
+        assert_eq!(legacy_cfg.via, None);
+        let serialized_legacy =
+            serde_json::to_value(&legacy_cfg).expect("serialize legacy RemoteMachineConfig");
+        assert!(serialized_legacy.get("via").is_none());
+
+        let with_via = RemoteMachineConfig {
+            via: Some("gcloud compute ssh gpu-box --".to_string()),
+            ..legacy_cfg
+        };
+        let serialized_via =
+            serde_json::to_value(&with_via).expect("serialize RemoteMachineConfig with via");
+        assert_eq!(serialized_via["via"], "gcloud compute ssh gpu-box --");
+        let roundtrip: RemoteMachineConfig =
+            serde_json::from_value(serialized_via).expect("roundtrip RemoteMachineConfig");
+        assert_eq!(roundtrip, with_via);
+
+        let legacy_status_json = r#"{
+            "host": "gpu-box",
+            "label": "GPU Box",
+            "auto_connect": true,
+            "status": "connected",
+            "mode": "daemon",
+            "session_count": 2
+        }"#;
+        let legacy_status: RemoteMachineStatus =
+            serde_json::from_str(legacy_status_json).expect("decode legacy RemoteMachineStatus");
+        assert!(!legacy_status.needs_login);
+        assert_eq!(legacy_status.linger_status, None);
+        assert_eq!(legacy_status.linger_warning, None);
+
+        let status_v = serde_json::to_value(&RemoteMachineStatus {
+            needs_login: true,
+            linger_status: Some("no".to_string()),
+            linger_warning: Some("enable linger".to_string()),
+            ..legacy_status
+        })
+        .expect("serialize RemoteMachineStatus");
+        assert_eq!(status_v["needs_login"], true);
+        assert_eq!(status_v["linger_status"], "no");
+        assert_eq!(status_v["linger_warning"], "enable linger");
     }
 }

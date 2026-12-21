@@ -104,7 +104,7 @@ export interface RemoteMachineStatus {
   host: string;
   label: string;
   auto_connect: boolean;
-  status: "disconnected" | "connecting" | "connected" | "error" | string;
+  status: "disconnected" | "connecting" | "connected" | "needs_login" | "error" | string;
   mode: "daemon" | "cli" | "none" | string;
   session_count: number;
   remote_hostname?: string | null;
@@ -112,6 +112,19 @@ export interface RemoteMachineStatus {
   last_connected_at?: string | null;
   last_synced_at?: string | null;
   error?: string | null;
+  needs_login?: boolean;
+  linger_status?: "yes" | "enabled" | "no" | "na" | "unknown" | string | null;
+  linger_warning?: string | null;
+}
+
+export interface RemoteGatoInstallResult {
+  host: string;
+  remote_bin: string;
+  platform: string;
+  version: string;
+  source: "local_upload" | "remote_release" | "local_release_upload" | string;
+  serve_restarted: boolean;
+  status?: RemoteMachineStatus | null;
 }
 
 export interface SessionsEnvelope {
@@ -699,6 +712,11 @@ export const gatoIpc = {
       autoConnect,
     }),
   syncRemoteMachines: () => invoke<RemoteMachineStatus[]>("sync_remote_machines"),
+  installRemoteMachineGato: (host: string, fromRelease = false) =>
+    invoke<RemoteGatoInstallResult>("install_remote_machine_gato", {
+      host,
+      fromRelease,
+    }),
 
   listSessions: (scope?: "live" | "trashed" | "all") =>
     invoke<SessionsEnvelope>("list_sessions", { scope }),

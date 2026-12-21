@@ -166,6 +166,7 @@ describe("useLiveTerminal lifecycle & regressions", () => {
       reading: false,
       isOwner: false,
       ownerKnown: false,
+      observing: false,
     });
   });
 

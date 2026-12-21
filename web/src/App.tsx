@@ -49,6 +49,7 @@ import type { CommandAction } from "./components/command-palette/types";
 import { usePluginCommands } from "./hooks/usePluginCommands";
 import { buildClientFontSettingsCommands, useSettingsCommands } from "./hooks/useSettingsCommands";
 import { useEdgeSwipe } from "./hooks/useEdgeSwipe";
+import { useIosEdgeSwipeGuard } from "./hooks/useIosEdgeSwipeGuard";
 import { useIsCoarsePointer } from "./hooks/useIsCoarsePointer";
 import { useMobileKeyboard } from "./hooks/useMobileKeyboard";
 import { useMobileViewportLock } from "./hooks/useMobileViewportLock";
@@ -215,6 +216,7 @@ const LEGACY_TOUR_SEEN_KEY = "aoe-tour-seen";
 
 export default function App() {
   useMobileViewportLock();
+  useIosEdgeSwipeGuard();
   // Apply the user-selected theme as CSS custom properties on the root
   // element. Runs once on mount + on settings-driven theme changes.
   // The pre-React /theme-bootstrap.js (referenced from index.html)
@@ -2787,6 +2789,7 @@ function AppContent({
             onOpenChange={setMobileDrawerOpen}
             swipeEnabled={mobileSwipeDrawerEnabled}
             sessions={sessions}
+            workspaceOrdering={workspaceOrdering}
             activeSessionId={activeSessionId}
             activeTab={mobileTab}
             hubUnreadCount={hubUnread.unreadCount}

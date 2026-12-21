@@ -24,23 +24,92 @@ const PATH_END_MARKER: &str = "__GATO_PATH_END__";
 const LOGIN_SHELL_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 const MAX_SHELL_STDOUT_BYTES: u64 = 64 * 1024;
 
+fn parse_node_semver_key(name: &str) -> (u64, u64, u64) {
+    let trimmed = name.trim_start_matches(['v', 'V']);
+    let mut parts = trimmed.split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|s| {
+            s.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|d| d.parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn newest_versioned_node_bin(versions_root: &Path, bin_subpath: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(versions_root).ok()?;
+    let mut best: Option<((u64, u64, u64), String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let bin_dir = entry.path().join(bin_subpath);
+        if !bin_dir.is_dir() {
+            continue;
+        }
+        let key = parse_node_semver_key(&name);
+        let replace = match &best {
+            None => true,
+            Some((best_key, best_name, _)) => {
+                (key, name.as_str()) > (*best_key, best_name.as_str())
+            }
+        };
+        if replace {
+            best = Some((key, name, bin_dir));
+        }
+    }
+    best.map(|(_, _, path)| path)
+}
+
 /// Standard user and package-manager binary directories checked in addition to
 /// the inherited process `PATH` and login shell `PATH`.
 pub fn default_extra_path_dirs(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs = Vec::with_capacity(16);
+    let mut dirs = Vec::with_capacity(32);
     if let Some(h) = home {
         dirs.push(h.join(".local/bin"));
         dirs.push(h.join(".cargo/bin"));
+        dirs.push(h.join("go/bin"));
         dirs.push(h.join(".bun/bin"));
         dirs.push(h.join(".volta/bin"));
-        dirs.push(h.join(".npm-global/bin"));
-        dirs.push(h.join(".asdf/shims"));
+        dirs.push(h.join(".local/share/mise/shims"));
         dirs.push(h.join(".mise/shims"));
+        dirs.push(h.join(".asdf/shims"));
+        dirs.push(h.join(".npm-global/bin"));
+        dirs.push(h.join(".fnm/aliases/default/bin"));
+        dirs.push(h.join(".local/share/fnm/aliases/default/bin"));
+        #[cfg(target_os = "macos")]
+        dirs.push(h.join("Library/Application Support/fnm/aliases/default/bin"));
+        if let Some(nvm_bin) = newest_versioned_node_bin(&h.join(".nvm/versions/node"), "bin") {
+            dirs.push(nvm_bin);
+        }
+        if let Some(fnm_bin) = newest_versioned_node_bin(
+            &h.join(".local/share/fnm/node-versions"),
+            "installation/bin",
+        )
+        .or_else(|| newest_versioned_node_bin(&h.join(".fnm/node-versions"), "installation/bin"))
+        {
+            dirs.push(fnm_bin);
+        }
+        dirs.push(h.join("miniforge3/bin"));
+        dirs.push(h.join("mambaforge/bin"));
+        dirs.push(h.join("miniconda3/bin"));
+        dirs.push(h.join("anaconda3/bin"));
+        dirs.push(h.join(".conda/bin"));
         dirs.push(h.join(".opencode/bin"));
         dirs.push(h.join(".gemini/antigravity-cli/bin"));
     }
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
     dirs.push(PathBuf::from("/opt/homebrew/sbin"));
+    dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+    dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/sbin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
     dirs.push(PathBuf::from("/usr/local/sbin"));
     #[cfg(target_os = "macos")]
@@ -49,7 +118,6 @@ pub fn default_extra_path_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     dirs.push(PathBuf::from("/run/current-system/sw/bin"));
     #[cfg(target_os = "linux")]
     {
-        dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
         dirs.push(PathBuf::from("/snap/bin"));
     }
     dirs.push(PathBuf::from("/usr/bin"));
@@ -569,5 +637,67 @@ mod tests {
             is_login_shell_probe_complete(),
             "background login shell probe should complete within timeout"
         );
+    }
+
+    #[test]
+    fn default_extra_path_dirs_covers_linuxbrew_mise_fnm_go_bun_volta_conda_and_newest_nvm() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+
+        // Populate multiple nvm versions including single-digit and double-digit majors
+        // plus an incomplete version directory lacking `bin/`.
+        std::fs::create_dir_all(home.join(".nvm/versions/node/v9.11.2/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".nvm/versions/node/v18.20.4/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".nvm/versions/node/v22.14.0/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".nvm/versions/node/v24.0.0")).unwrap();
+
+        // Populate multiple fnm node-versions as fallback alongside default aliases.
+        std::fs::create_dir_all(
+            home.join(".local/share/fnm/node-versions/v20.11.0/installation/bin"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            home.join(".local/share/fnm/node-versions/v22.12.0/installation/bin"),
+        )
+        .unwrap();
+
+        let dirs = default_extra_path_dirs(Some(home));
+
+        let expected = [
+            home.join(".local/bin"),
+            home.join(".cargo/bin"),
+            home.join("go/bin"),
+            home.join(".bun/bin"),
+            home.join(".volta/bin"),
+            home.join(".local/share/mise/shims"),
+            home.join(".mise/shims"),
+            home.join(".asdf/shims"),
+            home.join(".npm-global/bin"),
+            home.join(".fnm/aliases/default/bin"),
+            home.join(".local/share/fnm/aliases/default/bin"),
+            home.join(".nvm/versions/node/v22.14.0/bin"),
+            home.join(".local/share/fnm/node-versions/v22.12.0/installation/bin"),
+            home.join("miniforge3/bin"),
+            home.join("mambaforge/bin"),
+            home.join("miniconda3/bin"),
+            home.join("anaconda3/bin"),
+            home.join(".conda/bin"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/sbin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/opt/homebrew/sbin"),
+        ];
+        for dir in expected {
+            assert!(
+                dirs.contains(&dir),
+                "expected {} in default_extra_path_dirs: {dirs:?}",
+                dir.display()
+            );
+        }
+
+        // Older nvm versions must not beat the newest semver dir.
+        assert!(!dirs.contains(&home.join(".nvm/versions/node/v9.11.2/bin")));
+        assert!(!dirs.contains(&home.join(".nvm/versions/node/v18.20.4/bin")));
+        assert!(!dirs.contains(&home.join(".nvm/versions/node/v24.0.0/bin")));
     }
 }

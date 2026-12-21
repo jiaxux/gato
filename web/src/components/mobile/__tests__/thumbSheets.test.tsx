@@ -157,6 +157,324 @@ describe("Track 2: One-handed bottom-anchored sheets, drawer, hub & settings", (
       expect(screen.getByTestId("mobile-drawer-filter")).toBeTruthy();
       expect(screen.queryByTestId("mobile-drawer-new-session")).toBeNull();
     });
+
+    it("keeps active channels in a strictly fixed order when status, unread, chat_unread, urgent, or last_activity change", () => {
+      const baseSessions = [
+        makeSession({
+          id: "sess-oldest",
+          title: "Oldest channel",
+          status: "Idle",
+          created_at: "2026-04-01T10:00:00Z",
+          last_accessed_at: "2026-04-01T10:05:00Z",
+          idle_entered_at: "2026-04-01T10:05:00Z",
+          unread: false,
+          chat_unread: 0,
+        }),
+        makeSession({
+          id: "sess-middle",
+          title: "Middle channel",
+          status: "Running",
+          created_at: "2026-04-01T11:00:00Z",
+          last_accessed_at: "2026-04-01T11:05:00Z",
+          unread: false,
+          chat_unread: 0,
+        }),
+        makeSession({
+          id: "sess-newest",
+          title: "Newest channel",
+          status: "Idle",
+          created_at: "2026-04-01T12:00:00Z",
+          last_accessed_at: "2026-04-01T12:01:00Z",
+          unread: false,
+          chat_unread: 0,
+        }),
+      ];
+
+      const rowOrder = () =>
+        screen.getAllByTestId("mobile-drawer-session-row").map((el) => el.getAttribute("data-session-id"));
+
+      const { rerender } = render(
+        <MobileSwipeDrawer
+          open
+          onOpenChange={vi.fn()}
+          swipeEnabled
+          sessions={baseSessions}
+          activeSessionId="sess-middle"
+          activeTab="home"
+          hubUnreadCount={0}
+          activityBadgeCount={0}
+          onSelectSession={vi.fn()}
+          onSelectTab={vi.fn()}
+          onNewSession={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenSearch={vi.fn()}
+        />,
+      );
+
+      // Fixed newest-first creation order, unaffected by Middle being Running.
+      expect(rowOrder()).toEqual(["sess-newest", "sess-middle", "sess-oldest"]);
+
+      // Mutate Oldest -> Waiting + unread + chat_unread + urgent + freshest last_accessed_at,
+      // and flip Middle -> Idle and Newest -> Running: order MUST NOT move at all.
+      const mutatedSessions = [
+        {
+          ...baseSessions[0]!,
+          status: "Waiting" as const,
+          unread: true,
+          chat_unread: 4,
+          urgent: true,
+          last_accessed_at: "2026-04-01T15:00:00Z",
+          idle_entered_at: "2026-04-01T15:00:00Z",
+        },
+        {
+          ...baseSessions[1]!,
+          status: "Idle" as const,
+          unread: true,
+          last_accessed_at: "2026-04-01T14:00:00Z",
+        },
+        {
+          ...baseSessions[2]!,
+          status: "Running" as const,
+          unread: false,
+          chat_unread: 0,
+          last_accessed_at: "2026-04-01T12:01:00Z",
+        },
+      ];
+
+      rerender(
+        <MobileSwipeDrawer
+          open
+          onOpenChange={vi.fn()}
+          swipeEnabled
+          sessions={mutatedSessions}
+          activeSessionId="sess-oldest"
+          activeTab="home"
+          hubUnreadCount={0}
+          activityBadgeCount={0}
+          onSelectSession={vi.fn()}
+          onSelectTab={vi.fn()}
+          onNewSession={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenSearch={vi.fn()}
+        />,
+      );
+
+      expect(rowOrder()).toEqual(["sess-newest", "sess-middle", "sess-oldest"]);
+
+      // Transition Oldest -> Running and Newest -> Waiting: still exact same slots.
+      const secondMutation = [
+        { ...mutatedSessions[0]!, status: "Running" as const, unread: false, chat_unread: 0 },
+        { ...mutatedSessions[1]!, status: "Starting" as const, last_accessed_at: "2026-04-01T16:00:00Z" },
+        { ...mutatedSessions[2]!, status: "Waiting" as const, unread: true, chat_unread: 2 },
+      ];
+
+      rerender(
+        <MobileSwipeDrawer
+          open
+          onOpenChange={vi.fn()}
+          swipeEnabled
+          sessions={secondMutation}
+          activeSessionId="sess-newest"
+          activeTab="home"
+          hubUnreadCount={0}
+          activityBadgeCount={0}
+          onSelectSession={vi.fn()}
+          onSelectTab={vi.fn()}
+          onNewSession={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenSearch={vi.fn()}
+        />,
+      );
+
+      expect(rowOrder()).toEqual(["sess-newest", "sess-middle", "sess-oldest"]);
+    });
+
+    it("respects explicit pinned and workspaceOrdering without reshuffling on activity or stopped last_accessed_at", () => {
+      const sessions = [
+        makeSession({
+          id: "sess-a",
+          title: "Alpha",
+          branch: "feat/a",
+          status: "Idle",
+          created_at: "2026-04-01T10:00:00Z",
+          last_accessed_at: "2026-04-01T10:00:00Z",
+        }),
+        makeSession({
+          id: "sess-b",
+          title: "Beta",
+          branch: "feat/b",
+          status: "Waiting",
+          unread: true,
+          chat_unread: 3,
+          created_at: "2026-04-01T12:00:00Z",
+          last_accessed_at: "2026-04-01T15:00:00Z",
+        }),
+        makeSession({
+          id: "sess-pinned",
+          title: "Pinned",
+          branch: "feat/pin",
+          status: "Idle",
+          pinned_at: "2026-04-01T09:00:00Z",
+          created_at: "2026-04-01T09:00:00Z",
+          last_accessed_at: "2026-04-01T09:00:00Z",
+        }),
+        makeSession({
+          id: "sess-stop-old",
+          title: "Stopped old",
+          branch: "feat/stop-old",
+          status: "Stopped",
+          created_at: "2026-04-01T08:00:00Z",
+          last_accessed_at: "2026-04-01T16:00:00Z",
+        }),
+        makeSession({
+          id: "sess-stop-new",
+          title: "Stopped new",
+          branch: "feat/stop-new",
+          status: "Error",
+          created_at: "2026-04-01T11:00:00Z",
+          last_accessed_at: "2026-04-01T11:00:00Z",
+        }),
+      ];
+
+      render(
+        <MobileSwipeDrawer
+          open
+          onOpenChange={vi.fn()}
+          swipeEnabled
+          sessions={sessions}
+          workspaceOrdering={["/home/dev/repo::feat/a", "/home/dev/repo::feat/b"]}
+          activeSessionId="sess-a"
+          activeTab="home"
+          hubUnreadCount={0}
+          activityBadgeCount={0}
+          onSelectSession={vi.fn()}
+          onSelectTab={vi.fn()}
+          onNewSession={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenSearch={vi.fn()}
+        />,
+      );
+
+      // Pinned stays first; manual workspaceOrdering keeps Alpha ahead of Waiting+unread Beta.
+      expect(
+        screen.getAllByTestId("mobile-drawer-session-row").map((el) => el.getAttribute("data-session-id")),
+      ).toEqual(["sess-pinned", "sess-a", "sess-b"]);
+
+      // Expand Stopped & Errors: newest-created stays ahead of older-created with newer last_accessed_at.
+      fireEvent.click(screen.getByText(/Stopped & Errors/));
+      expect(
+        screen.getAllByTestId("mobile-drawer-session-row").map((el) => el.getAttribute("data-session-id")),
+      ).toEqual(["sess-stop-new", "sess-stop-old", "sess-pinned", "sess-a", "sess-b"]);
+    });
+
+    it("suppresses iOS left-edge navigation on non-interactive touchstart while keeping interactive controls and body right-swipe working", () => {
+      const origWidth = window.innerWidth;
+      Object.defineProperty(window, "innerWidth", { value: 390, configurable: true, writable: true });
+
+      try {
+        const onOpenChange = vi.fn();
+        render(
+          <MobileSwipeDrawer
+            open={false}
+            onOpenChange={onOpenChange}
+            swipeEnabled
+            sessions={[makeSession()]}
+            activeSessionId="sess-1"
+            activeTab="home"
+            hubUnreadCount={0}
+            activityBadgeCount={0}
+            onSelectSession={vi.fn()}
+            onSelectTab={vi.fn()}
+            onNewSession={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onOpenSearch={vi.fn()}
+          />,
+        );
+
+        const surface = document.createElement("div");
+        const button = document.createElement("button");
+        const input = document.createElement("input");
+        const textarea = document.createElement("textarea");
+        document.body.append(surface, button, input, textarea);
+
+        const sendTouchStart = (target: EventTarget, clientX: number) => {
+          const ev = new Event("touchstart", { bubbles: true, cancelable: true }) as Event & {
+            touches: Array<{ clientX: number; clientY: number }>;
+          };
+          ev.touches = [{ clientX, clientY: 300 }];
+          target.dispatchEvent(ev);
+          return ev;
+        };
+
+        // Left edge on non-interactive surface -> prevented (cancels iOS native swipe-back)
+        expect(sendTouchStart(surface, 12).defaultPrevented).toBe(true);
+        // Away from left edge -> NOT prevented
+        expect(sendTouchStart(surface, 48).defaultPrevented).toBe(false);
+        // Interactive elements at left edge -> NOT prevented so taps & focus stay intact
+        expect(sendTouchStart(button, 12).defaultPrevented).toBe(false);
+        expect(sendTouchStart(input, 12).defaultPrevented).toBe(false);
+        expect(sendTouchStart(textarea, 12).defaultPrevented).toBe(false);
+
+        // Clean right-swipe from body (well away from the 24px bezel) opens the drawer
+        const startEv = new Event("touchstart", { bubbles: true, cancelable: true }) as Event & {
+          touches: Array<{ clientX: number; clientY: number }>;
+        };
+        startEv.touches = [{ clientX: 80, clientY: 320 }];
+        surface.dispatchEvent(startEv);
+
+        const moveEv = new Event("touchmove", { bubbles: true, cancelable: true }) as Event & {
+          touches: Array<{ clientX: number; clientY: number }>;
+        };
+        moveEv.touches = [{ clientX: 220, clientY: 324 }];
+        surface.dispatchEvent(moveEv);
+        expect(moveEv.defaultPrevented).toBe(true);
+
+        const endEv = new Event("touchend", { bubbles: true, cancelable: true }) as Event & {
+          touches: Array<{ clientX: number; clientY: number }>;
+        };
+        endEv.touches = [];
+        surface.dispatchEvent(endEv);
+        expect(onOpenChange).toHaveBeenCalledWith(true);
+
+        // When open, a stationary tap on the far-right 24px backdrop strip still closes the drawer
+        // even though the iOS edge guard prevents touchstart to cancel native forward-swipe.
+        cleanup();
+        const onClose = vi.fn();
+        render(
+          <MobileSwipeDrawer
+            open
+            onOpenChange={onClose}
+            swipeEnabled
+            sessions={[makeSession()]}
+            activeSessionId="sess-1"
+            activeTab="home"
+            hubUnreadCount={0}
+            activityBadgeCount={0}
+            onSelectSession={vi.fn()}
+            onSelectTab={vi.fn()}
+            onNewSession={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onOpenSearch={vi.fn()}
+          />,
+        );
+        const backdrop = screen.getByTestId("mobile-swipe-drawer-backdrop");
+        const edgeBackdropStart = sendTouchStart(backdrop, 380);
+        expect(edgeBackdropStart.defaultPrevented).toBe(true);
+        const edgeBackdropEnd = new Event("touchend", { bubbles: true, cancelable: true }) as Event & {
+          touches: Array<{ clientX: number; clientY: number }>;
+        };
+        edgeBackdropEnd.touches = [];
+        backdrop.dispatchEvent(edgeBackdropEnd);
+        expect(onClose).toHaveBeenCalledWith(false);
+
+        surface.remove();
+        button.remove();
+        input.remove();
+        textarea.remove();
+      } finally {
+        Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true, writable: true });
+      }
+    });
   });
 
   describe("CommandPalette mobile bottom-anchored sheet", () => {

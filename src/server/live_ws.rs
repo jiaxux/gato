@@ -11,7 +11,7 @@
 //! Protocol (one WS per viewer, route `/sessions/{id}/live-ws`):
 //!
 //! Server -> client, JSON text frames:
-//!   `{"type":"frame","content":"<ANSI text>","rows":..,"history":..,
+//!   `{"type":"frame","content":"<ANSI text>","cols":..,"rows":..,"history":..,
 //!     "cursor":{"x":..,"y":..}|null,
 //!     "altScreen":bool,"mouse":bool,"mouseSgr":bool}`
 //!   `content` is verbatim `capture-pane -e` output for the requested
@@ -21,12 +21,15 @@
 //!   `#{mouse_sgr_flag}`: when the pane is a full-screen mouse app the
 //!   client forwards the wheel to it (as input bytes) instead of widening
 //!   the capture window, since the alternate screen has no scrollback.
-//!   `{"type":"size_owner","is_owner":bool}`: whether this client holds
-//!     the session's size-owner lock. Only the owner resizes the shared
-//!     tmux window and may type; a non-owner renders best-effort at the
+//!   `{"type":"size_owner","is_owner":bool,"observing":bool}`: whether this
+//!     client holds the session's size-owner lock or is in non-resizing
+//!     observer mode. Only the owner resizes the shared tmux window; an
+//!     observer renders best-effort without claiming `@aoe_size_owner` or
+//!     resizing the pane while still being allowed to type (when not
+//!     `--read-only`). A non-observing non-owner renders best-effort at the
 //!     owner's grid and shows a "take over" affordance. A visible
-//!     non-owner at fast cadence auto-reclaims the lock (claim, never
-//!     steal) once the holder releases it, so ownership returns without
+//!     non-observing non-owner at fast cadence auto-reclaims the lock (claim,
+//!     never steal) once the holder releases it, so ownership returns without
 //!     another "take over" tap.
 //!   `{"type":"clipboard","text":"..."}`: an OSC 52 clipboard write emitted
 //!     by the pane. The browser resolves it against the user gesture that
@@ -35,7 +38,11 @@
 //! Client -> server:
 //!   Binary frames: raw bytes for the pane (keystrokes, escape
 //!     sequences, bracketed paste). Dropped in read-only mode and for a
-//!     non-owner client.
+//!     non-owner non-observer client.
+//!   `{"type":"observe","observe":bool}`: toggle non-resizing observer mode.
+//!     While true (or when connected with `?observe=1`), this viewer never
+//!     claims/steals `@aoe_size_owner` and never resizes the tmux window;
+//!     transitioning `false -> true` releases `@aoe_size_owner` if held.
 //!   `{"type":"resize","cols":..,"rows":..}`: claim the size-owner lock
 //!     and, if won, resize the (detached) tmux window to the client's
 //!     grid. The lock lives in tmux user options so the web desktop view
@@ -184,6 +191,11 @@ enum LiveControlMessage {
         #[serde(default)]
         deflate: bool,
     },
+    /// Toggle non-resizing observer mode: while `observe` is true, this
+    /// connection never claims/steals `@aoe_size_owner` and never resizes the
+    /// shared pane, while still allowing interactive input when not read-only.
+    #[serde(rename = "observe")]
+    Observe { observe: bool },
 }
 
 /// Shared per-connection knobs the recv loop writes and the capture
@@ -197,18 +209,105 @@ struct LiveSettings {
     screen_rows: AtomicU64,
     screen_cols: AtomicU64,
     /// True while this connection holds the cross-process size-owner lock.
-    /// Only the owner resizes the tmux window and accepts input; the capture
-    /// loop flips this false when the lock is lost to another client.
+    /// Only the owner resizes the tmux window; the capture loop flips this
+    /// false when the lock is lost to another client.
     is_owner: AtomicBool,
+    /// True while this connection is in non-resizing observer mode.
+    /// Observers never claim/steal `@aoe_size_owner` and never call
+    /// `resize_window`, protecting desktop/TUI PTYs from narrow viewports.
+    observe: AtomicBool,
+    /// Tracks whether this connection ever attempted to claim or steal
+    /// `@aoe_size_owner`, so a pure observer never touches the lock on close.
+    has_claimed: AtomicBool,
     /// Client advertised `caps.deflate`: frames go out as the compressed
     /// binary stream instead of JSON text. Set-once (a client never revokes).
     deflate: AtomicBool,
 }
 
+/// Whether binary terminal input is permitted for this connection.
+/// Observers may still type/approve without shrinking another device's PTY.
+fn input_allowed(read_only: bool, is_owner: bool, observe: bool) -> bool {
+    !read_only && (is_owner || observe)
+}
+
+/// Whether this connection may claim/steal `@aoe_size_owner` or call
+/// `resize_window` (covers `Resize`, `ClaimIfVacant`, `Claim`, auto-reclaim,
+/// and drift re-assert).
+fn sizing_allowed(observe: bool) -> bool {
+    !observe
+}
+
+fn can_accept_input(settings: &LiveSettings, read_only: bool) -> bool {
+    input_allowed(
+        read_only,
+        settings.is_owner.load(Ordering::Relaxed),
+        settings.observe.load(Ordering::Relaxed),
+    )
+}
+
+fn should_auto_reclaim(settings: &LiveSettings, elapsed_since_reclaim: Duration) -> bool {
+    sizing_allowed(settings.observe.load(Ordering::Relaxed))
+        && !settings.is_owner.load(Ordering::Relaxed)
+        && settings.fast.load(Ordering::Relaxed)
+        && elapsed_since_reclaim >= SIZE_OWNER_HEARTBEAT
+}
+
+fn should_drift_reassert(settings: &LiveSettings) -> bool {
+    sizing_allowed(settings.observe.load(Ordering::Relaxed))
+        && settings.is_owner.load(Ordering::Relaxed)
+}
+
+/// Deserialize a query boolean that accepts `1`/`0`, `true`/`false`,
+/// `yes`/`no`, `on`/`off` (in addition to native JSON booleans/integers).
+fn deserialize_bool_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoolFlagVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BoolFlagVisitor {
+        type Value = bool;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a boolean or 0/1 flag")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<bool, E> {
+            Ok(v)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<bool, E> {
+            Ok(v != 0)
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<bool, E> {
+            Ok(v != 0)
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<bool, E>
+        where
+            E: serde::de::Error,
+        {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Ok(true),
+                "" | "0" | "false" | "no" | "off" => Ok(false),
+                other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
+            }
+        }
+    }
+
+    deserializer.deserialize_any(BoolFlagVisitor)
+}
+
 /// JSON control frame telling the client whether it currently owns the
-/// session's size (and may resize/type) or is a read-only viewer.
-fn size_owner_json(is_owner: bool) -> String {
-    serde_json::json!({ "type": "size_owner", "is_owner": is_owner }).to_string()
+/// session's size (and may resize/type) or is observing without resizing.
+fn size_owner_json(is_owner: bool, observing: bool) -> String {
+    serde_json::json!({
+        "type": "size_owner",
+        "is_owner": is_owner,
+        "observing": observing,
+    })
+    .to_string()
 }
 
 fn clipboard_json(text: &str) -> String {
@@ -297,12 +396,21 @@ enum CaptureOutcome {
 
 static LIVE_CLIENT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Query parameters for the agent pane live WS (`/sessions/{id}/live-ws`).
+/// Pass `?observe=1` (or `?observe=true`) to start in non-resizing observer mode.
+#[derive(Deserialize, Default)]
+pub struct LiveObserveQuery {
+    #[serde(default, deserialize_with = "deserialize_bool_flag")]
+    pub observe: bool,
+}
+
 pub async fn live_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(q): Query<LiveObserveQuery>,
 ) -> impl IntoResponse {
-    debug!(target: "terminal.ws", session = %id, kind = "live", "ws route entered");
+    debug!(target: "terminal.ws", session = %id, kind = "live", observe = q.observe, "ws route entered");
     if let Some(resp) = super::api::cityhall_block(&state) {
         return resp;
     }
@@ -315,11 +423,14 @@ pub async fn live_terminal_ws(
 
     let read_only = state.read_only;
     let shutdown = state.shutdown.clone();
+    let initial_observe = q.observe;
 
     match tmux_name {
         Some(tmux_name) => ws
             .protocols(["aoe-auth"])
-            .on_upgrade(move |socket| handle_live_ws(socket, tmux_name, read_only, shutdown))
+            .on_upgrade(move |socket| {
+                handle_live_ws(socket, tmux_name, read_only, initial_observe, shutdown)
+            })
             .into_response(),
         None => {
             warn!(target: "terminal.ws", session = %id, kind = "live", "session not found, returning 404");
@@ -337,19 +448,30 @@ pub struct TerminalIndexQuery {
     pub index: u32,
 }
 
+/// Query parameters for paired host/container live WS routes. Keeps
+/// [`TerminalIndexQuery`] untouched for non-WS routes such as `ensure`.
+#[derive(Deserialize, Default)]
+pub struct LiveTerminalQuery {
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default, deserialize_with = "deserialize_bool_flag")]
+    pub observe: bool,
+}
+
 /// Live view for the paired host shell (TerminalSession). Mirrors the
 /// paired PTY route's pane revival so a dead shell heals on reconnect.
 pub async fn live_paired_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Query(q): Query<TerminalIndexQuery>,
+    Query(q): Query<LiveTerminalQuery>,
 ) -> impl IntoResponse {
     live_shell_ws(
         ws,
         state,
         id,
         q.index,
+        q.observe,
         "paired-live",
         |state, id, inst, index| {
             Box::pin(super::pane::respawn_paired_if_dead(state, id, inst, index))
@@ -363,13 +485,14 @@ pub async fn live_container_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Query(q): Query<TerminalIndexQuery>,
+    Query(q): Query<LiveTerminalQuery>,
 ) -> impl IntoResponse {
     live_shell_ws(
         ws,
         state,
         id,
         q.index,
+        q.observe,
         "container-live",
         |state, id, inst, index| {
             Box::pin(super::pane::respawn_container_if_dead(
@@ -394,10 +517,11 @@ async fn live_shell_ws(
     state: Arc<AppState>,
     id: String,
     index: u32,
+    initial_observe: bool,
     kind: &'static str,
     respawn: RespawnFn,
 ) -> axum::response::Response {
-    debug!(target: "terminal.ws", session = %id, kind = %kind, index, "ws route entered");
+    debug!(target: "terminal.ws", session = %id, kind = %kind, index, observe = initial_observe, "ws route entered");
     // CityHall mode has no terminal surface; refuse the PTY relay outright so
     // the lockdown holds against a direct WS connection, not just a hidden UI.
     if let Some(resp) = super::api::cityhall_block(&state) {
@@ -435,7 +559,9 @@ async fn live_shell_ws(
     let read_only = state.read_only;
     let shutdown = state.shutdown.clone();
     ws.protocols(["aoe-auth"])
-        .on_upgrade(move |socket| handle_live_ws(socket, tmux_name, read_only, shutdown))
+        .on_upgrade(move |socket| {
+            handle_live_ws(socket, tmux_name, read_only, initial_observe, shutdown)
+        })
         .into_response()
 }
 
@@ -443,6 +569,7 @@ async fn handle_live_ws(
     mut socket: WebSocket,
     tmux_name: String,
     read_only: bool,
+    initial_observe: bool,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     match wait_for_tmux_ready(&tmux_name).await {
@@ -465,6 +592,8 @@ async fn handle_live_ws(
         screen_rows: AtomicU64::new(0),
         screen_cols: AtomicU64::new(0),
         is_owner: AtomicBool::new(false),
+        observe: AtomicBool::new(initial_observe),
+        has_claimed: AtomicBool::new(false),
         deflate: AtomicBool::new(false),
     });
     // Identifies this connection in the cross-process size-owner lock (shared
@@ -561,6 +690,7 @@ async fn handle_live_ws(
                     // notice promptly if another client took over (then we
                     // demote ourselves to a read-only viewer).
                     if capture_settings.is_owner.load(Ordering::Relaxed)
+                        && sizing_allowed(capture_settings.observe.load(Ordering::Relaxed))
                         && last_heartbeat.elapsed() >= SIZE_OWNER_HEARTBEAT
                     {
                         last_heartbeat = std::time::Instant::now();
@@ -573,35 +703,40 @@ async fn handle_live_ws(
                         .unwrap_or(false);
                         if !still_owner {
                             capture_settings.is_owner.store(false, Ordering::Relaxed);
+                            let observing = capture_settings.observe.load(Ordering::Relaxed);
                             let _ = capture_tx
-                                .send(Message::Text(size_owner_json(false).into()))
+                                .send(Message::Text(size_owner_json(false, observing).into()))
                                 .await;
                         }
                     }
-                    // Auto-reclaim: a non-owner viewer re-CLAIMS (never
-                    // steals) the lock once it goes vacant or stale, so when
-                    // the current holder lets go (the TUI exits live mode,
+                    // Auto-reclaim: a non-observing, non-owner viewer re-CLAIMS
+                    // (never steals) the lock once it goes vacant or stale, so
+                    // when the current holder lets go (the TUI exits live mode,
                     // another web viewer disconnects) this client resumes
                     // ownership and its grid without the user re-tapping
                     // "take over". Gated to the fast cadence, i.e. a visible
-                    // client at the live edge: a backgrounded PWA or a
-                    // scrolled-up reader must not grab sizing the moment a
-                    // desktop user releases it. While a live holder
-                    // heartbeats, the claim fails cheaply; the throttle keeps
-                    // that probe to one per heartbeat interval.
-                    else if !capture_settings.is_owner.load(Ordering::Relaxed)
-                        && capture_settings.fast.load(Ordering::Relaxed)
-                        && last_reclaim.elapsed() >= SIZE_OWNER_HEARTBEAT
-                    {
+                    // client at the live edge, and strictly disabled while
+                    // `observe == true`.
+                    else if should_auto_reclaim(&capture_settings, last_reclaim.elapsed()) {
                         let cols = capture_settings.screen_cols.load(Ordering::Relaxed) as u16;
                         let rows = capture_settings.screen_rows.load(Ordering::Relaxed) as u16;
                         if cols > 0 && rows > 0 {
                             last_reclaim = std::time::Instant::now();
                             let name = capture_tmux.clone();
                             let who = capture_owner.clone();
+                            let settings_bg = Arc::clone(&capture_settings);
                             let claimed = tokio::task::spawn_blocking(move || {
+                                if !sizing_allowed(settings_bg.observe.load(Ordering::Acquire)) {
+                                    return false;
+                                }
+                                settings_bg.has_claimed.store(true, Ordering::Relaxed);
                                 let session = crate::tmux::Session::from_name(&name);
                                 if session.claim_size_owner(&who, SIZE_OWNER_TTL) {
+                                    if !sizing_allowed(settings_bg.observe.load(Ordering::Acquire))
+                                    {
+                                        session.release_size_owner(&who);
+                                        return false;
+                                    }
                                     session.resize_window(cols, rows);
                                     true
                                 } else {
@@ -611,22 +746,32 @@ async fn handle_live_ws(
                             .await
                             .unwrap_or(false);
                             if claimed {
-                                capture_settings.is_owner.store(true, Ordering::Relaxed);
-                                last_heartbeat = std::time::Instant::now();
-                                let _ = capture_tx
-                                    .send(Message::Text(size_owner_json(true).into()))
+                                if sizing_allowed(capture_settings.observe.load(Ordering::Acquire))
+                                {
+                                    capture_settings.is_owner.store(true, Ordering::Relaxed);
+                                    last_heartbeat = std::time::Instant::now();
+                                    let _ = capture_tx
+                                        .send(Message::Text(size_owner_json(true, false).into()))
+                                        .await;
+                                } else {
+                                    let name = capture_tmux.clone();
+                                    let who = capture_owner.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        crate::tmux::Session::from_name(&name)
+                                            .release_size_owner(&who);
+                                    })
                                     .await;
+                                }
                             }
                         }
                     }
-                    // Only the owner drives the window size. Another writer
-                    // (most commonly the TUI's preview sync) can resize the
+                    // Only the non-observing owner drives the window size. Another
+                    // writer (most commonly the TUI's preview sync) can resize the
                     // window out from under this viewer; the owner's capture
                     // lines then exceed its grid and render clipped, so the
-                    // owner re-asserts. Non-owners render best-effort instead
-                    // (the client hard-wraps drifted frames). Rate-limited as
-                    // a guard against an unknown third writer.
-                    if capture_settings.is_owner.load(Ordering::Relaxed) {
+                    // owner re-asserts. Non-owners and observers render best-effort
+                    // instead (the client hard-wraps drifted frames).
+                    if should_drift_reassert(&capture_settings) {
                         if let Some(c) = cursor.as_ref() {
                             let want_cols =
                                 capture_settings.screen_cols.load(Ordering::Relaxed) as u16;
@@ -672,16 +817,27 @@ async fn handle_live_ws(
                                 // stomp it; instead demote on the spot.
                                 let name = capture_tmux.clone();
                                 let who = capture_owner.clone();
+                                let settings_bg = Arc::clone(&capture_settings);
                                 let still_owner = tokio::task::spawn_blocking(move || {
-                                    crate::tmux::Session::from_name(&name)
-                                        .resize_window_if_owner(&who, want_cols, want_rows)
+                                    if !sizing_allowed(settings_bg.observe.load(Ordering::Acquire))
+                                    {
+                                        return None;
+                                    }
+                                    Some(
+                                        crate::tmux::Session::from_name(&name)
+                                            .resize_window_if_owner(&who, want_cols, want_rows),
+                                    )
                                 })
                                 .await
-                                .unwrap_or(false);
-                                if !still_owner {
+                                .unwrap_or(Some(false));
+                                if still_owner == Some(false)
+                                    && sizing_allowed(
+                                        capture_settings.observe.load(Ordering::Acquire),
+                                    )
+                                {
                                     capture_settings.is_owner.store(false, Ordering::Relaxed);
                                     let _ = capture_tx
-                                        .send(Message::Text(size_owner_json(false).into()))
+                                        .send(Message::Text(size_owner_json(false, false).into()))
                                         .await;
                                 }
                             }
@@ -822,18 +978,25 @@ async fn handle_live_ws(
         }
     });
 
+    // Acknowledge observer mode immediately for `?observe=1` connections so
+    // clients can unlock interactive input without claiming `@aoe_size_owner`.
+    if initial_observe {
+        let _ = out_tx
+            .send(Message::Text(size_owner_json(false, true).into()))
+            .await;
+    }
+
     // Recv loop: input bytes + control messages, until close/shutdown.
     loop {
         tokio::select! {
             msg = ws_receiver.next() => {
                 match msg {
                     Some(Ok(Message::Binary(data))) => {
-                        // Only the size owner may type; a non-owner is a
-                        // read-only viewer until it explicitly takes over.
-                        if read_only
-                            || data.is_empty()
-                            || !settings.is_owner.load(Ordering::Relaxed)
-                        {
+                        // Allow interactive input for the size owner AND for
+                        // non-resizing observers (unless `--read-only`), so
+                        // mobile observers can still type/approve without
+                        // shrinking desktop/TUI PTYs.
+                        if data.is_empty() || !can_accept_input(&settings, read_only) {
                             continue;
                         }
                         let send_nudge = Arc::clone(&nudge);
@@ -873,10 +1036,19 @@ async fn handle_live_ws(
                                 if settings.window_lines.load(Ordering::Relaxed) < floor {
                                     settings.window_lines.store(floor, Ordering::Relaxed);
                                 }
+                                if !sizing_allowed(settings.observe.load(Ordering::Relaxed)) {
+                                    settings.is_owner.store(false, Ordering::Relaxed);
+                                    let _ = out_tx
+                                        .send(Message::Text(size_owner_json(false, true).into()))
+                                        .await;
+                                    nudge.notify_one();
+                                    continue;
+                                }
                                 // Claim the cross-process size-owner lock; only
                                 // the owner resizes the shared window. A
                                 // non-owner keeps rendering best-effort at the
                                 // owner's grid and shows a "take over" banner.
+                                settings.has_claimed.store(true, Ordering::Relaxed);
                                 let name = tmux_name.clone();
                                 let who = owner_id.clone();
                                 let owned = tokio::task::spawn_blocking(move || {
@@ -892,7 +1064,7 @@ async fn handle_live_ws(
                                 .unwrap_or(false);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
                                 let _ = out_tx
-                                    .send(Message::Text(size_owner_json(owned).into()))
+                                    .send(Message::Text(size_owner_json(owned, false).into()))
                                     .await;
                                 nudge.notify_one();
                             }
@@ -910,6 +1082,14 @@ async fn handle_live_ws(
                                 }
                             }
                             LiveControlMessage::ClaimIfVacant => {
+                                if !sizing_allowed(settings.observe.load(Ordering::Relaxed)) {
+                                    settings.is_owner.store(false, Ordering::Relaxed);
+                                    let _ = out_tx
+                                        .send(Message::Text(size_owner_json(false, true).into()))
+                                        .await;
+                                    nudge.notify_one();
+                                    continue;
+                                }
                                 // A keyboard-open mobile pane intentionally
                                 // postpones its first resize so it never sends
                                 // keyboard-shrunk rows to tmux. It still needs
@@ -917,6 +1097,7 @@ async fn handle_live_ws(
                                 // bound input buffer can flush. Claim only an
                                 // unheld or stale lock; unlike `claim`, this
                                 // never takes control from another viewer.
+                                settings.has_claimed.store(true, Ordering::Relaxed);
                                 let name = tmux_name.clone();
                                 let who = owner_id.clone();
                                 let owned = tokio::task::spawn_blocking(move || {
@@ -927,14 +1108,23 @@ async fn handle_live_ws(
                                 .unwrap_or(false);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
                                 let _ = out_tx
-                                    .send(Message::Text(size_owner_json(owned).into()))
+                                    .send(Message::Text(size_owner_json(owned, false).into()))
                                     .await;
                                 nudge.notify_one();
                             }
                             LiveControlMessage::Claim => {
+                                if !sizing_allowed(settings.observe.load(Ordering::Relaxed)) {
+                                    settings.is_owner.store(false, Ordering::Relaxed);
+                                    let _ = out_tx
+                                        .send(Message::Text(size_owner_json(false, true).into()))
+                                        .await;
+                                    nudge.notify_one();
+                                    continue;
+                                }
                                 // Explicit take-over: steal the lock even from
                                 // a live holder, then size the window to our
                                 // grid so this client renders correctly.
+                                settings.has_claimed.store(true, Ordering::Relaxed);
                                 let name = tmux_name.clone();
                                 let who = owner_id.clone();
                                 let cols = settings.screen_cols.load(Ordering::Relaxed) as u16;
@@ -954,7 +1144,7 @@ async fn handle_live_ws(
                                 .unwrap_or(false);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
                                 let _ = out_tx
-                                    .send(Message::Text(size_owner_json(owned).into()))
+                                    .send(Message::Text(size_owner_json(owned, false).into()))
                                     .await;
                                 nudge.notify_one();
                             }
@@ -965,6 +1155,33 @@ async fn handle_live_ws(
                                 if deflate {
                                     settings.deflate.store(true, Ordering::Relaxed);
                                 }
+                            }
+                            LiveControlMessage::Observe { observe } => {
+                                let prev_observe = settings.observe.swap(observe, Ordering::AcqRel);
+                                if observe {
+                                    let was_owner = settings.is_owner.swap(false, Ordering::AcqRel);
+                                    if was_owner
+                                        || (!prev_observe
+                                            && settings.has_claimed.load(Ordering::Relaxed))
+                                    {
+                                        let name = tmux_name.clone();
+                                        let who = owner_id.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            crate::tmux::Session::from_name(&name)
+                                                .release_size_owner(&who);
+                                        })
+                                        .await;
+                                    }
+                                    let _ = out_tx
+                                        .send(Message::Text(size_owner_json(false, true).into()))
+                                        .await;
+                                } else {
+                                    let owned = settings.is_owner.load(Ordering::Relaxed);
+                                    let _ = out_tx
+                                        .send(Message::Text(size_owner_json(owned, false).into()))
+                                        .await;
+                                }
+                                nudge.notify_one();
                             }
                         }
                     }
@@ -1001,25 +1218,29 @@ async fn handle_live_ws(
         let _ = send_task.await;
     }
 
-    // Release the size-owner lock if we held it, and drop the final
-    // `Osc52Channel` handle off the async runtime so its blocking tmux/join
-    // teardown never stalls a tokio worker thread.
+    // Release the size-owner lock if we ever claimed/held it, and drop the
+    // final `Osc52Channel` handle off the async runtime so its blocking
+    // tmux/join teardown never stalls a tokio worker thread.
     {
+        let should_release = settings.has_claimed.load(Ordering::Relaxed)
+            || settings.is_owner.load(Ordering::Relaxed);
         let name = tmux_name.clone();
         let who = owner_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
             #[cfg(unix)]
             drop(osc52_cleanup);
-            crate::tmux::Session::from_name(&name).release_size_owner(&who);
+            if should_release {
+                crate::tmux::Session::from_name(&name).release_size_owner(&who);
+            }
         })
         .await;
     }
     debug!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "live ws closed");
 }
 
-/// Serialize one snapshot frame. `rows` (pane height) and `history`
-/// (scrollback line count) ride at the top level: the client sizes its
-/// virtual scroll spacer off `history` and slices the live screen off
+/// Serialize one snapshot frame. `cols` (pane width), `rows` (pane height),
+/// and `history` (scrollback line count) ride at the top level: the client
+/// sizes its virtual scroll spacer off `history` and slices the live screen off
 /// the content's last `rows` lines, independent of cursor visibility.
 fn frame_json(content: &str, cursor: Option<&crate::tmux::PaneCursor>) -> String {
     let cursor_value = match cursor {
@@ -1032,6 +1253,7 @@ fn frame_json(content: &str, cursor: Option<&crate::tmux::PaneCursor>) -> String
     serde_json::json!({
         "type": "frame",
         "content": content,
+        "cols": cursor.map(|c| c.pane_width).unwrap_or(0),
         "rows": cursor.map(|c| c.pane_height).unwrap_or(0),
         "history": cursor.map(|c| c.history_size).unwrap_or(0),
         "cursor": cursor_value,
@@ -1152,6 +1374,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["type"], "frame");
         assert_eq!(v["content"], "hello\nworld");
+        assert_eq!(v["cols"], 74);
         assert_eq!(v["rows"], 46);
         assert_eq!(v["history"], 1200);
         assert_eq!(v["cursor"]["x"], 3);
@@ -1210,6 +1433,7 @@ mod tests {
     fn frame_json_null_cursor() {
         let v: serde_json::Value = serde_json::from_str(&frame_json("x", None)).unwrap();
         assert!(v["cursor"].is_null());
+        assert_eq!(v["cols"], 0);
         assert_eq!(v["rows"], 0);
     }
 
@@ -1234,6 +1458,110 @@ mod tests {
         let m: LiveControlMessage =
             serde_json::from_str(r#"{"type":"caps","deflate":true}"#).unwrap();
         assert!(matches!(m, LiveControlMessage::Caps { deflate: true }));
+        let m: LiveControlMessage =
+            serde_json::from_str(r#"{"type":"observe","observe":true}"#).unwrap();
+        assert!(matches!(m, LiveControlMessage::Observe { observe: true }));
+        let m: LiveControlMessage =
+            serde_json::from_str(r#"{"type":"observe","observe":false}"#).unwrap();
+        assert!(matches!(m, LiveControlMessage::Observe { observe: false }));
+    }
+
+    #[test]
+    fn observe_query_parses_defaults_and_flags() {
+        let uri_default: axum::http::Uri = "/sessions/s1/live-ws".parse().unwrap();
+        let q: Query<LiveObserveQuery> = Query::try_from_uri(&uri_default).unwrap();
+        assert!(!q.observe);
+
+        let uri_one: axum::http::Uri = "/sessions/s1/live-ws?observe=1".parse().unwrap();
+        let q: Query<LiveObserveQuery> = Query::try_from_uri(&uri_one).unwrap();
+        assert!(q.observe);
+
+        let uri_true: axum::http::Uri = "/sessions/s1/live-ws?observe=true".parse().unwrap();
+        let q: Query<LiveObserveQuery> = Query::try_from_uri(&uri_true).unwrap();
+        assert!(q.observe);
+
+        let uri_zero: axum::http::Uri = "/sessions/s1/live-ws?observe=0".parse().unwrap();
+        let q: Query<LiveObserveQuery> = Query::try_from_uri(&uri_zero).unwrap();
+        assert!(!q.observe);
+
+        let uri_false: axum::http::Uri = "/sessions/s1/live-ws?observe=false".parse().unwrap();
+        let q: Query<LiveObserveQuery> = Query::try_from_uri(&uri_false).unwrap();
+        assert!(!q.observe);
+
+        let uri_paired: axum::http::Uri = "/sessions/s1/terminal/live-ws?index=2&observe=1"
+            .parse()
+            .unwrap();
+        let q: Query<LiveTerminalQuery> = Query::try_from_uri(&uri_paired).unwrap();
+        assert_eq!(q.index, 2);
+        assert!(q.observe);
+
+        let uri_paired_default: axum::http::Uri = "/sessions/s1/terminal/live-ws".parse().unwrap();
+        let q: Query<LiveTerminalQuery> = Query::try_from_uri(&uri_paired_default).unwrap();
+        assert_eq!(q.index, 0);
+        assert!(!q.observe);
+    }
+
+    #[test]
+    fn size_owner_json_includes_observing_flag() {
+        let owner_val: serde_json::Value =
+            serde_json::from_str(&size_owner_json(true, false)).unwrap();
+        assert_eq!(owner_val["type"], "size_owner");
+        assert_eq!(owner_val["is_owner"], true);
+        assert_eq!(owner_val["observing"], false);
+
+        let observer_val: serde_json::Value =
+            serde_json::from_str(&size_owner_json(false, true)).unwrap();
+        assert_eq!(observer_val["type"], "size_owner");
+        assert_eq!(observer_val["is_owner"], false);
+        assert_eq!(observer_val["observing"], true);
+
+        let bystander_val: serde_json::Value =
+            serde_json::from_str(&size_owner_json(false, false)).unwrap();
+        assert_eq!(bystander_val["type"], "size_owner");
+        assert_eq!(bystander_val["is_owner"], false);
+        assert_eq!(bystander_val["observing"], false);
+    }
+
+    #[test]
+    fn observer_mode_forbids_sizing_and_allows_non_readonly_input() {
+        let settings = LiveSettings {
+            window_lines: AtomicUsize::new(DEFAULT_WINDOW_LINES),
+            fast: AtomicBool::new(true),
+            screen_rows: AtomicU64::new(30),
+            screen_cols: AtomicU64::new(48),
+            is_owner: AtomicBool::new(false),
+            observe: AtomicBool::new(true),
+            has_claimed: AtomicBool::new(false),
+            deflate: AtomicBool::new(false),
+        };
+
+        // While observing: sizing, auto-reclaim, and drift re-assert are all forbidden.
+        assert!(!sizing_allowed(true));
+        assert!(!should_auto_reclaim(&settings, SIZE_OWNER_HEARTBEAT));
+        assert!(!should_drift_reassert(&settings));
+
+        // Even if is_owner were somehow stale-true, observe still blocks drift re-assert.
+        settings.is_owner.store(true, Ordering::Relaxed);
+        assert!(!should_drift_reassert(&settings));
+        settings.is_owner.store(false, Ordering::Relaxed);
+
+        // Input is allowed for observers unless the server is --read-only.
+        assert!(can_accept_input(&settings, false));
+        assert!(!can_accept_input(&settings, true));
+
+        // Leaving observer mode without ownership blocks input and allows auto-reclaim.
+        settings.observe.store(false, Ordering::Relaxed);
+        assert!(sizing_allowed(false));
+        assert!(!can_accept_input(&settings, false));
+        assert!(should_auto_reclaim(&settings, SIZE_OWNER_HEARTBEAT));
+        assert!(!should_drift_reassert(&settings));
+
+        // Once owner (and not observing), input and drift re-assert are enabled.
+        settings.is_owner.store(true, Ordering::Relaxed);
+        assert!(can_accept_input(&settings, false));
+        assert!(!can_accept_input(&settings, true));
+        assert!(!should_auto_reclaim(&settings, SIZE_OWNER_HEARTBEAT));
+        assert!(should_drift_reassert(&settings));
     }
 
     /// Feed the deflater's binary payloads through one raw-inflate stream

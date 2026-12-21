@@ -1,5 +1,6 @@
 /* eslint-disable react-refresh/only-export-components */
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useIosEdgeSwipeGuard } from "../hooks/useIosEdgeSwipeGuard";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { useServerDown, OFFLINE_TITLE } from "../lib/connectionState";
 import { ConnectedDevices } from "./ConnectedDevices";
@@ -321,6 +322,7 @@ export function SettingsView({
   cityhall = false,
 }: Props) {
   const offline = useServerDown();
+  useIosEdgeSwipeGuard();
   const { keyboardOpen } = useMobileKeyboard();
   const settingsRootRef = useRef<HTMLDivElement | null>(null);
   const edgeSwipeRef = useRef<{

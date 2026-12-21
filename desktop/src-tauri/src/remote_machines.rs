@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,9 +30,9 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use crate::bridge::DaemonEndpoint;
 use crate::models::{
-    ForwardedPortInfo, GatoSession, RemoteMachineConfig, RemoteMachineStatus, SessionDirEntry,
-    SessionDirResponse, SessionFileContentResponse, SessionOutputResponse, SessionsEnvelope,
-    StagedFileResult,
+    ForwardedPortInfo, GatoSession, RemoteGatoInstallResult, RemoteMachineConfig,
+    RemoteMachineStatus, SessionDirEntry, SessionDirResponse, SessionFileContentResponse,
+    SessionOutputResponse, SessionsEnvelope, StagedFileResult,
 };
 use crate::session_snapshots::DESKTOP_STATE_DIR;
 use crate::uploads::{
@@ -53,9 +53,19 @@ const TUNNEL_PING_TIMEOUT: Duration = Duration::from_millis(1200);
 const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const CLI_MODE_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const CONTROL_MASTER_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
+const CONTROL_MASTER_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTROL_MASTER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTROL_MASTER_CLEANUP_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
+const CONTROL_PERSIST_SECS: &str = "600";
 const MAX_CONSECUTIVE_DAEMON_FAILURES: u32 = 3;
 const INITIAL_RECONNECT_BACKOFF_SECS: u64 = 20;
 const MAX_RECONNECT_BACKOFF_SECS: u64 = 300;
+const NEEDS_LOGIN_INITIAL_BACKOFF_SECS: u64 = 600;
+const NEEDS_LOGIN_MAX_BACKOFF_SECS: u64 = 1800;
+const REMOTE_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_REMOTE_INSTALL_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_RELEASE_BASE: &str = "https://github.com/jiaxux/gato/releases/download";
+const DEFAULT_LATEST_RELEASE_BASE: &str = "https://github.com/jiaxux/gato/releases/latest/download";
 const DEFAULT_SSH_STDOUT_CAP: usize = 2 * 1024 * 1024;
 const TRANSCRIPT_SSH_STDOUT_CAP: usize = 4 * 1024 * 1024;
 const SSH_STDERR_CAP: usize = 64 * 1024;
@@ -67,7 +77,9 @@ const TRANSCRIPT_SENTINEL_DATA: &str = "GATO_TR_DATA";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub const REMOTE_PATH_EXPORT: &str = r#"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH""#;
+/// Canonical single-line POSIX `PATH` export shared across remote SSH commands,
+/// PTY attaches, and remote bootstrap scripts.
+pub const REMOTE_PATH_EXPORT: &str = r#"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/go/bin:$HOME/.bun/bin:$HOME/.volta/bin:$HOME/.local/share/mise/shims:$HOME/.mise/shims:$HOME/.asdf/shims:$HOME/.npm-global/bin:$HOME/.fnm/aliases/default/bin:$HOME/.local/share/fnm/aliases/default/bin:$HOME/miniforge3/bin:$HOME/mambaforge/bin:$HOME/miniconda3/bin:$HOME/anaconda3/bin:$HOME/.conda/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$PATH"; _gato_nv=""; for _d in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.nvm/versions/node/v[0-9][0-9].*/bin; do if [ -d "$_d" ]; then _gato_nv="$_d"; fi; done; if [ -n "$_gato_nv" ]; then PATH="$PATH:$_gato_nv"; fi; _gato_fv=""; for _d in "$HOME"/.local/share/fnm/node-versions/*/installation/bin "$HOME"/.local/share/fnm/node-versions/v[0-9][0-9].*/installation/bin "$HOME"/.fnm/node-versions/*/installation/bin "$HOME"/.fnm/node-versions/v[0-9][0-9].*/installation/bin; do if [ -d "$_d" ]; then _gato_fv="$_d"; fi; done; if [ -n "$_gato_fv" ]; then PATH="$PATH:$_gato_fv"; fi; export PATH; unset _gato_nv _gato_fv _d"#;
 
 pub const REMOTE_TERM_PREAMBLE: &str = r#"infocmp "${TERM:-}" >/dev/null 2>&1 || export TERM=xterm-256color; export COLORTERM="${COLORTERM:-truecolor}""#;
 
@@ -212,12 +224,93 @@ sys.stdout.write(json.dumps({
 }))
 "#;
 
+/// Result of running dead-socket preflight on a per-user SSH ControlMaster socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlMasterState {
+    Alive,
+    CleanedStale,
+    Absent,
+    Unavailable,
+}
+
+/// Classification of an SSH connection/authentication stderr message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshAuthFailureKind {
+    NeedsLogin,
+    HostKeyFailed,
+    Other,
+}
+
+/// Classify OpenSSH stderr to distinguish interactive MFA/password/passphrase
+/// denials (where `BatchMode=yes` must back off slowly and wait for
+/// `gato ssh login <host>`) from host-key mismatches or transient network errors.
+pub fn classify_ssh_auth_failure(stderr: &str) -> SshAuthFailureKind {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("host key verification failed")
+        || lower.contains("remote host identification has changed")
+        || (lower.contains("offending ") && lower.contains("key in "))
+        || lower.contains("are you sure you want to continue connecting")
+    {
+        return SshAuthFailureKind::HostKeyFailed;
+    }
+
+    let has_permission_denied = lower.contains("permission denied");
+    let has_interactive_method = lower.contains("keyboard-interactive")
+        || lower.contains("authenticated with partial success")
+        || lower.contains("challenge-response")
+        || lower.contains("interactive authentication")
+        || lower.contains("password authentication")
+        || lower.contains("enter passphrase")
+        || lower.contains("passphrase for key")
+        || lower.contains("confirm user presence")
+        || lower.contains("verify your security key")
+        || lower.contains("sk_sign")
+        || lower.contains("fido")
+        || lower.contains("duo")
+        || lower.contains("two-factor")
+        || lower.contains("multi-factor")
+        || lower.contains("2fa")
+        || lower.contains("mfa")
+        || lower.contains("one-time password")
+        || lower.contains("verification code")
+        || lower.contains("too many authentication failures")
+        || lower.contains("no more authentication methods");
+
+    if has_interactive_method {
+        return SshAuthFailureKind::NeedsLogin;
+    }
+
+    if has_permission_denied
+        && (lower.contains("password")
+            || lower.contains("gssapi")
+            || lower.contains("please try again"))
+    {
+        return SshAuthFailureKind::NeedsLogin;
+    }
+
+    if lower.contains("pam_") && (lower.contains("auth") || lower.contains("denied")) {
+        return SshAuthFailureKind::NeedsLogin;
+    }
+
+    SshAuthFailureKind::Other
+}
+
+/// Build an actionable user warning when systemd linger is confirmed disabled on
+/// a Linux remote host (meaning user daemons/sessions may be terminated when SSH exits).
+pub fn linger_warning_for_status(linger_status: Option<&str>, host: &str) -> Option<String> {
+    match linger_status.map(str::trim) {
+        Some("no") => Some(format!(
+            "systemd linger is disabled on {host}; remote sessions may stop when SSH disconnects. Run on {host}: sudo loginctl enable-linger $USER"
+        )),
+        _ => None,
+    }
+}
+
 /// Resolve a safe, owner-verified `0700` per-user directory for SSH ControlMaster
-/// sockets (`/tmp/gato-cm-<euid>/%C`, ~62 bytes total, well under macOS's 104B
-/// `sun_path` limit). Returns `None` on non-Unix or if the path is unsafe (e.g.
-/// symlink or foreign-owned), cleanly falling back to `ControlMaster=no`.
+/// sockets (`/tmp/gato-cm-<euid>`). Returns `None` on non-Unix or if the path is
+/// unsafe (e.g. symlink or foreign-owned).
 #[cfg(unix)]
-pub(crate) fn ssh_control_path() -> Option<String> {
+pub(crate) fn ssh_control_dir() -> Option<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     let euid = unsafe { libc::geteuid() };
@@ -236,11 +329,83 @@ pub(crate) fn ssh_control_path() -> Option<String> {
     if (meta.mode() & 0o777) != 0o700 {
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
-    Some(format!("/tmp/gato-cm-{euid}/%C"))
+    Some(dir)
 }
 
 #[cfg(not(unix))]
+pub(crate) fn ssh_control_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Resolve a safe, owner-verified `0700` per-user SSH ControlMaster socket
+/// template (`/tmp/gato-cm-<euid>/%C`, ~62 bytes total, well under macOS's 104B
+/// `sun_path` limit). Returns `None` on non-Unix or if the directory is unsafe,
+/// cleanly falling back to `ControlMaster=no`.
 pub(crate) fn ssh_control_path() -> Option<String> {
+    let dir = ssh_control_dir()?;
+    Some(format!("{}/%C", dir.display()))
+}
+
+fn control_dir_is_non_empty(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
+}
+
+fn is_confined_socket_in_dir(candidate: &Path, control_dir: &Path) -> bool {
+    let prefix = format!("{}/", control_dir.to_string_lossy());
+    let candidate_str = candidate.to_string_lossy();
+    if !candidate_str.starts_with(&prefix) {
+        return false;
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    if candidate.parent() != Some(control_dir) {
+        return false;
+    }
+    candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            !name.is_empty()
+                && !name.contains('%')
+                && !name.contains('/')
+                && !name.contains('\\')
+                && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+        })
+}
+
+/// Extract and strictly confine the expanded `controlpath` emitted by `ssh -G`
+/// to direct children of `control_dir` (`/tmp/gato-cm-<euid>/`), blocking `..`,
+/// foreign directories, unexpanded `%C`, or `none`.
+pub(crate) fn parse_and_confine_control_socket_path(
+    ssh_g_stdout: &str,
+    control_dir: &Path,
+) -> Option<PathBuf> {
+    for line in ssh_g_stdout.lines() {
+        let trimmed = line.trim();
+        let Some((key, val)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("controlpath") {
+            continue;
+        }
+        let val = val.trim();
+        if val.is_empty() || val.eq_ignore_ascii_case("none") || val.chars().any(|c| c.is_control())
+        {
+            return None;
+        }
+        let candidate = PathBuf::from(val);
+        if is_confined_socket_in_dir(&candidate, control_dir) {
+            return Some(candidate);
+        }
+        return None;
+    }
     None
 }
 
@@ -564,20 +729,59 @@ sys.stdout.write(text)
 "#;
 
 /// Single-round-trip remote shell bootstrap:
-/// 1. Finds `gato` (or `aoe`) binary on remote host.
-/// 2. Reuses an already-running loopback `gato serve` daemon across ALL Linux/macOS
+/// 1. Exports canonical POSIX `PATH` (including Linuxbrew, mise, fnm, nvm, go, bun, volta, conda/mamba).
+/// 2. Checks/enables systemd linger on Linux (`GATO_REMOTE_LINGER\t<yes|enabled|no|na|unknown>`).
+/// 3. Finds `gato` (or `aoe`) binary on remote host, emitting `GATO_REMOTE_MISSING\t<uname_s>\t<uname_m>\t<hostname>` if absent.
+/// 4. Reuses an already-running loopback `gato serve` daemon across ALL Linux/macOS
 ///    app dirs (`gato`, `armada`, `agent-of-empires`), or starts one on a real free port.
-/// 3. Emits `GATO_REMOTE_DAEMON\t<port>\t<token>\t<bin>\t<hostname>`.
-/// 4. Falls back cleanly to `GATO_REMOTE_CLI_ONLY\t<bin>\t<hostname>` + `list --all --json`.
+/// 5. Emits `GATO_REMOTE_DAEMON\t<port>\t<token>\t<bin>\t<hostname>`.
+/// 6. Falls back cleanly to `GATO_REMOTE_CLI_ONLY\t<bin>\t<hostname>` + `list --all --json`.
 const REMOTE_BOOTSTRAP_SCRIPT: &str = r#"
-export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-BIN="$(command -v gato 2>/dev/null || command -v aoe 2>/dev/null || true)"
-if [ -z "$BIN" ]; then
-  printf 'GATO_REMOTE_ERR\tgato CLI not found on remote machine PATH\n'
-  exit 0
-fi
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/go/bin:$HOME/.bun/bin:$HOME/.volta/bin:$HOME/.local/share/mise/shims:$HOME/.mise/shims:$HOME/.asdf/shims:$HOME/.npm-global/bin:$HOME/.fnm/aliases/default/bin:$HOME/.local/share/fnm/aliases/default/bin:$HOME/miniforge3/bin:$HOME/mambaforge/bin:$HOME/miniconda3/bin:$HOME/anaconda3/bin:$HOME/.conda/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$PATH"; _gato_nv=""; for _d in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.nvm/versions/node/v[0-9][0-9].*/bin; do if [ -d "$_d" ]; then _gato_nv="$_d"; fi; done; if [ -n "$_gato_nv" ]; then PATH="$PATH:$_gato_nv"; fi; _gato_fv=""; for _d in "$HOME"/.local/share/fnm/node-versions/*/installation/bin "$HOME"/.local/share/fnm/node-versions/v[0-9][0-9].*/installation/bin "$HOME"/.fnm/node-versions/*/installation/bin "$HOME"/.fnm/node-versions/v[0-9][0-9].*/installation/bin; do if [ -d "$_d" ]; then _gato_fv="$_d"; fi; done; if [ -n "$_gato_fv" ]; then PATH="$PATH:$_gato_fv"; fi; export PATH; unset _gato_nv _gato_fv _d
 HNAME="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo remote)"
 XDG="${XDG_CONFIG_HOME:-$HOME/.config}"
+
+check_linger() {
+  if [ "$(uname -s 2>/dev/null || true)" != "Linux" ] || [ ! -d /run/systemd/system ] || ! command -v loginctl >/dev/null 2>&1; then
+    printf 'GATO_REMOTE_LINGER\tna\n'
+    return 0
+  fi
+  luser="$(id -un 2>/dev/null || printf '%s' "${USER:-}")"
+  if [ -z "$luser" ]; then
+    printf 'GATO_REMOTE_LINGER\tunknown\n'
+    return 0
+  fi
+  lstate="$(loginctl show-user "$luser" -p Linger 2>/dev/null | sed -n 's/^Linger=//p' | head -n1 | tr -d '[:space:]' || true)"
+  if [ "$lstate" = "yes" ]; then
+    printf 'GATO_REMOTE_LINGER\tyes\n'
+    return 0
+  fi
+  if [ "$lstate" = "no" ]; then
+    loginctl enable-linger "$luser" >/dev/null 2>&1 || true
+    lstate2="$(loginctl show-user "$luser" -p Linger 2>/dev/null | sed -n 's/^Linger=//p' | head -n1 | tr -d '[:space:]' || true)"
+    if [ "$lstate2" = "yes" ]; then
+      printf 'GATO_REMOTE_LINGER\tenabled\n'
+    else
+      printf 'GATO_REMOTE_LINGER\tno\n'
+    fi
+    return 0
+  fi
+  if [ -f "/var/lib/systemd/linger/$luser" ]; then
+    printf 'GATO_REMOTE_LINGER\tyes\n'
+  else
+    printf 'GATO_REMOTE_LINGER\tunknown\n'
+  fi
+}
+
+check_linger
+
+BIN="$(command -v gato 2>/dev/null || command -v aoe 2>/dev/null || true)"
+if [ -z "$BIN" ]; then
+  UNAME_S="$(uname -s 2>/dev/null || echo unknown)"
+  UNAME_M="$(uname -m 2>/dev/null || echo unknown)"
+  printf 'GATO_REMOTE_MISSING\t%s\t%s\t%s\n' "$UNAME_S" "$UNAME_M" "$HNAME"
+  exit 0
+fi
 
 extract_token_from_url() {
   printf '%s' "$1" | sed -nE 's|.*[?&]token=([^&#[:space:]]+).*|\1|p'
@@ -1398,19 +1602,52 @@ enum BootstrapOutcome {
         token: Option<String>,
         remote_bin: String,
         remote_hostname: String,
+        linger_status: Option<String>,
     },
     CliOnly {
         remote_bin: String,
         remote_hostname: String,
         sessions_json: String,
+        linger_status: Option<String>,
+    },
+    Missing {
+        uname_s: String,
+        uname_m: String,
+        remote_hostname: String,
+        linger_status: Option<String>,
     },
 }
 
 fn parse_bootstrap_output(stdout: &str) -> Result<BootstrapOutcome> {
+    let mut linger_status: Option<String> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("GATO_REMOTE_LINGER\t") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                linger_status = Some(val.to_string());
+            }
+        }
+    }
+
     for line in stdout.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("GATO_REMOTE_ERR\t") {
             bail!("{}", rest.trim());
+        }
+        if let Some(rest) = trimmed.strip_prefix("GATO_REMOTE_MISSING\t") {
+            let parts: Vec<&str> = rest.split('\t').collect();
+            if parts.len() >= 3 {
+                let uname_s = parts[0].trim().to_string();
+                let uname_m = parts[1].trim().to_string();
+                let remote_hostname = parts[2].trim().to_string();
+                return Ok(BootstrapOutcome::Missing {
+                    uname_s,
+                    uname_m,
+                    remote_hostname,
+                    linger_status,
+                });
+            }
         }
         if let Some(rest) = trimmed.strip_prefix("GATO_REMOTE_DAEMON\t") {
             let parts: Vec<&str> = rest.split('\t').collect();
@@ -1427,6 +1664,7 @@ fn parse_bootstrap_output(stdout: &str) -> Result<BootstrapOutcome> {
                     token,
                     remote_bin,
                     remote_hostname,
+                    linger_status,
                 });
             }
         }
@@ -1442,6 +1680,7 @@ fn parse_bootstrap_output(stdout: &str) -> Result<BootstrapOutcome> {
                     remote_bin,
                     remote_hostname,
                     sessions_json,
+                    linger_status,
                 });
             }
         }
@@ -1673,6 +1912,9 @@ struct MachineRuntime {
     last_synced_at: Option<String>,
     last_cli_poll: Option<Instant>,
     error: Option<String>,
+    needs_login: bool,
+    linger_status: Option<String>,
+    linger_warning: Option<String>,
     endpoint: Option<DaemonEndpoint>,
     tunnel_child: Option<Child>,
     cached_sessions: Vec<GatoSession>,
@@ -1699,6 +1941,9 @@ impl MachineRuntime {
             last_synced_at: None,
             last_cli_poll: None,
             error: None,
+            needs_login: false,
+            linger_status: None,
+            linger_warning: None,
             endpoint: None,
             tunnel_child: None,
             cached_sessions: Vec::new(),
@@ -1725,6 +1970,16 @@ impl MachineRuntime {
             INITIAL_RECONNECT_BACKOFF_SECS
         } else {
             (self.reconnect_backoff_secs.saturating_mul(2)).min(MAX_RECONNECT_BACKOFF_SECS)
+        };
+        self.reconnect_backoff_secs = next;
+        self.next_reconnect_after = Some(Instant::now() + Duration::from_secs(next));
+    }
+
+    fn record_needs_login_backoff(&mut self) {
+        let next = if self.reconnect_backoff_secs < NEEDS_LOGIN_INITIAL_BACKOFF_SECS {
+            NEEDS_LOGIN_INITIAL_BACKOFF_SECS
+        } else {
+            (self.reconnect_backoff_secs.saturating_mul(2)).min(NEEDS_LOGIN_MAX_BACKOFF_SECS)
         };
         self.reconnect_backoff_secs = next;
         self.next_reconnect_after = Some(Instant::now() + Duration::from_secs(next));
@@ -1763,6 +2018,9 @@ impl MachineRuntime {
             last_connected_at: self.config.last_connected_at.clone(),
             last_synced_at: self.last_synced_at.clone(),
             error: self.error.clone(),
+            needs_login: self.needs_login,
+            linger_status: self.linger_status.clone(),
+            linger_warning: self.linger_warning.clone(),
         }
     }
 }
@@ -2014,6 +2272,7 @@ impl RemoteMachineManager {
                     auto_connect: auto_connect.unwrap_or(true),
                     remote_bin: None,
                     last_connected_at: None,
+                    via: None,
                 })
             });
             if let Some(lbl) = label.filter(|s| !s.trim().is_empty()) {
@@ -2031,6 +2290,7 @@ impl RemoteMachineManager {
             entry.next_reconnect_after = None;
             let old = entry.take_tunnel();
             entry.status = "connecting".to_string();
+            entry.needs_login = false;
             entry.error = None;
             (entry.effective_group_label(), gen, old)
         };
@@ -2046,14 +2306,25 @@ impl RemoteMachineManager {
             Ok(out) => out,
             Err(err) => {
                 let msg = err.to_string();
+                let auth_kind = classify_ssh_auth_failure(&msg);
                 let status = {
                     let mut map = self.machines.write().await;
                     if let Some(rt) = map.get_mut(&host) {
                         if rt.connect_gen == my_gen {
-                            rt.status = "error".to_string();
                             rt.mode = "none".to_string();
-                            rt.error = Some(msg.clone());
-                            rt.record_error_backoff();
+                            if auth_kind == SshAuthFailureKind::NeedsLogin {
+                                rt.status = "needs_login".to_string();
+                                rt.needs_login = true;
+                                rt.error = Some(format!(
+                                    "Interactive SSH login required — run `gato ssh login {host}` in your terminal"
+                                ));
+                                rt.record_needs_login_backoff();
+                            } else {
+                                rt.status = "error".to_string();
+                                rt.needs_login = false;
+                                rt.error = Some(msg.clone());
+                                rt.record_error_backoff();
+                            }
                         }
                         rt.to_status()
                     } else {
@@ -2071,7 +2342,9 @@ impl RemoteMachineManager {
                 token,
                 remote_bin,
                 remote_hostname,
+                linger_status,
             } => {
+                let linger_warning = linger_warning_for_status(linger_status.as_deref(), &host);
                 let local_port = reserve_ephemeral_loopback_port()?;
                 let tunnel_res = spawn_and_verify_ssh_tunnel(
                     &self.client,
@@ -2108,6 +2381,9 @@ impl RemoteMachineManager {
                                     rt.last_synced_at = Some(now);
                                     rt.status = "connected".to_string();
                                     rt.mode = "daemon".to_string();
+                                    rt.needs_login = false;
+                                    rt.linger_status = linger_status;
+                                    rt.linger_warning = linger_warning;
                                     rt.error = None;
                                     rt.reset_error_backoff();
                                     rt.endpoint = Some(endpoint);
@@ -2168,6 +2444,9 @@ impl RemoteMachineManager {
                                     rt.last_cli_poll = Some(Instant::now());
                                     rt.status = "connected".to_string();
                                     rt.mode = "cli".to_string();
+                                    rt.needs_login = false;
+                                    rt.linger_status = linger_status;
+                                    rt.linger_warning = linger_warning;
                                     rt.error = None;
                                     rt.reset_error_backoff();
                                     rt.cached_sessions = sessions.clone();
@@ -2196,7 +2475,9 @@ impl RemoteMachineManager {
                 remote_bin,
                 remote_hostname,
                 sessions_json,
+                linger_status,
             } => {
+                let linger_warning = linger_warning_for_status(linger_status.as_deref(), &host);
                 let sessions =
                     parse_cli_sessions_json(&host, Some(&effective_label), &sessions_json);
                 let now = now_iso8601();
@@ -2212,6 +2493,9 @@ impl RemoteMachineManager {
                             rt.last_cli_poll = Some(Instant::now());
                             rt.status = "connected".to_string();
                             rt.mode = "cli".to_string();
+                            rt.needs_login = false;
+                            rt.linger_status = linger_status;
+                            rt.linger_warning = linger_warning;
                             rt.error = None;
                             rt.reset_error_backoff();
                             rt.cached_sessions = sessions.clone();
@@ -2234,6 +2518,36 @@ impl RemoteMachineManager {
                 }
                 status
             }
+            BootstrapOutcome::Missing {
+                uname_s,
+                uname_m,
+                remote_hostname,
+                linger_status,
+            } => {
+                let linger_warning = linger_warning_for_status(linger_status.as_deref(), &host);
+                let msg = format!(
+                    "gato CLI not found on remote machine ({uname_s}/{uname_m}); install gato on {host} to sync sessions"
+                );
+                let status = {
+                    let mut map = self.machines.write().await;
+                    if let Some(rt) = map.get_mut(&host) {
+                        if rt.connect_gen == my_gen {
+                            rt.remote_hostname = Some(remote_hostname);
+                            rt.linger_status = linger_status;
+                            rt.linger_warning = linger_warning;
+                            rt.status = "error".to_string();
+                            rt.mode = "none".to_string();
+                            rt.needs_login = false;
+                            rt.error = Some(msg.clone());
+                            rt.record_error_backoff();
+                        }
+                        rt.to_status()
+                    } else {
+                        bail!("{msg}");
+                    }
+                };
+                Ok(status)
+            }
         }
     }
 
@@ -2250,6 +2564,9 @@ impl RemoteMachineManager {
             let old = rt.take_tunnel();
             rt.status = "disconnected".to_string();
             rt.mode = "none".to_string();
+            rt.needs_login = false;
+            rt.linger_status = None;
+            rt.linger_warning = None;
             rt.error = None;
             rt.cached_sessions.clear();
             self.update_sync_cache_for_host(host, &[]);
@@ -2573,6 +2890,21 @@ impl RemoteMachineManager {
                                     rt.cached_sessions.clear();
                                     self.update_sync_cache_for_host(&host, &[]);
                                     (dead, false)
+                                } else if rt.mode == "cli"
+                                    && classify_ssh_auth_failure(&err_msg)
+                                        == SshAuthFailureKind::NeedsLogin
+                                {
+                                    rt.connect_gen = rt.connect_gen.wrapping_add(1);
+                                    rt.status = "needs_login".to_string();
+                                    rt.mode = "none".to_string();
+                                    rt.needs_login = true;
+                                    rt.error = Some(format!(
+                                        "Interactive SSH login required — run `gato ssh login {host}` in your terminal"
+                                    ));
+                                    rt.record_needs_login_backoff();
+                                    rt.cached_sessions.clear();
+                                    self.update_sync_cache_for_host(&host, &[]);
+                                    (None, false)
                                 } else {
                                     (None, true)
                                 }
@@ -2796,10 +3128,15 @@ impl RemoteMachineManager {
         ignore_backoff: bool,
     ) -> bool {
         let now = Instant::now();
-        let candidates: Vec<(String, String, String)> = {
+        type AutoConnectCandidate = (String, String, String);
+        let (mut candidates, passive_login_candidates): (
+            Vec<AutoConnectCandidate>,
+            Vec<AutoConnectCandidate>,
+        ) = {
             let order = self.order.read().await.clone();
             let mut map = self.machines.write().await;
             let mut to_connect = Vec::new();
+            let mut passive_check = Vec::new();
             for h in order {
                 if let Some(rt) = map.get_mut(&h) {
                     if !rt.config.auto_connect || rt.manually_disconnected {
@@ -2811,13 +3148,37 @@ impl RemoteMachineManager {
                         continue;
                     }
                     if !ignore_backoff && rt.next_reconnect_after.is_some_and(|due| now < due) {
+                        if rt.needs_login || rt.status == "needs_login" {
+                            passive_check.push((h, rt.status.clone(), rt.mode.clone()));
+                        }
                         continue;
                     }
                     to_connect.push((h, rt.status.clone(), rt.mode.clone()));
                 }
             }
-            to_connect
+            (to_connect, passive_check)
         };
+
+        // Passively check local ControlMaster sockets (0 network traffic) for
+        // `needs_login` machines inside their slow backoff window so Desktop
+        // reconnects immediately once the user runs `gato ssh login <host>`.
+        if !passive_login_candidates.is_empty() {
+            let mut probe_handles = Vec::with_capacity(passive_login_candidates.len());
+            for (host, prev_status, prev_mode) in passive_login_candidates {
+                probe_handles.push(tokio::spawn(async move {
+                    let alive = match parse_ssh_destination(&host) {
+                        Ok((dest, port)) => is_control_master_alive(&dest, port).await,
+                        Err(_) => false,
+                    };
+                    (alive, host, prev_status, prev_mode)
+                }));
+            }
+            for handle in probe_handles {
+                if let Ok((true, host, prev_status, prev_mode)) = handle.await {
+                    candidates.push((host, prev_status, prev_mode));
+                }
+            }
+        }
 
         if candidates.is_empty() {
             return false;
@@ -2842,6 +3203,37 @@ impl RemoteMachineManager {
             }
         }
         any_changed
+    }
+
+    /// Install or upgrade the `gato` CLI binary on a remote SSH host (via same-arch
+    /// local upload or `jiaxux/gato` release tarball), safely restarting only
+    /// `gato serve` (never `gato __muxd`), and refresh the machine connection.
+    pub async fn install_remote_gato(
+        &self,
+        raw_host: &str,
+        from_release: bool,
+    ) -> Result<RemoteGatoInstallResult> {
+        let host = raw_host.trim();
+        let _ = parse_ssh_destination(host)?;
+        let mut res = install_or_upgrade_remote_gato(host, from_release).await?;
+
+        let is_registered = {
+            let mut map = self.machines.write().await;
+            if let Some(rt) = map.get_mut(host) {
+                rt.config.remote_bin = Some(res.remote_bin.clone());
+                rt.reset_error_backoff();
+                true
+            } else {
+                false
+            }
+        };
+        if is_registered {
+            self.persist_configs().await;
+            if let Ok(st) = self.connect_machine(host, None, None).await {
+                res.status = Some(st);
+            }
+        }
+        Ok(res)
     }
 
     /// Synchronously terminate and reap all SSH tunnel children and close active
@@ -3326,34 +3718,26 @@ async fn run_tokio_command_bounded(
     }
 }
 
-async fn run_remote_ssh_command(
-    dest: &str,
-    port: Option<u16>,
-    remote_cmd: &str,
-    stdin_bytes: Option<&[u8]>,
-    timeout: Duration,
-    max_stdout: usize,
-) -> Result<String> {
-    let mut args: Vec<String> = vec![
-        "-o".into(),
-        "BatchMode=yes".into(),
-        "-o".into(),
-        "ConnectTimeout=8".into(),
-        "-o".into(),
-        "StrictHostKeyChecking=accept-new".into(),
+fn append_unified_ssh_keepalive_and_control_options(
+    args: &mut Vec<String>,
+    control_path: Option<&str>,
+) {
+    args.extend([
         "-o".into(),
         "ServerAliveInterval=10".into(),
         "-o".into(),
-        "ServerAliveCountMax=2".into(),
-    ];
-    if let Some(cp) = ssh_control_path() {
+        "ServerAliveCountMax=3".into(),
+        "-o".into(),
+        "TCPKeepAlive=no".into(),
+    ]);
+    if let Some(cp) = control_path {
         args.extend([
             "-o".into(),
             "ControlMaster=auto".into(),
             "-o".into(),
             format!("ControlPath={cp}"),
             "-o".into(),
-            "ControlPersist=120".into(),
+            format!("ControlPersist={CONTROL_PERSIST_SECS}"),
         ]);
     } else {
         args.extend([
@@ -3363,6 +3747,23 @@ async fn run_remote_ssh_command(
             "ControlPath=none".into(),
         ]);
     }
+}
+
+fn build_remote_ssh_command_args(
+    dest: &str,
+    port: Option<u16>,
+    remote_cmd: &str,
+    control_path: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=8".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+    ];
+    append_unified_ssh_keepalive_and_control_options(&mut args, control_path);
     if let Some(p) = port {
         args.push("-p".into());
         args.push(p.to_string());
@@ -3370,6 +3771,352 @@ async fn run_remote_ssh_command(
     args.push("--".into());
     args.push(dest.to_string());
     args.push(remote_cmd.to_string());
+    args
+}
+
+fn build_remote_bootstrap_args(
+    dest: &str,
+    port: Option<u16>,
+    control_path: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=8".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+    ];
+    append_unified_ssh_keepalive_and_control_options(&mut args, control_path);
+    if let Some(p) = port {
+        args.push("-p".into());
+        args.push(p.to_string());
+    }
+    // Pipe POSIX bootstrap script on stdin to `/bin/sh -s` so the remote login
+    // shell (`fish`, `tcsh`, `zsh`, `bash`, `sh`) never has to parse POSIX syntax.
+    args.push("--".into());
+    args.push(dest.to_string());
+    args.push("/bin/sh -s".into());
+    args
+}
+
+fn build_ssh_tunnel_args(
+    dest: &str,
+    ssh_port: Option<u16>,
+    local_port: u16,
+    remote_port: u16,
+    control_path: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-N".into(),
+        "-T".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ExitOnForwardFailure=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=8".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+    ];
+    append_unified_ssh_keepalive_and_control_options(&mut args, control_path);
+    if let Some(p) = ssh_port {
+        args.push("-p".into());
+        args.push(p.to_string());
+    }
+    args.push("-L".into());
+    args.push(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"));
+    args.push("--".into());
+    args.push(dest.to_string());
+    args
+}
+
+fn build_scp_args(
+    dest: &str,
+    ssh_port: Option<u16>,
+    local_src: &Path,
+    remote_dest_path: &str,
+    control_path: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-q".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=8".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+    ];
+    append_unified_ssh_keepalive_and_control_options(&mut args, control_path);
+    if let Some(p) = ssh_port {
+        args.push("-P".into());
+        args.push(p.to_string());
+    }
+    args.push("--".into());
+    args.push(local_src.to_string_lossy().into_owned());
+    args.push(format!("{dest}:{}", shell_quote(remote_dest_path)));
+    args
+}
+
+fn build_control_resolve_args(cp: &str, dest: &str, port: Option<u16>) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-G".into(), "-o".into(), format!("ControlPath={cp}")];
+    if let Some(p) = port {
+        args.push("-p".into());
+        args.push(p.to_string());
+    }
+    args.push("--".into());
+    args.push(dest.to_string());
+    args
+}
+
+fn build_control_check_args(cp: &str, dest: &str, port: Option<u16>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-O".into(),
+        "check".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        format!("ControlPath={cp}"),
+    ];
+    if let Some(p) = port {
+        args.push("-p".into());
+        args.push(p.to_string());
+    }
+    args.push("--".into());
+    args.push(dest.to_string());
+    args
+}
+
+fn build_control_exit_args(cp: &str, dest: &str, port: Option<u16>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-O".into(),
+        "exit".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        format!("ControlPath={cp}"),
+    ];
+    if let Some(p) = port {
+        args.push("-p".into());
+        args.push(p.to_string());
+    }
+    args.push("--".into());
+    args.push(dest.to_string());
+    args
+}
+
+fn run_command_sync_bounded(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    capture_stdout: bool,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    use std::io::Read as _;
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let reader = child.stdout.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(256 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                kill_child_sync(child);
+                drop(reader);
+                return None;
+            }
+        }
+    };
+    let stdout = reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    Some((status, stdout))
+}
+
+fn safe_unlink_confined_socket(socket_path: &Path, control_dir: &Path) {
+    if !is_confined_socket_in_dir(socket_path, control_dir) {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(socket_path) else {
+        return;
+    };
+    if meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return;
+    }
+    let _ = fs::remove_file(socket_path);
+}
+
+/// Passive, zero-network-traffic check for whether an active SSH ControlMaster
+/// socket already exists for `(dest, port)` under `/tmp/gato-cm-<euid>/`.
+pub async fn is_control_master_alive(dest: &str, port: Option<u16>) -> bool {
+    let Some(dir) = ssh_control_dir() else {
+        return false;
+    };
+    if !control_dir_is_non_empty(&dir) {
+        return false;
+    }
+    let cp = format!("{}/%C", dir.display());
+    let resolve_args = build_control_resolve_args(&cp, dest, port);
+    let Ok(resolve_cap) = run_tokio_command_bounded(
+        "ssh",
+        &resolve_args,
+        None,
+        CONTROL_MASTER_RESOLVE_TIMEOUT,
+        256 * 1024,
+    )
+    .await
+    else {
+        return false;
+    };
+    if !resolve_cap.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&resolve_cap.stdout);
+    let Some(socket_path) = parse_and_confine_control_socket_path(&stdout, &dir) else {
+        return false;
+    };
+    let Ok(meta) = fs::symlink_metadata(&socket_path) else {
+        return false;
+    };
+    if meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let check_args = build_control_check_args(&cp, dest, port);
+    run_tokio_command_bounded("ssh", &check_args, None, CONTROL_MASTER_CHECK_TIMEOUT, 4096)
+        .await
+        .is_ok_and(|cap| cap.status.success())
+}
+
+/// Dead-socket preflight before dialing SSH:
+/// 1. Fast-paths to `Absent` with zero subprocesses if `/tmp/gato-cm-<euid>` is empty.
+/// 2. Resolves exact socket path via `ssh -G` and confines it to `/tmp/gato-cm-<euid>/`.
+/// 3. Checks liveness via `ssh -O check` (2s timeout).
+/// 4. If dead or timed out, runs `ssh -O exit` (500ms) + confined `fs::remove_file`.
+pub async fn recover_stale_control_master(dest: &str, port: Option<u16>) -> ControlMasterState {
+    let Some(dir) = ssh_control_dir() else {
+        return ControlMasterState::Unavailable;
+    };
+    if !control_dir_is_non_empty(&dir) {
+        return ControlMasterState::Absent;
+    }
+    let cp = format!("{}/%C", dir.display());
+    let resolve_args = build_control_resolve_args(&cp, dest, port);
+    let Ok(resolve_cap) = run_tokio_command_bounded(
+        "ssh",
+        &resolve_args,
+        None,
+        CONTROL_MASTER_RESOLVE_TIMEOUT,
+        256 * 1024,
+    )
+    .await
+    else {
+        return ControlMasterState::Absent;
+    };
+    if !resolve_cap.status.success() {
+        return ControlMasterState::Absent;
+    }
+    let stdout = String::from_utf8_lossy(&resolve_cap.stdout);
+    let Some(socket_path) = parse_and_confine_control_socket_path(&stdout, &dir) else {
+        return ControlMasterState::Absent;
+    };
+    let Ok(meta) = fs::symlink_metadata(&socket_path) else {
+        return ControlMasterState::Absent;
+    };
+    if meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return ControlMasterState::Absent;
+    }
+
+    let check_args = build_control_check_args(&cp, dest, port);
+    if run_tokio_command_bounded("ssh", &check_args, None, CONTROL_MASTER_CHECK_TIMEOUT, 4096)
+        .await
+        .is_ok_and(|cap| cap.status.success())
+    {
+        return ControlMasterState::Alive;
+    }
+
+    let exit_args = build_control_exit_args(&cp, dest, port);
+    let _ = run_tokio_command_bounded(
+        "ssh",
+        &exit_args,
+        None,
+        CONTROL_MASTER_CLEANUP_EXIT_TIMEOUT,
+        4096,
+    )
+    .await;
+    safe_unlink_confined_socket(&socket_path, &dir);
+    ControlMasterState::CleanedStale
+}
+
+/// Synchronous dead-socket preflight used before spawning SSH PTYs on blocking threads.
+pub fn recover_stale_control_master_sync(dest: &str, port: Option<u16>) -> ControlMasterState {
+    let Some(dir) = ssh_control_dir() else {
+        return ControlMasterState::Unavailable;
+    };
+    if !control_dir_is_non_empty(&dir) {
+        return ControlMasterState::Absent;
+    }
+    let cp = format!("{}/%C", dir.display());
+    let resolve_args = build_control_resolve_args(&cp, dest, port);
+    let Some((status, stdout_bytes)) =
+        run_command_sync_bounded("ssh", &resolve_args, CONTROL_MASTER_RESOLVE_TIMEOUT, true)
+    else {
+        return ControlMasterState::Absent;
+    };
+    if !status.success() {
+        return ControlMasterState::Absent;
+    }
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let Some(socket_path) = parse_and_confine_control_socket_path(&stdout, &dir) else {
+        return ControlMasterState::Absent;
+    };
+    let Ok(meta) = fs::symlink_metadata(&socket_path) else {
+        return ControlMasterState::Absent;
+    };
+    if meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return ControlMasterState::Absent;
+    }
+
+    let check_args = build_control_check_args(&cp, dest, port);
+    if run_command_sync_bounded("ssh", &check_args, CONTROL_MASTER_CHECK_TIMEOUT, false)
+        .is_some_and(|(st, _)| st.success())
+    {
+        return ControlMasterState::Alive;
+    }
+
+    let exit_args = build_control_exit_args(&cp, dest, port);
+    let _ = run_command_sync_bounded(
+        "ssh",
+        &exit_args,
+        CONTROL_MASTER_CLEANUP_EXIT_TIMEOUT,
+        false,
+    );
+    safe_unlink_confined_socket(&socket_path, &dir);
+    ControlMasterState::CleanedStale
+}
+
+async fn run_remote_ssh_command(
+    dest: &str,
+    port: Option<u16>,
+    remote_cmd: &str,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<String> {
+    let _ = recover_stale_control_master(dest, port).await;
+    let cp = ssh_control_path();
+    let args = build_remote_ssh_command_args(dest, port, remote_cmd, cp.as_deref());
 
     let cap = run_tokio_command_bounded("ssh", &args, stdin_bytes, timeout, max_stdout)
         .await
@@ -3390,31 +4137,9 @@ async fn run_remote_ssh_command(
 }
 
 async fn run_remote_bootstrap(dest: &str, port: Option<u16>) -> Result<BootstrapOutcome> {
-    let mut args: Vec<String> = vec![
-        "-o".into(),
-        "BatchMode=yes".into(),
-        "-o".into(),
-        "ConnectTimeout=8".into(),
-        "-o".into(),
-        "StrictHostKeyChecking=accept-new".into(),
-        "-o".into(),
-        "ServerAliveInterval=10".into(),
-        "-o".into(),
-        "ServerAliveCountMax=2".into(),
-        "-o".into(),
-        "ControlMaster=no".into(),
-        "-o".into(),
-        "ControlPath=none".into(),
-    ];
-    if let Some(p) = port {
-        args.push("-p".into());
-        args.push(p.to_string());
-    }
-    // Pipe POSIX bootstrap script on stdin to `/bin/sh -s` so the remote login
-    // shell (`fish`, `tcsh`, `zsh`, `bash`, `sh`) never has to parse POSIX syntax.
-    args.push("--".into());
-    args.push(dest.to_string());
-    args.push("/bin/sh -s".into());
+    let _ = recover_stale_control_master(dest, port).await;
+    let cp = ssh_control_path();
+    let args = build_remote_bootstrap_args(dest, port, cp.as_deref());
 
     let cap = run_tokio_command_bounded(
         "ssh",
@@ -3447,24 +4172,6 @@ async fn run_remote_bootstrap(dest: &str, port: Option<u16>) -> Result<Bootstrap
     })
 }
 
-fn build_control_exit_args(cp: &str, dest: &str, port: Option<u16>) -> Vec<String> {
-    let mut args: Vec<String> = vec![
-        "-O".into(),
-        "exit".into(),
-        "-o".into(),
-        "BatchMode=yes".into(),
-        "-o".into(),
-        format!("ControlPath={cp}"),
-    ];
-    if let Some(p) = port {
-        args.push("-p".into());
-        args.push(p.to_string());
-    }
-    args.push("--".into());
-    args.push(dest.to_string());
-    args
-}
-
 async fn close_ssh_control_master(dest: &str, port: Option<u16>) {
     let Some(cp) = ssh_control_path() else {
         return;
@@ -3478,25 +4185,7 @@ fn close_ssh_control_master_sync(dest: &str, port: Option<u16>) {
         return;
     };
     let args = build_control_exit_args(&cp, dest, port);
-    let mut cmd = Command::new("ssh");
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let Ok(mut child) = cmd.spawn() else {
-        return;
-    };
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                kill_child_sync(child);
-                return;
-            }
-        }
-    }
+    let _ = run_command_sync_bounded("ssh", &args, CONTROL_MASTER_CLEANUP_EXIT_TIMEOUT, false);
 }
 
 async fn spawn_and_verify_ssh_tunnel(
@@ -3507,34 +4196,11 @@ async fn spawn_and_verify_ssh_tunnel(
     remote_port: u16,
     token: Option<&str>,
 ) -> Result<TunnelChildGuard> {
+    let _ = recover_stale_control_master(dest, ssh_port).await;
+    let cp = ssh_control_path();
+    let args = build_ssh_tunnel_args(dest, ssh_port, local_port, remote_port, cp.as_deref());
     let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-N",
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "ConnectTimeout=8",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "ControlPath=none",
-    ]);
-    if let Some(p) = ssh_port {
-        cmd.arg("-p").arg(p.to_string());
-    }
-    cmd.arg("-L")
-        .arg(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"))
-        .arg("--")
-        .arg(dest);
+    cmd.args(&args);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
@@ -3577,34 +4243,11 @@ async fn spawn_and_verify_tcp_port_forward(
     local_port: u16,
     remote_port: u16,
 ) -> Result<TunnelChildGuard> {
+    let _ = recover_stale_control_master(dest, ssh_port).await;
+    let cp = ssh_control_path();
+    let args = build_ssh_tunnel_args(dest, ssh_port, local_port, remote_port, cp.as_deref());
     let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-N",
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "ConnectTimeout=8",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "ControlPath=none",
-    ]);
-    if let Some(p) = ssh_port {
-        cmd.arg("-p").arg(p.to_string());
-    }
-    cmd.arg("-L")
-        .arg(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"))
-        .arg("--")
-        .arg(dest);
+    cmd.args(&args);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
@@ -3721,32 +4364,9 @@ async fn scp_bytes_to_remote(
     }
     let _cleanup = RemoveOnDrop(tmp_path.clone());
 
-    let mut args: Vec<String> = vec![
-        "-q".into(),
-        "-o".into(),
-        "BatchMode=yes".into(),
-        "-o".into(),
-        "ConnectTimeout=8".into(),
-        "-o".into(),
-        "StrictHostKeyChecking=accept-new".into(),
-    ];
-    if let Some(cp) = ssh_control_path() {
-        args.extend([
-            "-o".into(),
-            "ControlMaster=auto".into(),
-            "-o".into(),
-            format!("ControlPath={cp}"),
-            "-o".into(),
-            "ControlPersist=120".into(),
-        ]);
-    }
-    if let Some(p) = ssh_port {
-        args.push("-P".into());
-        args.push(p.to_string());
-    }
-    args.push("--".into());
-    args.push(tmp_path.to_string_lossy().into_owned());
-    args.push(format!("{dest}:{}", shell_quote(remote_dest_path)));
+    let _ = recover_stale_control_master(dest, ssh_port).await;
+    let cp = ssh_control_path();
+    let args = build_scp_args(dest, ssh_port, &tmp_path, remote_dest_path, cp.as_deref());
 
     let cap = run_tokio_command_bounded("scp", &args, None, Duration::from_secs(60), 4096).await?;
     if !cap.status.success() {
@@ -3761,6 +4381,347 @@ async fn scp_bytes_to_remote(
         );
     }
     Ok(())
+}
+
+/// Map `uname -s` / `uname -m` (or Rust `std::env::consts::{OS, ARCH}`) to the
+/// `jiaxux/gato` release platform asset identifier.
+pub fn uname_sm_to_platform(uname_s: &str, uname_m: &str) -> Result<&'static str> {
+    let os_norm = match uname_s.trim().to_ascii_lowercase().as_str() {
+        "linux" => "linux",
+        "darwin" | "macos" => "darwin",
+        other => bail!("unsupported remote OS '{other}'"),
+    };
+    let arch_norm = match uname_m.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" => "amd64",
+        "aarch64" | "arm64" => "arm64",
+        other => bail!("unsupported remote architecture '{other}'"),
+    };
+    Ok(match (os_norm, arch_norm) {
+        ("linux", "amd64") => "linux-amd64",
+        ("linux", "arm64") => "linux-arm64",
+        ("darwin", "amd64") => "darwin-amd64",
+        ("darwin", "arm64") => "darwin-arm64",
+        _ => unreachable!(),
+    })
+}
+
+pub fn current_platform_string() -> Result<&'static str> {
+    uname_sm_to_platform(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+pub fn release_tarball_url(version: &str, platform: &str) -> String {
+    let base = std::env::var("AOE_UPDATE_BASE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_RELEASE_BASE.to_string());
+    let clean_ver = version.trim().trim_start_matches('v');
+    format!("{base}/v{clean_ver}/gato-{platform}.tar.gz")
+}
+
+pub fn latest_release_tarball_url(platform: &str) -> String {
+    if let Ok(raw_base) = std::env::var("AOE_UPDATE_BASE_URL") {
+        let base = raw_base.trim().trim_end_matches('/');
+        if !base.is_empty() {
+            if let Some(prefix) = base.strip_suffix("/releases/download") {
+                return format!("{prefix}/releases/latest/download/gato-{platform}.tar.gz");
+            }
+            return format!("{base}/gato-{platform}.tar.gz");
+        }
+    }
+    format!("{DEFAULT_LATEST_RELEASE_BASE}/gato-{platform}.tar.gz")
+}
+
+/// Verify that a candidate binary's `--version` output identifies it as `gato`.
+pub fn verify_gato_version_output(stdout: &str) -> Option<String> {
+    let line = stdout.lines().next()?.trim();
+    if line.starts_with("gato ") {
+        Some(line.to_string())
+    } else {
+        None
+    }
+}
+
+fn find_verified_local_gato_binary() -> Option<PathBuf> {
+    let candidate = crate::env_path::resolve_binary("gato")?;
+    let (status, stdout) = run_command_sync_bounded(
+        &candidate.to_string_lossy(),
+        &["--version".to_string()],
+        Duration::from_secs(2),
+        true,
+    )?;
+    if !status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&stdout);
+    verify_gato_version_output(&text)?;
+    Some(candidate)
+}
+
+/// Shared single-line POSIX finalize + safe `gato serve` restart block executed
+/// after staging candidate binary at `"$CAND"` inside `$HOME/.local/bin/.gato-stage.*`.
+/// Verifies `--version` starts with `gato `, atomically swaps into
+/// `$HOME/.local/bin/gato`, and restarts ONLY `gato serve` (NEVER `gato __muxd`).
+const REMOTE_INSTALL_FINALIZE_SH: &str = r#"chmod 0755 "$CAND" || exit 1; VER="$("$CAND" --version 2>/dev/null | head -n1 | tr -d '\r' || true)"; case "$VER" in "gato "*) ;; *) printf 'GATO_INSTALL_ERR\tcandidate binary failed --version check (got: %s)\n' "$VER" >&2; exit 1 ;; esac; TARGET="$HOME/.local/bin/gato"; mv -f "$CAND" "$TARGET" || exit 1; RESTARTED=0; if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet gato-serve.service 2>/dev/null; then if systemctl --user restart gato-serve.service >/dev/null 2>&1; then RESTARTED=1; fi; else XDG="${XDG_CONFIG_HOME:-$HOME/.config}"; for d in "${GATO_APP_DIR:-}" "$XDG/gato" "$HOME/.gato" "$XDG/armada" "$HOME/.armada" "$XDG/agent-of-empires" "$HOME/.agent-of-empires"; do [ -n "$d" ] || continue; if [ -f "$d/serve.pid" ]; then pid="$(tr -d '[:space:]' < "$d/serve.pid" 2>/dev/null || true)"; if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then if "$TARGET" serve --restart >/dev/null 2>&1 </dev/null; then RESTARTED=1; fi; break; fi; fi; done; fi; printf 'GATO_INSTALL_OK\t%s\t%s\t%s\n' "$TARGET" "$VER" "$RESTARTED""#;
+
+pub fn build_remote_install_binary_command() -> String {
+    let script = format!(
+        "{REMOTE_PATH_EXPORT}; \
+mkdir -p \"$HOME/.local/bin\" || exit 1; \
+STAGE=\"$(mktemp -d \"$HOME/.local/bin/.gato-stage.XXXXXX\" 2>/dev/null || {{ d=\"$HOME/.local/bin/.gato-stage.$$\"; mkdir -p \"$d\" && printf '%s' \"$d\"; }})\" || exit 1; \
+trap 'rm -rf \"$STAGE\"' EXIT HUP INT TERM; \
+CAND=\"$STAGE/gato\"; \
+(umask 077 && cat > \"$CAND\") || exit 1; \
+{REMOTE_INSTALL_FINALIZE_SH}"
+    );
+    wrap_posix_sh(&script)
+}
+
+pub fn build_remote_install_release_command(url: &str, platform: &str) -> String {
+    let q_url = shell_quote(url);
+    let q_plat = shell_quote(platform);
+    let script = format!(
+        "{REMOTE_PATH_EXPORT}; \
+mkdir -p \"$HOME/.local/bin\" || exit 1; \
+STAGE=\"$(mktemp -d \"$HOME/.local/bin/.gato-stage.XXXXXX\" 2>/dev/null || {{ d=\"$HOME/.local/bin/.gato-stage.$$\"; mkdir -p \"$d\" && printf '%s' \"$d\"; }})\" || exit 1; \
+trap 'rm -rf \"$STAGE\"' EXIT HUP INT TERM; \
+TB=\"$STAGE/gato.tar.gz\"; \
+if command -v curl >/dev/null 2>&1; then curl -fsSL -o \"$TB\" {q_url} || {{ printf 'GATO_INSTALL_DOWNLOAD_ERR\\tcurl download failed\\n' >&2; exit 22; }}; \
+elif command -v wget >/dev/null 2>&1; then wget -qO \"$TB\" {q_url} || {{ printf 'GATO_INSTALL_DOWNLOAD_ERR\\twget download failed\\n' >&2; exit 22; }}; \
+else printf 'GATO_INSTALL_DOWNLOAD_ERR\\tneither curl nor wget available on remote host\\n' >&2; exit 22; fi; \
+tar xzf \"$TB\" -C \"$STAGE\" || {{ printf 'GATO_INSTALL_ERR\\ttar extraction failed\\n' >&2; exit 1; }}; \
+PLAT={q_plat}; \
+if [ -f \"$STAGE/gato\" ]; then CAND=\"$STAGE/gato\"; \
+elif [ -f \"$STAGE/gato-$PLAT\" ]; then CAND=\"$STAGE/gato-$PLAT\"; \
+else printf 'GATO_INSTALL_ERR\\textracted release tarball did not contain gato binary\\n' >&2; exit 1; fi; \
+{REMOTE_INSTALL_FINALIZE_SH}"
+    );
+    wrap_posix_sh(&script)
+}
+
+pub fn build_remote_install_tarball_stdin_command(platform: &str) -> String {
+    let q_plat = shell_quote(platform);
+    let script = format!(
+        "{REMOTE_PATH_EXPORT}; \
+mkdir -p \"$HOME/.local/bin\" || exit 1; \
+STAGE=\"$(mktemp -d \"$HOME/.local/bin/.gato-stage.XXXXXX\" 2>/dev/null || {{ d=\"$HOME/.local/bin/.gato-stage.$$\"; mkdir -p \"$d\" && printf '%s' \"$d\"; }})\" || exit 1; \
+trap 'rm -rf \"$STAGE\"' EXIT HUP INT TERM; \
+TB=\"$STAGE/gato.tar.gz\"; \
+(umask 077 && cat > \"$TB\") || exit 1; \
+tar xzf \"$TB\" -C \"$STAGE\" || {{ printf 'GATO_INSTALL_ERR\\ttar extraction failed\\n' >&2; exit 1; }}; \
+PLAT={q_plat}; \
+if [ -f \"$STAGE/gato\" ]; then CAND=\"$STAGE/gato\"; \
+elif [ -f \"$STAGE/gato-$PLAT\" ]; then CAND=\"$STAGE/gato-$PLAT\"; \
+else printf 'GATO_INSTALL_ERR\\textracted release tarball did not contain gato binary\\n' >&2; exit 1; fi; \
+{REMOTE_INSTALL_FINALIZE_SH}"
+    );
+    wrap_posix_sh(&script)
+}
+
+fn parse_remote_uname_output(stdout: &str) -> Result<(String, String)> {
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix("GATO_UNAME\t") {
+            let parts: Vec<&str> = rest.split('\t').collect();
+            if parts.len() >= 2 {
+                return Ok((parts[0].trim().to_string(), parts[1].trim().to_string()));
+            }
+        }
+    }
+    bail!("Failed to determine remote OS/architecture via uname")
+}
+
+fn parse_remote_install_output(
+    stdout: &str,
+    host: &str,
+    platform: &str,
+    source: &str,
+) -> Result<RemoteGatoInstallResult> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("GATO_INSTALL_ERR\t") {
+            bail!("{}", rest.trim());
+        }
+        if let Some(rest) = trimmed.strip_prefix("GATO_INSTALL_DOWNLOAD_ERR\t") {
+            bail!("{}", rest.trim());
+        }
+        if let Some(rest) = trimmed.strip_prefix("GATO_INSTALL_OK\t") {
+            let parts: Vec<&str> = rest.split('\t').collect();
+            if parts.len() >= 3 {
+                let remote_bin = parts[0].trim().to_string();
+                let version = parts[1].trim().to_string();
+                let serve_restarted = parts[2].trim() == "1";
+                if !version.starts_with("gato ") {
+                    bail!("Remote installer reported unexpected version '{version}'");
+                }
+                return Ok(RemoteGatoInstallResult {
+                    host: host.to_string(),
+                    remote_bin,
+                    platform: platform.to_string(),
+                    version,
+                    source: source.to_string(),
+                    serve_restarted,
+                    status: None,
+                });
+            }
+        }
+    }
+    bail!("Unexpected response from remote gato installer")
+}
+
+async fn download_release_tarball_bytes(url: &str) -> Result<Vec<u8>> {
+    let client = Client::builder()
+        .user_agent("gato")
+        .timeout(REMOTE_INSTALL_TIMEOUT)
+        .build()
+        .context("failed to build HTTP client for release download")?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("failed to download release tarball from '{url}'"))?;
+    if !resp.status().is_success() {
+        bail!(
+            "failed to download release tarball from '{url}': HTTP {}",
+            resp.status()
+        );
+    }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_REMOTE_INSTALL_BYTES as u64 {
+            bail!(
+                "release tarball exceeds {} MiB limit",
+                MAX_REMOTE_INSTALL_BYTES / (1024 * 1024)
+            );
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .with_context(|| format!("error reading release tarball from '{url}'"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_REMOTE_INSTALL_BYTES {
+            bail!(
+                "release tarball exceeds {} MiB limit",
+                MAX_REMOTE_INSTALL_BYTES / (1024 * 1024)
+            );
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.is_empty() {
+        bail!("downloaded release tarball from '{url}' was empty");
+    }
+    Ok(buf)
+}
+
+/// Install or upgrade `gato` on a remote SSH host into `~/.local/bin/gato`.
+///
+/// - When `!from_release` and the remote OS/architecture matches the local host
+///   with a verified local `gato` binary (`--version` starts with `"gato "`),
+///   streams the local binary directly over SSH stdin.
+/// - Otherwise downloads the matching `jiaxux/gato` release tarball directly on
+///   the remote host via `curl`/`wget` (falling back to local download + SSH
+///   stdin upload for firewalled remotes).
+/// - Validates `--version` starts with `"gato "`, performs an atomic same-FS
+///   `mv -f` into `~/.local/bin/gato`, and safely restarts ONLY `gato serve`
+///   without touching `gato __muxd` or tmux panes.
+pub async fn install_or_upgrade_remote_gato(
+    raw_host: &str,
+    from_release: bool,
+) -> Result<RemoteGatoInstallResult> {
+    let host = raw_host.trim();
+    let (dest, ssh_port) = parse_ssh_destination(host)?;
+    let _ = recover_stale_control_master(&dest, ssh_port).await;
+
+    let uname_cmd = wrap_posix_sh(
+        "printf 'GATO_UNAME\\t%s\\t%s\\n' \"$(uname -s 2>/dev/null || echo unknown)\" \"$(uname -m 2>/dev/null || echo unknown)\"",
+    );
+    let uname_out = run_remote_ssh_command(
+        &dest,
+        ssh_port,
+        &uname_cmd,
+        None,
+        REMOTE_CLI_CMD_TIMEOUT,
+        64 * 1024,
+    )
+    .await
+    .with_context(|| format!("Failed to probe OS/architecture on '{host}'"))?;
+    let (uname_s, uname_m) = parse_remote_uname_output(&uname_out)?;
+    let remote_platform = uname_sm_to_platform(&uname_s, &uname_m)?;
+
+    // Path A: Same-architecture local binary upload when available & not forced from release.
+    if !from_release && current_platform_string().ok() == Some(remote_platform) {
+        if let Some(local_bin) = tokio::task::spawn_blocking(find_verified_local_gato_binary)
+            .await
+            .ok()
+            .flatten()
+        {
+            let bytes = tokio::fs::read(&local_bin).await.with_context(|| {
+                format!(
+                    "failed to read local gato binary at '{}'",
+                    local_bin.display()
+                )
+            })?;
+            if !bytes.is_empty() && bytes.len() <= MAX_REMOTE_INSTALL_BYTES {
+                let install_cmd = build_remote_install_binary_command();
+                let out = run_remote_ssh_command(
+                    &dest,
+                    ssh_port,
+                    &install_cmd,
+                    Some(&bytes),
+                    REMOTE_INSTALL_TIMEOUT,
+                    64 * 1024,
+                )
+                .await
+                .with_context(|| format!("Failed to upload local gato binary to '{host}'"))?;
+                return parse_remote_install_output(&out, host, remote_platform, "local_upload");
+            }
+        }
+    }
+
+    // Path B1: Direct remote download of `jiaxux/gato` release tarball.
+    let url = latest_release_tarball_url(remote_platform);
+    let remote_dl_cmd = build_remote_install_release_command(&url, remote_platform);
+    match run_remote_ssh_command(
+        &dest,
+        ssh_port,
+        &remote_dl_cmd,
+        None,
+        REMOTE_INSTALL_TIMEOUT,
+        64 * 1024,
+    )
+    .await
+    {
+        Ok(out) => parse_remote_install_output(&out, host, remote_platform, "remote_release"),
+        Err(remote_err) => {
+            let err_str = remote_err.to_string();
+            if matches!(
+                classify_ssh_auth_failure(&err_str),
+                SshAuthFailureKind::NeedsLogin | SshAuthFailureKind::HostKeyFailed
+            ) {
+                return Err(remote_err);
+            }
+            // Path B2: Firewalled remote fallback — download locally via reqwest and pipe over SSH stdin.
+            tracing::warn!(
+                host = %host,
+                platform = remote_platform,
+                error = %remote_err,
+                "Remote release download failed; falling back to local download + SSH stdin upload"
+            );
+            let tarball_bytes = download_release_tarball_bytes(&url).await?;
+            let stdin_cmd = build_remote_install_tarball_stdin_command(remote_platform);
+            let out = run_remote_ssh_command(
+                &dest,
+                ssh_port,
+                &stdin_cmd,
+                Some(&tarball_bytes),
+                REMOTE_INSTALL_TIMEOUT,
+                64 * 1024,
+            )
+            .await
+            .with_context(|| format!("Failed to install gato tarball on '{host}' via SSH"))?;
+            parse_remote_install_output(&out, host, remote_platform, "local_release_upload")
+        }
+    }
 }
 
 enum DaemonFetchError {
@@ -3951,8 +4912,7 @@ mod tests {
 
     #[test]
     fn parses_daemon_and_cli_bootstrap_outputs_and_errors() {
-        let daemon_out =
-            "welcome banner\nGATO_REMOTE_DAEMON\t41234\tsecret-tok\t/home/u/.local/bin/gato\tgpu01\n";
+        let daemon_out = "welcome banner\nGATO_REMOTE_LINGER\tyes\nGATO_REMOTE_DAEMON\t41234\tsecret-tok\t/home/u/.local/bin/gato\tgpu01\n";
         assert_eq!(
             parse_bootstrap_output(daemon_out).unwrap(),
             BootstrapOutcome::Daemon {
@@ -3960,19 +4920,22 @@ mod tests {
                 token: Some("secret-tok".to_string()),
                 remote_bin: "/home/u/.local/bin/gato".to_string(),
                 remote_hostname: "gpu01".to_string(),
+                linger_status: Some("yes".to_string()),
             }
         );
 
-        let cli_out = "GATO_REMOTE_CLI_ONLY\t/usr/local/bin/gato\tbox2\nGATO_REMOTE_LIST_BEGIN\n[{\"id\":\"s1\",\"title\":\"train\",\"path\":\"/repo\",\"tool\":\"claude\",\"profile\":\"main\",\"state\":\"live\",\"created_at\":\"2026-12-01T00:00:00Z\"}]\nGATO_REMOTE_LIST_END\n";
+        let cli_out = "GATO_REMOTE_LINGER\tno\nGATO_REMOTE_CLI_ONLY\t/usr/local/bin/gato\tbox2\nGATO_REMOTE_LIST_BEGIN\n[{\"id\":\"s1\",\"title\":\"train\",\"path\":\"/repo\",\"tool\":\"claude\",\"profile\":\"main\",\"state\":\"live\",\"created_at\":\"2026-12-01T00:00:00Z\"}]\nGATO_REMOTE_LIST_END\n";
         let cli = parse_bootstrap_output(cli_out).unwrap();
         match cli {
             BootstrapOutcome::CliOnly {
                 remote_bin,
                 remote_hostname,
                 sessions_json,
+                linger_status,
             } => {
                 assert_eq!(remote_bin, "/usr/local/bin/gato");
                 assert_eq!(remote_hostname, "box2");
+                assert_eq!(linger_status.as_deref(), Some("no"));
                 let parsed = parse_cli_sessions_json("box2", None, &sessions_json);
                 assert_eq!(parsed.len(), 1);
                 assert_eq!(parsed[0].id, "remote::box2::s1");
@@ -3984,6 +4947,18 @@ mod tests {
             }
             _ => panic!("expected CliOnly"),
         }
+
+        let missing_out =
+            "GATO_REMOTE_LINGER\tenabled\nGATO_REMOTE_MISSING\tLinux\tx86_64\tgpu09\n";
+        assert_eq!(
+            parse_bootstrap_output(missing_out).unwrap(),
+            BootstrapOutcome::Missing {
+                uname_s: "Linux".to_string(),
+                uname_m: "x86_64".to_string(),
+                remote_hostname: "gpu09".to_string(),
+                linger_status: Some("enabled".to_string()),
+            }
+        );
 
         let err_out = "GATO_REMOTE_ERR\tgato CLI not found on remote machine PATH\n";
         assert!(parse_bootstrap_output(err_out)
@@ -4036,6 +5011,7 @@ mod tests {
                 auto_connect: true,
                 remote_bin: Some("/home/u/.local/bin/gato".to_string()),
                 last_connected_at: Some("2026-12-06T12:00:00Z".to_string()),
+                via: None,
             },
             RemoteMachineConfig {
                 host: "ubuntu@10.0.0.8:2222".to_string(),
@@ -4043,6 +5019,7 @@ mod tests {
                 auto_connect: false,
                 remote_bin: None,
                 last_connected_at: None,
+                via: Some("gcloud compute ssh gpu-box --".to_string()),
             },
         ];
         save_remote_machines_config(tmp.path(), &configs).unwrap();
@@ -4327,6 +5304,7 @@ mod tests {
             auto_connect: true,
             remote_bin: None,
             last_connected_at: None,
+            via: None,
         };
         save_remote_machines_config(tmp.path(), &[cfg]).unwrap();
         let mgr = Arc::new(RemoteMachineManager::new(tmp.path().to_path_buf()));
@@ -4409,6 +5387,7 @@ mod tests {
             auto_connect: true,
             remote_bin: None,
             last_connected_at: None,
+            via: None,
         };
         save_remote_machines_config(tmp.path(), &[cfg]).unwrap();
         let mgr = RemoteMachineManager::new(tmp.path().to_path_buf());
@@ -4574,10 +5553,20 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let syntax = Command::new("/bin/sh")
-                .args(["-n", "-c", &lg])
-                .output()
-                .expect("run /bin/sh -n");
+            let mut sh_check = Command::new("/bin/sh")
+                .arg("-n")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn /bin/sh -n");
+            sh_check
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(lg.as_bytes())
+                .unwrap();
+            let syntax = sh_check.wait_with_output().unwrap();
             assert!(
                 syntax.status.success(),
                 "remote lazygit wrapper failed /bin/sh -n: {}",
@@ -4732,5 +5721,448 @@ mod tests {
             !leak_out.status.success(),
             "symlink file escape must be rejected by remote read script"
         );
+    }
+
+    #[test]
+    fn canonical_remote_path_export_and_bootstrap_cover_all_managers_and_sentinels() {
+        assert!(!REMOTE_PATH_EXPORT.contains('\n'));
+        for expected in [
+            "$HOME/.local/bin",
+            "$HOME/.cargo/bin",
+            "$HOME/go/bin",
+            "$HOME/.bun/bin",
+            "$HOME/.volta/bin",
+            "$HOME/.local/share/mise/shims",
+            "$HOME/.mise/shims",
+            "$HOME/.asdf/shims",
+            "$HOME/.npm-global/bin",
+            "$HOME/.fnm/aliases/default/bin",
+            "$HOME/.local/share/fnm/aliases/default/bin",
+            "$HOME/miniforge3/bin",
+            "$HOME/mambaforge/bin",
+            "$HOME/miniconda3/bin",
+            "$HOME/anaconda3/bin",
+            "$HOME/.conda/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+            "/home/linuxbrew/.linuxbrew/sbin",
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            ".nvm/versions/node",
+            "fnm/node-versions",
+        ] {
+            assert!(
+                REMOTE_PATH_EXPORT.contains(expected),
+                "REMOTE_PATH_EXPORT missing {expected}"
+            );
+        }
+
+        assert!(REMOTE_BOOTSTRAP_SCRIPT.contains(REMOTE_PATH_EXPORT));
+        assert!(REMOTE_BOOTSTRAP_SCRIPT.contains("GATO_REMOTE_LINGER"));
+        assert!(REMOTE_BOOTSTRAP_SCRIPT.contains("GATO_REMOTE_MISSING"));
+        assert!(REMOTE_BOOTSTRAP_SCRIPT.contains("loginctl"));
+
+        #[cfg(unix)]
+        {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path();
+            fs::create_dir_all(home.join(".nvm/versions/node/v9.11.2/bin")).unwrap();
+            fs::create_dir_all(home.join(".nvm/versions/node/v22.14.0/bin")).unwrap();
+            fs::create_dir_all(
+                home.join(".local/share/fnm/node-versions/v20.11.0/installation/bin"),
+            )
+            .unwrap();
+
+            // Must pass strict POSIX `sh -eu` with no unbound variables or non-zero glob loops.
+            let out = Command::new("/bin/sh")
+                .args([
+                    "-eu",
+                    "-c",
+                    &format!("{REMOTE_PATH_EXPORT}; printf '%s' \"$PATH\""),
+                ])
+                .env("HOME", home)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .expect("run REMOTE_PATH_EXPORT under /bin/sh -eu");
+            assert!(
+                out.status.success(),
+                "REMOTE_PATH_EXPORT failed under /bin/sh -eu: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let resolved_path = String::from_utf8_lossy(&out.stdout);
+            assert!(resolved_path.contains("/home/linuxbrew/.linuxbrew/bin"));
+            assert!(resolved_path.contains("/home/linuxbrew/.linuxbrew/sbin"));
+            assert!(resolved_path.contains(".nvm/versions/node/v22.14.0/bin"));
+            assert!(!resolved_path.contains(".nvm/versions/node/v9.11.2/bin"));
+            assert!(resolved_path.contains("fnm/node-versions/v20.11.0/installation/bin"));
+
+            // Bootstrap script itself must pass `/bin/sh -n`.
+            let mut sh_check = Command::new("/bin/sh")
+                .arg("-n")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn /bin/sh -n");
+            sh_check
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(REMOTE_BOOTSTRAP_SCRIPT.as_bytes())
+                .unwrap();
+            let boot_syntax = sh_check.wait_with_output().unwrap();
+            assert!(
+                boot_syntax.status.success(),
+                "REMOTE_BOOTSTRAP_SCRIPT failed /bin/sh -n: {}",
+                String::from_utf8_lossy(&boot_syntax.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn unified_ssh_and_scp_arg_builders_enforce_control_master_and_keepalives() {
+        let cp = Some("/tmp/gato-cm-1000/%C");
+        let cmd_args = build_remote_ssh_command_args("gpu-box", Some(2222), "echo ok", cp);
+        let boot_args = build_remote_bootstrap_args("gpu-box", Some(2222), cp);
+        let tunnel_args = build_ssh_tunnel_args("gpu-box", Some(2222), 18000, 18080, cp);
+        let scp_args = build_scp_args("gpu-box", Some(2222), Path::new("/tmp/a.bin"), "/tmp/b", cp);
+
+        for (label, args) in [
+            ("ssh_cmd", &cmd_args),
+            ("bootstrap", &boot_args),
+            ("tunnel", &tunnel_args),
+            ("scp", &scp_args),
+        ] {
+            for required in [
+                "BatchMode=yes",
+                "ServerAliveInterval=10",
+                "ServerAliveCountMax=3",
+                "TCPKeepAlive=no",
+                "ControlMaster=auto",
+                "ControlPath=/tmp/gato-cm-1000/%C",
+                "ControlPersist=600",
+            ] {
+                assert!(
+                    args.iter().any(|a| a == required),
+                    "{label} missing unified option {required}: {args:?}"
+                );
+            }
+        }
+
+        // Fallback when ControlPath is unavailable must cleanly disable ControlMaster.
+        let fallback_boot = build_remote_bootstrap_args("gpu-box", None, None);
+        assert!(fallback_boot.iter().any(|a| a == "ControlMaster=no"));
+        assert!(fallback_boot.iter().any(|a| a == "ControlPath=none"));
+        assert!(fallback_boot.iter().any(|a| a == "ServerAliveInterval=10"));
+        assert!(fallback_boot.iter().any(|a| a == "ServerAliveCountMax=3"));
+        assert!(fallback_boot.iter().any(|a| a == "TCPKeepAlive=no"));
+    }
+
+    #[test]
+    fn control_socket_confinement_accepts_only_direct_children_under_control_dir() {
+        let dir = Path::new("/tmp/gato-cm-1001");
+        let valid_out = "host gpu-box\ncontrolpath /tmp/gato-cm-1001/45362766664c78e83c01bf947227cea549470e92\nport 22\n";
+        assert_eq!(
+            parse_and_confine_control_socket_path(valid_out, dir),
+            Some(PathBuf::from(
+                "/tmp/gato-cm-1001/45362766664c78e83c01bf947227cea549470e92"
+            ))
+        );
+
+        // Reject traversal, foreign directories, none, unexpanded `%C`, nested subdirs.
+        assert_eq!(
+            parse_and_confine_control_socket_path("controlpath none\n", dir),
+            None
+        );
+        assert_eq!(
+            parse_and_confine_control_socket_path(
+                "controlpath /tmp/gato-cm-1001/../etc/passwd\n",
+                dir
+            ),
+            None
+        );
+        assert_eq!(
+            parse_and_confine_control_socket_path("controlpath /tmp/gato-cm-1001/sub/sock\n", dir),
+            None
+        );
+        assert_eq!(
+            parse_and_confine_control_socket_path("controlpath /tmp/other-dir/abc\n", dir),
+            None
+        );
+        assert_eq!(
+            parse_and_confine_control_socket_path("controlpath /tmp/gato-cm-1001/%C\n", dir),
+            None
+        );
+    }
+
+    #[test]
+    fn classifies_mfa_password_host_key_and_other_ssh_failures() {
+        assert_eq!(
+            classify_ssh_auth_failure("Permission denied (publickey,keyboard-interactive)."),
+            SshAuthFailureKind::NeedsLogin
+        );
+        assert_eq!(
+            classify_ssh_auth_failure(
+                "Authenticated with partial success.\nPermission denied (keyboard-interactive)."
+            ),
+            SshAuthFailureKind::NeedsLogin
+        );
+        assert_eq!(
+            classify_ssh_auth_failure("Permission denied (publickey,password)."),
+            SshAuthFailureKind::NeedsLogin
+        );
+        assert_eq!(
+            classify_ssh_auth_failure("Enter passphrase for key '/Users/dev/.ssh/id_ed25519':"),
+            SshAuthFailureKind::NeedsLogin
+        );
+        assert_eq!(
+            classify_ssh_auth_failure("Confirm user presence for key ED25519-SK"),
+            SshAuthFailureKind::NeedsLogin
+        );
+        assert_eq!(
+            classify_ssh_auth_failure("Received disconnect: Too many authentication failures"),
+            SshAuthFailureKind::NeedsLogin
+        );
+        assert_eq!(
+            classify_ssh_auth_failure("Host key verification failed."),
+            SshAuthFailureKind::HostKeyFailed
+        );
+        assert_eq!(
+            classify_ssh_auth_failure("REMOTE HOST IDENTIFICATION HAS CHANGED!"),
+            SshAuthFailureKind::HostKeyFailed
+        );
+        assert_eq!(
+            classify_ssh_auth_failure("ssh: connect to host 10.0.0.1 port 22: Connection refused"),
+            SshAuthFailureKind::Other
+        );
+        assert_eq!(
+            classify_ssh_auth_failure("Permission denied (publickey)."),
+            SshAuthFailureKind::Other
+        );
+    }
+
+    #[test]
+    fn linger_warning_and_needs_login_slow_backoff_behave_correctly() {
+        assert!(linger_warning_for_status(Some("no"), "gpu-box")
+            .unwrap()
+            .contains("loginctl enable-linger"));
+        assert_eq!(linger_warning_for_status(Some("yes"), "gpu-box"), None);
+        assert_eq!(linger_warning_for_status(Some("enabled"), "gpu-box"), None);
+        assert_eq!(linger_warning_for_status(Some("na"), "gpu-box"), None);
+        assert_eq!(linger_warning_for_status(Some("unknown"), "gpu-box"), None);
+        assert_eq!(linger_warning_for_status(None, "gpu-box"), None);
+
+        let mut rt = MachineRuntime::from_config(RemoteMachineConfig {
+            host: "mfa-host".to_string(),
+            label: "MFA".to_string(),
+            auto_connect: true,
+            remote_bin: None,
+            last_connected_at: None,
+            via: None,
+        });
+        rt.record_needs_login_backoff();
+        assert_eq!(rt.reconnect_backoff_secs, 600);
+        rt.record_needs_login_backoff();
+        assert_eq!(rt.reconnect_backoff_secs, 1200);
+        rt.record_needs_login_backoff();
+        assert_eq!(rt.reconnect_backoff_secs, 1800);
+        rt.record_needs_login_backoff();
+        assert_eq!(rt.reconnect_backoff_secs, 1800);
+    }
+
+    #[tokio::test]
+    async fn auto_connect_respects_needs_login_slow_backoff_when_no_control_master_exists() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = RemoteMachineConfig {
+            host: "127.0.0.1:1".to_string(),
+            label: "MFA Box".to_string(),
+            auto_connect: true,
+            remote_bin: None,
+            last_connected_at: None,
+            via: None,
+        };
+        save_remote_machines_config(tmp.path(), &[cfg]).unwrap();
+        let mgr = Arc::new(RemoteMachineManager::new(tmp.path().to_path_buf()));
+
+        {
+            let mut map = mgr.machines.write().await;
+            let rt = map.get_mut("127.0.0.1:1").unwrap();
+            rt.status = "needs_login".to_string();
+            rt.needs_login = true;
+            rt.mode = "none".to_string();
+            rt.error = Some("Interactive SSH login required".to_string());
+            rt.record_needs_login_backoff();
+        }
+
+        // With no live ControlMaster socket, background auto-connect must passively check
+        // locally (zero network dials) and leave the machine untouched in `needs_login`.
+        let changed = mgr.auto_connect_enabled_machines().await;
+        assert!(!changed);
+        let statuses = mgr.list_statuses().await;
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].status, "needs_login");
+        assert!(statuses[0].needs_login);
+    }
+
+    #[test]
+    fn remote_install_helpers_validate_platforms_versions_and_scripts() {
+        assert_eq!(
+            uname_sm_to_platform("Linux", "x86_64").unwrap(),
+            "linux-amd64"
+        );
+        assert_eq!(
+            uname_sm_to_platform("Linux", "aarch64").unwrap(),
+            "linux-arm64"
+        );
+        assert_eq!(
+            uname_sm_to_platform("Darwin", "x86_64").unwrap(),
+            "darwin-amd64"
+        );
+        assert_eq!(
+            uname_sm_to_platform("Darwin", "arm64").unwrap(),
+            "darwin-arm64"
+        );
+        assert!(uname_sm_to_platform("FreeBSD", "x86_64").is_err());
+        assert!(uname_sm_to_platform("Linux", "riscv64").is_err());
+
+        assert_eq!(
+            verify_gato_version_output("gato 0.5.1\n"),
+            Some("gato 0.5.1".to_string())
+        );
+        assert_eq!(verify_gato_version_output("aoe 0.5.1\n"), None);
+        assert_eq!(verify_gato_version_output(""), None);
+
+        let parsed_ok = parse_remote_install_output(
+            "MOTD\nGATO_INSTALL_OK\t/home/u/.local/bin/gato\tgato 0.5.2\t1\n",
+            "gpu-box",
+            "linux-amd64",
+            "local_upload",
+        )
+        .unwrap();
+        assert_eq!(parsed_ok.remote_bin, "/home/u/.local/bin/gato");
+        assert_eq!(parsed_ok.version, "gato 0.5.2");
+        assert!(parsed_ok.serve_restarted);
+        assert_eq!(parsed_ok.source, "local_upload");
+
+        assert!(parse_remote_install_output(
+            "GATO_INSTALL_OK\t/home/u/.local/bin/gato\taoe 0.5.2\t0\n",
+            "gpu-box",
+            "linux-amd64",
+            "local_upload",
+        )
+        .is_err());
+        assert!(parse_remote_install_output(
+            "GATO_INSTALL_ERR\tcandidate binary failed --version check\n",
+            "gpu-box",
+            "linux-amd64",
+            "local_upload",
+        )
+        .is_err());
+
+        let bin_cmd = build_remote_install_binary_command();
+        let rel_cmd = build_remote_install_release_command(
+            "https://github.com/jiaxux/gato/releases/latest/download/gato-linux-amd64.tar.gz",
+            "linux-amd64",
+        );
+        let stdin_tb_cmd = build_remote_install_tarball_stdin_command("linux-amd64");
+
+        for cmd in [&bin_cmd, &rel_cmd, &stdin_tb_cmd] {
+            assert!(cmd.starts_with("/bin/sh -c "));
+            assert!(!cmd.contains('\n'));
+            assert!(cmd.contains("mv -f"));
+            assert!(cmd.contains("serve --restart"));
+            assert!(cmd.contains("gato-serve.service"));
+            assert!(!cmd.contains("__muxd"));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for cmd in [&bin_cmd, &rel_cmd, &stdin_tb_cmd] {
+                let mut sh_check = Command::new("/bin/sh")
+                    .arg("-n")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn /bin/sh -n");
+                sh_check
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(cmd.as_bytes())
+                    .unwrap();
+                let syntax = sh_check.wait_with_output().unwrap();
+                assert!(
+                    syntax.status.success(),
+                    "install script failed /bin/sh -n: {}",
+                    String::from_utf8_lossy(&syntax.stderr)
+                );
+            }
+
+            // Execute binary-stdin install end-to-end against a temp HOME:
+            // 1. Non-gato binary must be rejected and NOT placed at ~/.local/bin/gato.
+            let tmp = TempDir::new().unwrap();
+            let bad_bin = b"#!/bin/sh\necho 'aoe 0.1.0'\n";
+            let mut bad_child = Command::new("/bin/sh")
+                .args(["-c", &bin_cmd])
+                .env("HOME", tmp.path())
+                .env("XDG_CONFIG_HOME", tmp.path().join(".config"))
+                .env_remove("GATO_APP_DIR")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .env_remove("XDG_RUNTIME_DIR")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            bad_child.stdin.take().unwrap().write_all(bad_bin).unwrap();
+            let bad_out = bad_child.wait_with_output().unwrap();
+            assert!(!bad_out.status.success());
+            assert!(!tmp.path().join(".local/bin/gato").exists());
+
+            // 2. Valid `gato ` binary must be installed atomically with 0755 perms.
+            let good_bin = b"#!/bin/sh\necho 'gato 0.9.9'\n";
+            let mut good_child = Command::new("/bin/sh")
+                .args(["-c", &bin_cmd])
+                .env("HOME", tmp.path())
+                .env("XDG_CONFIG_HOME", tmp.path().join(".config"))
+                .env_remove("GATO_APP_DIR")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .env_remove("XDG_RUNTIME_DIR")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            good_child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(good_bin)
+                .unwrap();
+            let good_out = good_child.wait_with_output().unwrap();
+            assert!(
+                good_out.status.success(),
+                "good binary install failed: stderr={}",
+                String::from_utf8_lossy(&good_out.stderr)
+            );
+            let installed = tmp.path().join(".local/bin/gato");
+            assert!(installed.is_file());
+            assert_eq!(
+                fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            let parsed = parse_remote_install_output(
+                &String::from_utf8_lossy(&good_out.stdout),
+                "gpu-box",
+                "linux-amd64",
+                "local_upload",
+            )
+            .unwrap();
+            assert_eq!(parsed.version, "gato 0.9.9");
+            assert!(!parsed.serve_restarted);
+        }
     }
 }

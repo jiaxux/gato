@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import type { ChatMessage } from "../../lib/api";
+import { useIosEdgeSwipeGuard } from "../../hooks/useIosEdgeSwipeGuard";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { getAgentIconUrl } from "../../lib/agentIcons";
 import { writeClipboard } from "../../lib/clipboard";
@@ -590,6 +591,7 @@ export function MobileChatTimeline({
   const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const [actionsSeq, setActionsSeq] = useState<number | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useIosEdgeSwipeGuard();
   const { keyboardOpen, viewportHeight } = useMobileKeyboard();
 
   useEffect(() => {

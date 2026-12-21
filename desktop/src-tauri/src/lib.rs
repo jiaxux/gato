@@ -40,11 +40,12 @@ use crate::models::{
     GitMergePrResponse, GitPrChecksResponse, GitPushResponse, InstructChatPayload,
     InstructChatResponse, LazygitThemeInput, LazygitThemeSyncResponse, LocalMediaInfo,
     NotificationSoundsResponse, OkResponse, PasteImageResponse, ProfileInfo, PromptQueueResponse,
-    PtyAttachResult, PtyEvent, PtyPaneKind, RemoteMachineStatus, RestoreCheckpointResponse,
-    SendChatPayload, SendChatResponse, SessionChatTimeline, SessionDirResponse,
-    SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse, SessionUsageResponse,
-    SessionsEnvelope, SideQuestionEvent, SideQuestionRequest, SshHostEntry, StagedFileResult,
-    ThemePalette, ThemeSummary, WorkspaceCheckpointsResponse, WorkspaceMediaEntry,
+    PtyAttachResult, PtyEvent, PtyPaneKind, RemoteGatoInstallResult, RemoteMachineStatus,
+    RestoreCheckpointResponse, SendChatPayload, SendChatResponse, SessionChatTimeline,
+    SessionDirResponse, SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse,
+    SessionUsageResponse, SessionsEnvelope, SideQuestionEvent, SideQuestionRequest, SshHostEntry,
+    StagedFileResult, ThemePalette, ThemeSummary, WorkspaceCheckpointsResponse,
+    WorkspaceMediaEntry,
 };
 use crate::pty_pool::{AttachMode, AttachRequest, PtyPool, SharedPtyPool};
 use crate::remote_machines::{
@@ -327,6 +328,26 @@ async fn sync_remote_machines(
         serde_json::json!({ "reason": "remote-sync" }),
     );
     Ok(statuses)
+}
+
+#[tauri::command]
+async fn install_remote_machine_gato(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    host: String,
+    from_release: Option<bool>,
+) -> Result<RemoteGatoInstallResult, String> {
+    let res = state
+        .remote_machines
+        .install_remote_gato(&host, from_release.unwrap_or(false))
+        .await;
+    let statuses = state.remote_machines.list_statuses().await;
+    let _ = app.emit("gato:remote-machines-changed", &statuses);
+    let _ = app.emit(
+        "gato:sessions-changed",
+        serde_json::json!({ "reason": "remote-install" }),
+    );
+    res.map_err(|e| e.to_string())
 }
 
 // ============================================================================
@@ -2318,6 +2339,7 @@ pub fn run() {
             remove_remote_machine,
             set_remote_machine_auto_connect,
             sync_remote_machines,
+            install_remote_machine_gato,
             list_sessions,
             create_session,
             start_session,

@@ -11,8 +11,10 @@ use super::acp::AcpCommands;
 use super::add::AddArgs;
 use super::chat::ChatCommands;
 use super::cityhall::CityHallCommands;
+use super::connect::ConnectArgs;
 use super::extract_session_id::ExtractSessionIdArgs;
 use super::fleet::FleetArgs;
+use super::forward::ForwardArgs;
 use super::group::GroupCommands;
 use super::init::InitArgs;
 use super::killall::KillallArgs;
@@ -20,6 +22,7 @@ use super::list::ListArgs;
 #[cfg(feature = "serve")]
 use super::log_level::LogLevelArgs;
 use super::logs::LogsArgs;
+use super::machine::MachineCommands;
 use super::mcp::McpCommands;
 use super::mux::MuxCommands;
 use super::plugin::PluginCommands;
@@ -34,6 +37,7 @@ use super::session::SessionCommands;
 use super::settings::SettingsCommands;
 use super::skill::SkillCommands;
 use super::sounds::SoundsCommands;
+use super::ssh::SshCommands;
 use super::status::StatusArgs;
 use super::telemetry::TelemetryCommands;
 use super::theme::ThemeCommands;
@@ -253,6 +257,24 @@ pub enum Commands {
     #[command(name = "__extract-session-id", hide = true)]
     ExtractSessionId(ExtractSessionIdArgs),
 
+    /// Manage remote SSH / stdio-bridged machines (shared with Gato Desktop)
+    Machine {
+        #[command(subcommand)]
+        command: MachineCommands,
+    },
+
+    /// Interactive SSH authentication and shared ControlMaster management
+    Ssh {
+        #[command(subcommand)]
+        command: SshCommands,
+    },
+
+    /// Forward local loopback ports to a remote machine over SSH or `--via` stdio
+    Forward(ForwardArgs),
+
+    /// Bridge a remote `gato` daemon or loopback port over framed stdio (`ssh -T`, `docker exec -i`, `kubectl exec -i`, etc.)
+    Connect(ConnectArgs),
+
     /// Uninstall Gato
     Uninstall(UninstallArgs),
 
@@ -308,6 +330,10 @@ pub const CLI_COMMAND_NAMES: &[&str] = &[
     "serve",
     "url",
     "acp",
+    "machine",
+    "ssh",
+    "forward",
+    "connect",
     "uninstall",
     "update",
     "completion",
@@ -366,6 +392,10 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
         #[cfg(feature = "serve")]
         Commands::AcpRunner(_) => return None,
         Commands::ExtractSessionId(_) => return None,
+        Commands::Machine { .. } => "machine",
+        Commands::Ssh { .. } => "ssh",
+        Commands::Forward(_) => "forward",
+        Commands::Connect(_) => "connect",
         Commands::Uninstall(_) => "uninstall",
         Commands::Update(_) => "update",
         Commands::Completion { .. } => "completion",
@@ -392,6 +422,10 @@ mod tests {
             (&["aoe", "chat", "peers"], "chat"),
             (&["aoe", "session", "current"], "session"),
             (&["aoe", "mux", "status"], "mux"),
+            (&["aoe", "machine", "list"], "machine"),
+            (&["aoe", "ssh", "status"], "ssh"),
+            (&["aoe", "forward", "gpu-box", "3000:3000"], "forward"),
+            (&["aoe", "connect", "gpu-box"], "connect"),
             (&["aoe", "telemetry", "status"], "telemetry"),
             (&["aoe", "update"], "update"),
             (&["aoe", "completion", "bash"], "completion"),
@@ -429,6 +463,7 @@ mod tests {
     #[test]
     fn allowlist_covers_every_visible_subcommand() {
         use clap::CommandFactory;
+        Cli::command().debug_assert();
         let visible: Vec<String> = Cli::command()
             .get_subcommands()
             .filter(|s| !s.is_hide_set())
