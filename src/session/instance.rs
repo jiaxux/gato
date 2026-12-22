@@ -824,6 +824,50 @@ pub(crate) struct IdleHookReconciliation {
     pub(crate) status: Status,
 }
 
+/// Prefix used for composite IDs of sessions synced dynamically from a remote
+/// machine's `gato serve` daemon (matches Gato Desktop's
+/// `remote::<machine_host>::<remote_id>` convention).
+pub const REMOTE_SESSION_ID_PREFIX: &str = "remote::";
+
+/// Runtime-only provenance metadata for an in-memory `Instance` synced from a
+/// remote machine's `gato serve` daemon (distinct from locally-persisted
+/// SSH-wrapped tmux sessions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSessionOrigin {
+    /// Configured host key in `remote-machines.json` (e.g. `"p16"` or `"ubuntu@gpu:2222"`).
+    pub machine_host: String,
+    /// Display/group label for this remote machine (e.g. `"p16"`).
+    pub machine_label: String,
+    /// Original session ID on the remote machine (e.g. `"fb44b305731d43a2"`).
+    pub remote_id: String,
+    /// Optional custom `--via` stdio transport command from `remote-machines.json`.
+    pub via: Option<String>,
+    /// Discovered remote `gato` binary path on the remote host (used for `ssh -t` attach).
+    pub remote_bin: Option<String>,
+}
+
+/// Build the stable composite session ID for a session synced from a remote
+/// machine (`remote::<machine_host>::<remote_id>`).
+pub fn make_remote_session_id(machine_host: &str, remote_id: &str) -> String {
+    format!("{REMOTE_SESSION_ID_PREFIX}{machine_host}::{remote_id}")
+}
+
+/// Validate that a raw remote session ID cannot perform URL/path traversal,
+/// CLI flag injection (leading `-`), or control/whitespace injection.
+pub fn is_safe_remote_session_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed == id
+        && trimmed.len() <= 256
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.starts_with('-')
+        && !trimmed.contains("..")
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -1395,6 +1439,12 @@ pub struct Instance {
     /// constructions remain functional without an explicit injection.
     #[serde(skip, default)]
     pub(crate) file_watch: Option<std::sync::Arc<crate::file_watch::FileWatchService>>,
+
+    /// Runtime-only provenance when this `Instance` is an in-memory mirror of a
+    /// session hosted on a remote machine's `gato serve` daemon. Never persisted
+    /// to local `sessions.json`.
+    #[serde(skip)]
+    pub remote_origin: Option<RemoteSessionOrigin>,
 }
 
 /// Append yolo-mode flags or environment variables to a launch command.
@@ -2081,6 +2131,7 @@ impl Instance {
             retroactive_capture_excludes: HashSet::new(),
             pane_dead_observed: false,
             file_watch: None,
+            remote_origin: None,
         }
     }
 
@@ -3404,6 +3455,24 @@ impl Instance {
 
     pub fn ssh_display_host(&self) -> Option<String> {
         self.ssh_info.as_ref().map(super::SshInfo::display_host)
+    }
+
+    /// True when this instance is an in-memory mirror synced from a remote
+    /// machine's `gato serve` daemon (distinct from a locally-persisted
+    /// SSH-wrapped tmux session).
+    pub fn is_remote_daemon_session(&self) -> bool {
+        self.remote_origin.is_some()
+    }
+
+    /// Borrow the remote-machine provenance metadata when synced from a remote
+    /// daemon.
+    pub fn remote_origin(&self) -> Option<&RemoteSessionOrigin> {
+        self.remote_origin.as_ref()
+    }
+
+    /// Return the original remote session ID when synced from a remote daemon.
+    pub fn remote_session_id(&self) -> Option<&str> {
+        self.remote_origin.as_ref().map(|o| o.remote_id.as_str())
     }
 
     /// The repo this session groups under: the worktree's main repo when
@@ -18074,5 +18143,47 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         assert_eq!(probe.sid, "sid-pinned");
         assert_eq!(probe.expected_generation, 7);
         assert!(probe.pinned_fresh);
+    }
+
+    #[test]
+    fn remote_session_origin_helpers_and_serde_skip() {
+        assert_eq!(
+            make_remote_session_id("p16", "fb44b305731d43a2"),
+            "remote::p16::fb44b305731d43a2"
+        );
+        assert!(is_safe_remote_session_id("fb44b305731d43a2"));
+        assert!(is_safe_remote_session_id("sess_01-abc.2"));
+        assert!(!is_safe_remote_session_id(""));
+        assert!(!is_safe_remote_session_id(" "));
+        assert!(!is_safe_remote_session_id(" fb44"));
+        assert!(!is_safe_remote_session_id("-oProxyCommand=id"));
+        assert!(!is_safe_remote_session_id("../etc"));
+        assert!(!is_safe_remote_session_id("a/b"));
+        assert!(!is_safe_remote_session_id("a\\b"));
+        assert!(!is_safe_remote_session_id("id\nwhoami"));
+
+        let mut inst = Instance::new("email", "/home/jixing/Desktop");
+        assert!(!inst.is_remote_daemon_session());
+        assert!(inst.remote_origin().is_none());
+        assert!(inst.remote_session_id().is_none());
+
+        inst.remote_origin = Some(RemoteSessionOrigin {
+            machine_host: "p16".to_string(),
+            machine_label: "p16".to_string(),
+            remote_id: "fb44b305731d43a2".to_string(),
+            via: None,
+            remote_bin: Some("/home/jixing/.local/bin/gato".to_string()),
+        });
+        assert!(inst.is_remote_daemon_session());
+        assert_eq!(inst.remote_session_id(), Some("fb44b305731d43a2"));
+
+        let serialized = serde_json::to_string(&inst).expect("serialize instance");
+        assert!(
+            !serialized.contains("remote_origin"),
+            "remote_origin must never be serialized to local sessions.json"
+        );
+        let round_tripped: Instance =
+            serde_json::from_str(&serialized).expect("deserialize instance");
+        assert!(!round_tripped.is_remote_daemon_session());
     }
 }

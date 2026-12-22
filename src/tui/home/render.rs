@@ -816,7 +816,7 @@ pub(super) fn paint_chat_envelope_highlights(buf: &mut Buffer, content_area: Rec
 /// Number of pane lines to capture for the preview, accounting for the user's
 /// scrollback offset. A small buffer is added so moderate scrolls don't force a
 /// fresh capture on every wheel tick.
-fn capture_lines_for(height: u16, scroll_offset: u16) -> usize {
+pub(super) fn capture_lines_for(height: u16, scroll_offset: u16) -> usize {
     // Off the live edge (reading scrollback): capture the whole scrollback once
     // so the snapshot stays put. A window that grew by the scroll step each
     // notch was re-anchored to the advancing live edge on every capture, so on a
@@ -3042,15 +3042,19 @@ impl HomeView {
                             } else {
                                 TerminalMode::Host
                             };
-                            let terminal_running = match terminal_mode {
-                                TerminalMode::Container => inst
-                                    .container_terminal_tmux_session()
-                                    .map(|s| s.exists())
-                                    .unwrap_or(false),
-                                TerminalMode::Host => inst
-                                    .terminal_tmux_session()
-                                    .map(|s| s.exists())
-                                    .unwrap_or(false),
+                            let terminal_running = if inst.is_remote_daemon_session() {
+                                inst.terminal_info.as_ref().is_some_and(|t| t.created)
+                            } else {
+                                match terminal_mode {
+                                    TerminalMode::Container => inst
+                                        .container_terminal_tmux_session()
+                                        .map(|s| s.exists())
+                                        .unwrap_or(false),
+                                    TerminalMode::Host => inst
+                                        .terminal_tmux_session()
+                                        .map(|s| s.exists())
+                                        .unwrap_or(false),
+                                }
                             };
                             // Unread is an Agent-view concept: it means the agent
                             // produced output the user hasn't looked at. The
@@ -3483,15 +3487,19 @@ impl HomeView {
                 } else {
                     TerminalMode::Host
                 };
-                let terminal_running = match terminal_mode {
-                    TerminalMode::Container => inst
-                        .container_terminal_tmux_session()
-                        .map(|s| s.exists())
-                        .unwrap_or(false),
-                    TerminalMode::Host => inst
-                        .terminal_tmux_session()
-                        .map(|s| s.exists())
-                        .unwrap_or(false),
+                let terminal_running = if inst.is_remote_daemon_session() {
+                    inst.terminal_info.as_ref().is_some_and(|t| t.created)
+                } else {
+                    match terminal_mode {
+                        TerminalMode::Container => inst
+                            .container_terminal_tmux_session()
+                            .map(|s| s.exists())
+                            .unwrap_or(false),
+                        TerminalMode::Host => inst
+                            .terminal_tmux_session()
+                            .map(|s| s.exists())
+                            .unwrap_or(false),
+                    }
                 };
                 let (mut glyph, mut g_style, mut t_style) = if terminal_running {
                     let (g, _) = fancy_running_indicator_at(&inst.created_at, now_ms, theme);
@@ -3857,7 +3865,15 @@ impl HomeView {
         }
         let next = (width, height);
         if self.live_send_last_resize != Some(next) {
-            if let Some(worker) = &self.live_send_worker {
+            if self
+                .live_send
+                .as_ref()
+                .is_some_and(live_send::LiveSendState::is_remote)
+            {
+                if let Some(client) = self.remote_live.as_ref() {
+                    client.resize_live_send(width, height);
+                }
+            } else if let Some(worker) = &self.live_send_worker {
                 worker.resize(width, height);
             }
             self.live_send_last_resize = Some(next);
@@ -3899,7 +3915,16 @@ impl HomeView {
         if inst.is_archived() || inst.is_trashed() || inst.is_structured() {
             return;
         }
-        let tmux_name = crate::tmux::Session::resolve_name(&inst.id, &inst.title);
+        let is_remote = inst.is_remote_daemon_session();
+        if is_remote && self.live_send.is_none() {
+            // Passive remote preview stays strictly in non-resizing observer mode.
+            return;
+        }
+        let tmux_name = if is_remote {
+            String::new()
+        } else {
+            crate::tmux::Session::resolve_name(&inst.id, &inst.title)
+        };
         let info_h = preview::agent_info_height(inst);
 
         // Compute the final outer width once any active sidebar glide finishes.
@@ -3971,12 +3996,16 @@ impl HomeView {
         if in_live_agent {
             let next = (output.width, output.height);
             if self.live_send_last_resize != Some(next) {
-                if let Some(worker) = &self.live_send_worker {
+                if is_remote {
+                    if let Some(client) = self.remote_live.as_ref() {
+                        client.resize_live_send(output.width, output.height);
+                    }
+                } else if let Some(worker) = &self.live_send_worker {
                     worker.resize(output.width, output.height);
                 }
                 self.live_send_last_resize = Some(next);
             }
-        } else if self.live_send.is_none() {
+        } else if self.live_send.is_none() && !is_remote {
             let want = (id, output.width, output.height);
             if self.anim_prefired_resize.as_ref() != Some(&want)
                 && self.preview_pane_synced.as_ref() != Some(&want)
@@ -4085,6 +4114,9 @@ impl HomeView {
     pub(super) fn displayed_pane_tmux_name(&self) -> Option<String> {
         let id = self.selected_session.as_ref()?;
         let inst = self.get_instance(id)?;
+        if inst.is_remote_daemon_session() {
+            return None;
+        }
         let name = match &self.view_mode {
             ViewMode::Structured => crate::tmux::Session::resolve_name(&inst.id, &inst.title),
             ViewMode::Terminal => {
@@ -4245,7 +4277,90 @@ impl HomeView {
         true
     }
 
+    /// Authoritative [`crate::tmux::PaneCursor`] for whichever preview worker
+    /// backs the currently displayed pane (`remote_live` for remote daemon
+    /// sessions, `preview_capture_worker` for local panes).
+    pub(super) fn current_preview_cursor(&self) -> Option<crate::tmux::PaneCursor> {
+        if self.remote_live_session_id.is_some() {
+            self.remote_live
+                .as_ref()
+                .and_then(crate::tui::remote_live::RemoteLiveClient::current_cursor)
+        } else {
+            self.preview_capture_worker
+                .as_ref()
+                .and_then(|w| w.current_cursor())
+        }
+    }
+
+    fn selected_is_remote_daemon(&self) -> bool {
+        self.selected_session
+            .as_deref()
+            .and_then(|id| self.get_instance(id))
+            .is_some_and(Instance::is_remote_daemon_session)
+    }
+
+    /// Consume the latest non-blocking frame from `remote_live` into the
+    /// selected `PreviewCache` and keep the remote scrollback window in sync
+    /// with zero render-thread blocking or local tmux forks.
+    fn apply_remote_live_capture(
+        &mut self,
+        width: u16,
+        height: u16,
+        select: fn(&mut Self) -> &mut super::PreviewCache,
+    ) {
+        let Some(id) = self.selected_session.clone() else {
+            return;
+        };
+        let scroll_offset = self.preview_scroll_offset;
+        let capture_lines = capture_lines_for(height.max(1), scroll_offset);
+        if let Some(client) = self.remote_live.as_ref() {
+            client.set_window_lines(capture_lines as u32);
+        }
+
+        // Hold the visible snapshot steady while a drag-select highlight is active.
+        if self.preview_selection.is_some() {
+            return;
+        }
+
+        let same_session = select(self).session_id.as_deref() == Some(id.as_str());
+        let cached_lines = select(self).captured_lines;
+        let allow_overwrite = scroll_offset == 0
+            || !same_session
+            || scroll_exceeds_cache(cached_lines, height, scroll_offset);
+
+        let frame = if allow_overwrite {
+            self.remote_live
+                .as_ref()
+                .and_then(crate::tui::remote_live::RemoteLiveClient::take_latest_frame)
+        } else {
+            None
+        };
+
+        if let Some(frame) = frame {
+            let cache = select(self);
+            let captured_lines = cache.store_capture(frame.content, id, (width, height));
+            cache.requested_lines = capture_lines;
+            self.preview_scroll_offset = clamp_scroll_to_capture(
+                self.preview_scroll_offset,
+                captured_lines,
+                self.preview_visible_rows,
+            );
+        } else if !same_session {
+            // Avoid displaying a previous session's cached content under the
+            // newly selected remote session while frame 1 is connecting.
+            let cache = select(self);
+            cache.store_capture(String::new(), id, (width, height));
+            cache.requested_lines = capture_lines;
+        }
+    }
+
     pub(super) fn refresh_preview_cache_if_needed(&mut self, width: u16, height: u16) {
+        self.remote_live_poll_clipboard();
+        if self.selected_is_remote_daemon() {
+            self.resize_live_pane_if_target(live_send::LiveSendTarget::Agent, width, height);
+            self.apply_remote_live_capture(width, height, |s| &mut s.preview_cache);
+            return;
+        }
         // Forward an agent's OSC 52 copy to the host clipboard (#2420). The
         // VT reader extracts it from the raw pane stream (the vt100 grid
         // drops the escape, and with no attached tmux client `set-clipboard`
@@ -4432,6 +4547,12 @@ impl HomeView {
 
     /// Refresh terminal preview cache if needed (for host terminals)
     pub(super) fn refresh_terminal_preview_cache_if_needed(&mut self, width: u16, height: u16) {
+        self.remote_live_poll_clipboard();
+        if self.selected_is_remote_daemon() {
+            self.resize_live_pane_if_target(live_send::LiveSendTarget::Terminal, width, height);
+            self.apply_remote_live_capture(width, height, |s| &mut s.terminal_preview_cache);
+            return;
+        }
         // Symmetric with `refresh_preview_cache_if_needed`: when live-send
         // is pointed at the host-terminal pane, keep its tmux pane sized to
         // the visible output area so a window resize or info-header toggle
@@ -4460,6 +4581,9 @@ impl HomeView {
 
     /// Refresh container terminal preview cache if needed
     fn refresh_container_terminal_preview_cache_if_needed(&mut self, width: u16, height: u16) {
+        if self.selected_is_remote_daemon() {
+            return;
+        }
         // Symmetric with `refresh_preview_cache_if_needed`: when live-send
         // is pointed at the in-container shell, keep its tmux pane sized to
         // the visible output area so a window resize or info-header toggle
@@ -4493,6 +4617,9 @@ impl HomeView {
         height: u16,
         tool_name: &str,
     ) {
+        if self.selected_is_remote_daemon() {
+            return;
+        }
         // Symmetric with `refresh_terminal_preview_cache_if_needed` /
         // `refresh_container_terminal_preview_cache_if_needed`: when live-send
         // is pointed at this tool pane (lazygit, yazi, etc.), keep its tmux
@@ -4632,6 +4759,7 @@ impl HomeView {
             self.preview_pane_area = area;
             self.preview_visible_rows = area.height as usize;
             self.sync_preview_capture_worker(None);
+            self.idle_remote_live();
             crate::tui::components::diagnostics::render_system_health(
                 frame,
                 area,
@@ -4995,18 +5123,30 @@ impl HomeView {
             && selected_inst
                 .is_some_and(|inst| inst.is_structured() && inst.status != Status::Creating);
 
+        let selected_remote = selected_inst.is_some_and(Instance::is_remote_daemon_session);
+        let should_stream_remote = selected_remote
+            && !selected_archived
+            && !selected_trashed
+            && !selected_stopped
+            && !selected_structured;
+
         // Keep the off-thread capture worker pointed at whatever pane this
         // view shows (and tuned to live-send vs. idle cadence) before any
         // refresh reads from it. Done once here, not per-branch, so the
         // creating / no-selection / archived / stopped paths also retarget or
         // tear it down (no live pane feeds `None` so the worker stops capturing).
-        let desired =
-            if selected_archived || selected_trashed || selected_stopped || selected_structured {
-                None
-            } else {
-                self.displayed_pane_tmux_name()
-            };
+        let desired = if selected_archived
+            || selected_trashed
+            || selected_stopped
+            || selected_structured
+            || selected_remote
+        {
+            None
+        } else {
+            self.displayed_pane_tmux_name()
+        };
         self.sync_preview_capture_worker(desired);
+        self.sync_remote_live_target(should_stream_remote);
 
         if selected_archived {
             self.render_archived_preview(frame, inner, theme);
@@ -5319,10 +5459,14 @@ impl HomeView {
                                 )
                             }
                             TerminalMode::Host => {
-                                let running = inst
-                                    .terminal_tmux_session()
-                                    .map(|s| s.exists())
-                                    .unwrap_or(false);
+                                let running = if inst.is_remote_daemon_session() {
+                                    inst.terminal_info.as_ref().is_some_and(|t| t.created)
+                                        || !self.terminal_preview_cache.content.is_empty()
+                                } else {
+                                    inst.terminal_tmux_session()
+                                        .map(|s| s.exists())
+                                        .unwrap_or(false)
+                                };
                                 (running, self.terminal_preview_cache.parsed_text.as_ref())
                             }
                         };
@@ -5620,7 +5764,7 @@ impl HomeView {
         {
             return None;
         }
-        let cursor = self.preview_capture_worker.as_ref()?.current_cursor()?;
+        let cursor = self.current_preview_cursor()?;
         if !cursor.position_reliable {
             return None;
         }

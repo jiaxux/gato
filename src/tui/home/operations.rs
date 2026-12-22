@@ -11,6 +11,24 @@ use crate::tui::restart_poller::RestartRequest;
 
 use super::HomeView;
 
+/// Strip a leading `<machine_label>` (or `<machine_label>/`) prefix from a
+/// prefilled group path before sending `POST /api/sessions` to that remote
+/// machine, so the remote daemon doesn't nest `p16/p16/...`.
+fn strip_remote_machine_group_prefix(group: &str, label: &str) -> String {
+    let trimmed = group.trim().trim_matches('/');
+    if trimmed.is_empty() || label.is_empty() {
+        return trimmed.to_string();
+    }
+    if trimmed.eq_ignore_ascii_case(label) {
+        return String::new();
+    }
+    let prefix = format!("{label}/");
+    if trimmed.len() > prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        return trimmed[prefix.len()..].to_string();
+    }
+    trimmed.to_string()
+}
+
 /// Membership predicate for a manual group: matches instances whose
 /// `group_path` equals `group_path` or nests beneath it, optionally scoped to
 /// a single owning profile (`None` matches every profile). `prefix` must be
@@ -246,6 +264,80 @@ impl HomeView {
         }
     }
 
+    /// If `data.ssh` targets a currently connected remote machine managed by
+    /// `RemoteMachineManager`, dispatch `RemoteAction::CreateSession`
+    /// non-blockingly and return a transient status toast instead of creating
+    /// a local SSH-wrapped tmux session.
+    pub(super) fn try_dispatch_remote_create_session(
+        &mut self,
+        data: &NewSessionData,
+    ) -> Option<String> {
+        let ssh = data.ssh.as_ref()?;
+        let (canonical_host, machine_label) = self.resolve_connected_remote_machine_host(ssh)?;
+        let mgr = self.remote_machine_manager.as_ref()?;
+
+        let title = {
+            let trimmed = data.title.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let path = {
+            let trimmed = data.path.trim();
+            if trimmed.is_empty() {
+                "~".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let tool = if data.tool.trim().is_empty() {
+            "claude".to_string()
+        } else {
+            data.tool.clone()
+        };
+        let group = strip_remote_machine_group_prefix(&data.group, &machine_label);
+        let view = data.structured.then(|| "structured".to_string());
+        let payload = crate::tui::remote_machines::RemoteCreateSession {
+            title,
+            path,
+            tool,
+            group,
+            yolo_mode: data.yolo_mode,
+            extra_args: data.extra_args.clone(),
+            command_override: data.command_override.clone(),
+            view,
+        };
+        mgr.dispatch(crate::tui::remote_machines::RemoteAction::CreateSession {
+            host: canonical_host,
+            payload,
+        });
+        let _ = crate::session::record_recent_ssh_host(&ssh.display_host());
+        Some(format!("Creating remote session on {machine_label}…"))
+    }
+
+    /// Non-blocking remote stop helper (optimistic in-memory `Status::Stopped`
+    /// + `RemoteAction::Stop`; never touches local `Storage`).
+    #[allow(dead_code)]
+    pub(super) fn stop_remote_session_by_id(&mut self, id: &str) -> bool {
+        let Some((origin, title)) = self.remote_instances.get(id).and_then(|inst| {
+            inst.remote_origin()
+                .cloned()
+                .map(|o| (o, inst.title.clone()))
+        }) else {
+            return false;
+        };
+        if let Some(remote) = self.remote_instances.get_mut(id) {
+            remote.status = Status::Stopped;
+        }
+        if let Some(mgr) = self.remote_machine_manager.as_ref() {
+            mgr.dispatch(crate::tui::remote_machines::RemoteAction::Stop {
+                host: origin.machine_host,
+                remote_id: origin.remote_id,
+            });
+            self.pending_status_toast =
+                Some(format!("{}: stopping '{}'…", origin.machine_label, title));
+        }
+        true
+    }
+
     pub(super) fn create_session(&mut self, data: NewSessionData) -> anyhow::Result<String> {
         let target_profile = data.profile.clone();
 
@@ -433,6 +525,31 @@ impl HomeView {
             if now.duration_since(*prev) < std::time::Duration::from_millis(1500) {
                 return Ok(());
             }
+        }
+
+        // Remote machine session: route non-blockingly through RemoteMachineManager
+        // with optimistic `Status::Starting` and never touch local Storage.
+        if let Some((origin, title)) = self.remote_instances.get(&id).and_then(|inst| {
+            inst.remote_origin()
+                .cloned()
+                .map(|o| (o, inst.title.clone()))
+        }) {
+            self.restart_cooldown_at.insert(id.clone(), now);
+            let Some(mgr) = self.remote_machine_manager.as_ref() else {
+                anyhow::bail!("Remote machine '{}' is not connected", origin.machine_label);
+            };
+            if let Some(remote) = self.remote_instances.get_mut(&id) {
+                remote.status = Status::Starting;
+                remote.last_error = None;
+                remote.last_start_time = Some(now);
+            }
+            mgr.dispatch(crate::tui::remote_machines::RemoteAction::Restart {
+                host: origin.machine_host,
+                remote_id: origin.remote_id,
+            });
+            self.pending_status_toast =
+                Some(format!("{}: restarting '{}'…", origin.machine_label, title));
+            return Ok(());
         }
 
         // A restart-dialog profile move owns the ordered title/source
@@ -693,6 +810,30 @@ impl HomeView {
                 return Ok(());
             }
 
+            if let Some((origin, title)) = self.remote_instances.get(&id).and_then(|inst| {
+                inst.remote_origin()
+                    .cloned()
+                    .map(|o| (o, inst.title.clone()))
+            }) {
+                if self
+                    .live_send
+                    .as_ref()
+                    .is_some_and(|st| st.session_id == id)
+                {
+                    self.exit_live_send_if_active();
+                }
+                self.set_instance_status(&id, Status::Deleting);
+                if let Some(mgr) = self.remote_machine_manager.as_ref() {
+                    mgr.dispatch(crate::tui::remote_machines::RemoteAction::Delete {
+                        host: origin.machine_host,
+                        remote_id: origin.remote_id,
+                    });
+                    self.pending_status_toast =
+                        Some(format!("{}: deleting '{}'…", origin.machine_label, title));
+                }
+                return Ok(());
+            }
+
             self.set_instance_status(&id, Status::Deleting);
 
             if let Some(inst) = self.get_instance(&id) {
@@ -891,6 +1032,29 @@ impl HomeView {
     /// sessions stuck in the Deleting state where the background deletion
     /// thread never returned a result.
     pub(super) fn force_remove_session(&mut self, session_id: &str) -> anyhow::Result<()> {
+        if let Some(origin) = self
+            .remote_instances
+            .get(session_id)
+            .and_then(Instance::remote_origin)
+            .cloned()
+        {
+            if self
+                .live_send
+                .as_ref()
+                .is_some_and(|st| st.session_id == session_id)
+            {
+                self.exit_live_send_if_active();
+            }
+            if let Some(mgr) = self.remote_machine_manager.as_ref() {
+                mgr.dispatch(crate::tui::remote_machines::RemoteAction::Delete {
+                    host: origin.machine_host,
+                    remote_id: origin.remote_id,
+                });
+            }
+            self.remote_instances.shift_remove(session_id);
+            self.refresh_rows_preserving_selection();
+            return Ok(());
+        }
         let instance = self.instances.get(session_id).cloned();
         self.remove_instance(session_id);
         self.rebuild_group_trees();
@@ -1921,6 +2085,34 @@ impl HomeView {
     /// `Instance::stop` runs on the `StopPoller`, #1496). A structured-view
     /// worker is reaped by the daemon reconciler once the row reads trashed.
     pub(super) fn trash_session_by_id(&mut self, id: &str) {
+        if let Some((origin, title)) = self.remote_instances.get(id).and_then(|inst| {
+            inst.remote_origin()
+                .cloned()
+                .map(|o| (o, inst.title.clone()))
+        }) {
+            if self
+                .live_send
+                .as_ref()
+                .is_some_and(|st| st.session_id == id)
+            {
+                self.exit_live_send_if_active();
+            }
+            if let Some(remote) = self.remote_instances.get_mut(id) {
+                remote.trash();
+            }
+            if let Some(mgr) = self.remote_machine_manager.as_ref() {
+                mgr.dispatch(crate::tui::remote_machines::RemoteAction::Trash {
+                    host: origin.machine_host,
+                    remote_id: origin.remote_id,
+                });
+                self.pending_status_toast =
+                    Some(format!("{}: trashing '{}'…", origin.machine_label, title));
+            }
+            self.rebuild_flat_items();
+            self.cursor = self.cursor.min(self.flat_items.len().saturating_sub(1));
+            self.update_selected();
+            return;
+        }
         let Some((profile, mut request_instance)) = self
             .instances
             .get(id)

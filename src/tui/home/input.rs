@@ -915,7 +915,7 @@ impl HomeView {
     /// whether the offset actually moved. Factored out of the wheel
     /// handlers so the edge auto-scroll can move the pane without dragging
     /// the whole `handle_scroll_*` routing along with it.
-    fn scroll_preview_offset(&mut self, delta: i32) -> bool {
+    pub(super) fn scroll_preview_offset(&mut self, delta: i32) -> bool {
         // Use the same rendered output-body height the per-frame clamp uses
         // (`clamp_scroll_to_capture`), NOT `dimensions.1 - 1`. The raw-height
         // `- 1` over-counts the max offset by a row, so on an alternate-screen
@@ -929,12 +929,21 @@ impl HomeView {
         } else {
             active_cache.dimensions.1 as usize
         };
-        let real_max = active_cache.captured_lines.saturating_sub(visible_height) as i32;
+        let remote_total = if self.remote_live_session_id.is_some() {
+            self.current_preview_cursor()
+                .map(|c| c.history_size as usize + c.pane_height as usize)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let total_lines = active_cache.captured_lines.max(remote_total);
+        let real_max = total_lines.saturating_sub(visible_height) as i32;
         let new = (self.preview_scroll_offset as i32 + delta).clamp(0, real_max) as u16;
         if new == self.preview_scroll_offset {
             return false;
         }
         self.preview_scroll_offset = new;
+        self.sync_remote_live_window_lines();
         true
     }
 
@@ -3290,8 +3299,12 @@ impl HomeView {
             .and_then(|id| self.get_instance(id))
             .and_then(|inst| {
                 inst.ssh_info.as_ref().map(|ssh| {
+                    let host = inst
+                        .remote_origin()
+                        .map(|o| o.machine_host.clone())
+                        .unwrap_or_else(|| ssh.display_host());
                     (
-                        ssh.display_host(),
+                        host,
                         inst.project_path.clone(),
                         ssh.remote_tmux,
                         inst.tool.clone(),
@@ -3299,6 +3312,26 @@ impl HomeView {
                     )
                 })
             });
+        if selected_ssh.is_none() && self.selected_session.is_none() {
+            if let Some(remote_host) = self.selected_remote_machine_host() {
+                let existing_groups: Vec<String> =
+                    self.all_groups().iter().map(|g| g.path.clone()).collect();
+                let current_profile = self.config_profile();
+                let profiles = list_profiles().unwrap_or_else(|_| vec![current_profile.clone()]);
+                let recent_ssh_hosts = self.collect_recent_ssh_hosts();
+                let mut dialog = NewSessionDialog::new(
+                    self.available_tools.clone(),
+                    existing_groups,
+                    &current_profile,
+                    profiles,
+                );
+                dialog.set_recent_ssh_hosts(recent_ssh_hosts);
+                dialog.prefill_remote_machine(&remote_host);
+                self.new_dialog = Some(dialog);
+                self.record_used_new_from_selection();
+                return;
+            }
+        }
         if let Some((host, remote_path, remote_tmux, tool, group_path)) = selected_ssh {
             let existing_groups: Vec<String> =
                 self.all_groups().iter().map(|g| g.path.clone()).collect();
@@ -3573,10 +3606,8 @@ impl HomeView {
     }
 
     /// Leave live-send mode if it is active, restoring pane sizing.
-    /// Used by the embedded structured view open path: both modes route
-    /// keystrokes away from the home view and paint the preview pane,
-    /// so they cannot coexist.
-    #[cfg(feature = "serve")]
+    /// Used by the embedded structured view open path and remote session
+    /// teardown/attach paths so live-send never lingers on a replaced pane.
     pub(in crate::tui) fn exit_live_send_if_active(&mut self) {
         if let Some(state) = self.live_send.clone() {
             self.exit_live_send_and_restore_sizing(&state);
@@ -3855,6 +3886,9 @@ impl HomeView {
         let Some(inst) = self.get_instance(&session_id) else {
             return;
         };
+        if inst.is_remote_daemon_session() {
+            return;
+        }
         let mode = if inst.is_sandboxed() {
             self.get_terminal_mode(&session_id)
         } else {
@@ -5055,6 +5089,17 @@ impl HomeView {
             self.save_org_group_collapsed();
             return;
         }
+        if self.is_selected_remote_group(path) {
+            let collapsed = self
+                .remote_group_collapsed
+                .get(path)
+                .copied()
+                .unwrap_or(false);
+            self.remote_group_collapsed
+                .insert(path.to_string(), !collapsed);
+            self.rebuild_flat_items();
+            return;
+        }
         // Route to the correct profile's GroupTree
         let profile = self.profile_for_cursor(self.cursor);
         if let Some(profile) = profile {
@@ -5102,11 +5147,7 @@ impl HomeView {
     }
 
     fn forward_wheel_to_preview(&self, up: bool, col: u16, row: u16) -> bool {
-        let Some(cursor) = self
-            .preview_capture_worker
-            .as_ref()
-            .and_then(|w| w.current_cursor())
-        else {
+        let Some(cursor) = self.current_preview_cursor() else {
             return false;
         };
         let Some(key) = wheel_forward_key(&cursor, up, self.preview_text_view.pane, col, row)
@@ -5117,14 +5158,21 @@ impl HomeView {
     }
 
     /// Send a forwarded key/mouse-byte payload to the pane the preview is
-    /// showing (`preview_capture_target`). The cursor and mapped coordinates
-    /// describe THAT pane, so the bytes must go there. Route through the
-    /// ordered live-send worker only when the displayed pane is also the
-    /// live-send target, so the event stays in sequence with typed
-    /// keystrokes; otherwise (passive preview, or live-send aimed at a
-    /// different pane than the one on screen) fork a one-shot send. Returns
-    /// true when something was dispatched.
+    /// showing (`preview_capture_target` for local panes, or `remote_live` for
+    /// remote daemon panes). The cursor and mapped coordinates describe THAT
+    /// pane, so the bytes must go there.
     fn send_to_preview_pane(&self, key: live_send::TmuxKey) -> bool {
+        if self.remote_live_session_id.is_some() {
+            let bytes = live_send::encode_tmux_key_bytes(&key, false);
+            if bytes.is_empty() {
+                return false;
+            }
+            if let Some(client) = self.remote_live.as_ref() {
+                client.send_bytes(bytes);
+                return true;
+            }
+            return false;
+        }
         let Some(target) = self.preview_capture_target.as_deref() else {
             return false;
         };
@@ -5138,21 +5186,8 @@ impl HomeView {
         true
     }
 
-    /// The previewed agent's cursor when a mouse button event over the preview
-    /// should be forwarded to it instead of driving aoe's own UI: the pane must
-    /// be a full-screen app with mouse tracking on (the same gate as the wheel's
-    /// mouse-byte branch). Works in passive preview too, not just live-send,
-    /// mirroring `forward_wheel_to_preview`: hovering a mouse agent and dragging
-    /// drives its native selection/scroll, and `send_to_preview_pane` forks a
-    /// one-shot send when there's no live-send worker. `None` means let the
-    /// event fall through to aoe's handlers (selection, etc.); Shift is the
-    /// caller's escape hatch back to aoe-side selection / copy. Returns the
-    /// cursor so the caller can read `mouse_sgr` for the encoding.
     fn preview_forwards_mouse(&self) -> Option<crate::tmux::PaneCursor> {
-        let cursor = self
-            .preview_capture_worker
-            .as_ref()
-            .and_then(|w| w.current_cursor())?;
+        let cursor = self.current_preview_cursor()?;
         (cursor.alternate_on && cursor.mouse_tracking).then_some(cursor)
     }
 
@@ -5251,11 +5286,7 @@ impl HomeView {
             self.hover_forward_cell = None;
             return false;
         }
-        let Some(cursor) = self
-            .preview_capture_worker
-            .as_ref()
-            .and_then(|w| w.current_cursor())
-        else {
+        let Some(cursor) = self.current_preview_cursor() else {
             return false;
         };
         let pane = self.preview_text_view.pane;
@@ -5948,7 +5979,8 @@ impl HomeView {
             ));
             return;
         }
-        if !self.available_tools.any_available() {
+        let prefill_remote_host = self.selected_remote_machine_host();
+        if prefill_remote_host.is_none() && !self.available_tools.any_available() {
             self.show_no_agents();
             return;
         }
@@ -5971,6 +6003,9 @@ impl HomeView {
             profiles,
         );
         dialog.set_recent_ssh_hosts(recent_ssh_hosts);
+        if let Some(host) = prefill_remote_host {
+            dialog.prefill_remote_machine(&host);
+        }
         self.new_dialog = Some(dialog);
     }
 
@@ -6216,6 +6251,13 @@ impl HomeView {
             if matches!(inst.status, Status::Deleting | Status::Creating) {
                 return;
             }
+            if inst.is_remote_daemon_session() {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Cannot Rename Remote Session",
+                    "Remote machine sessions cannot be renamed locally from this view.",
+                ));
+                return;
+            }
             // Rename is anchored to the selected session, so the dialog
             // must open against that session's profile, not the
             // view-level active/config profile (which can differ in
@@ -6255,6 +6297,13 @@ impl HomeView {
         } else if let Some(group_path) = &self.selected_group {
             if let Some((title, hint)) = self.automatic_group_hint() {
                 self.info_dialog = Some(InfoDialog::new(&title, &hint));
+                return;
+            }
+            if self.is_selected_remote_group(group_path) {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Cannot Modify Remote Groups",
+                    "Remote machine groups are managed automatically from remote-machines.json.",
+                ));
                 return;
             }
             let group_path = group_path.clone();
@@ -6391,8 +6440,13 @@ impl HomeView {
                 // can differ from the row's `source_profile`, which would
                 // trash/purge under the wrong profile's retention policy.
                 // See #2489.
-                let session_cfg =
-                    crate::session::resolve_config_or_warn(&inst.source_profile).session;
+                let config_profile =
+                    if inst.is_remote_daemon_session() || inst.source_profile.is_empty() {
+                        self.config_profile()
+                    } else {
+                        inst.source_profile.clone()
+                    };
+                let session_cfg = crate::session::resolve_config_or_warn(&config_profile).session;
                 let delete_to_trash = session_cfg.delete_to_trash;
                 if delete_to_trash && !already_trashed {
                     let sid = session_id.clone();
@@ -6471,6 +6525,13 @@ impl HomeView {
         } else if let Some(group_path) = &self.selected_group {
             if let Some((title, hint)) = self.automatic_group_hint() {
                 self.info_dialog = Some(InfoDialog::new(&title, &hint));
+                return;
+            }
+            if self.is_selected_remote_group(group_path) {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Cannot Delete Remote Group",
+                    "Remote machine groups are managed automatically from remote-machines.json.",
+                ));
                 return;
             }
             // Scope the count to the selected group's profile: two groups in
@@ -6940,10 +7001,8 @@ impl HomeView {
                 if !text.is_empty() && self.preview_scroll_offset != 0 {
                     self.return_current_preview_to_live_edge();
                 }
-                if let Some(worker) = &self.live_send_worker {
-                    for key in split_paste_for_live_send(text) {
-                        worker.send(key);
-                    }
+                for key in split_paste_for_live_send(text) {
+                    self.send_live_key(&state, key);
                 }
                 self.stamp_last_accessed(&state.session_id);
                 return;
@@ -7042,6 +7101,15 @@ impl HomeView {
         if matches!(inst.status, Status::Deleting | Status::Creating) {
             return;
         }
+        if inst.is_remote_daemon_session() {
+            if let Err(e) = self.restart_selected_session(None, None, None, None) {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Restart Failed",
+                    &format!("Could not restart remote session: {e}"),
+                ));
+            }
+            return;
+        }
         let current_title = inst.title.clone();
         let current_profile = if inst.source_profile.is_empty() {
             self.active_profile
@@ -7095,6 +7163,11 @@ impl HomeView {
         if inst.is_structured() {
             return None;
         }
+        if inst.is_remote_daemon_session() && matches!(self.view_mode, ViewMode::Tool(_)) {
+            return Some(Action::SetTransientStatus(
+                "Tool live-send is not supported on remote machines".to_string(),
+            ));
+        }
         // Pick the live-send target based on which pane the user is
         // currently previewing. Structured view → agent pane (historical
         // default). Terminal view → the paired host or container
@@ -7144,6 +7217,22 @@ impl HomeView {
     /// what the worker is targeting, the user would otherwise type
     /// into the void with only a `tracing::warn!` for company. Auto-
     /// exit + info dialog instead.
+    /// Forward one translated [`live_send::TmuxKey`] to the active live-send
+    /// target: raw bytes via `remote_live.send_bytes(...)` for remote daemon
+    /// sessions (zero local tmux/mux forks), or via `live_send_worker` locally.
+    fn send_live_key(&self, state: &live_send::LiveSendState, key: live_send::TmuxKey) {
+        if state.is_remote() {
+            let bytes = live_send::encode_tmux_key_bytes(&key, false);
+            if !bytes.is_empty() {
+                if let Some(client) = self.remote_live.as_ref() {
+                    client.send_bytes(bytes);
+                }
+            }
+        } else if let Some(worker) = &self.live_send_worker {
+            worker.send(key);
+        }
+    }
+
     fn handle_live_send_key(&mut self, key: KeyEvent) {
         let Some(state) = self.live_send.clone() else {
             return;
@@ -7164,9 +7253,7 @@ impl HomeView {
                         if self.preview_scroll_offset != 0 {
                             self.return_current_preview_to_live_edge();
                         }
-                        if let Some(worker) = &self.live_send_worker {
-                            worker.send(tmux_key);
-                        }
+                        self.send_live_key(&state, tmux_key);
                     }
                     return;
                 }
@@ -7222,11 +7309,13 @@ impl HomeView {
                 KeyCode::PageUp => {
                     self.preview_scroll_offset =
                         self.preview_scroll_offset.saturating_add(PAGE_STEP);
+                    self.sync_remote_live_window_lines();
                     return;
                 }
                 KeyCode::PageDown => {
                     self.preview_scroll_offset =
                         self.preview_scroll_offset.saturating_sub(PAGE_STEP);
+                    self.sync_remote_live_window_lines();
                     return;
                 }
                 _ => {}
@@ -7285,9 +7374,7 @@ impl HomeView {
                 if self.preview_scroll_offset != 0 {
                     self.return_current_preview_to_live_edge();
                 }
-                if let Some(worker) = &self.live_send_worker {
-                    worker.send(tmux_key);
-                }
+                self.send_live_key(&state, tmux_key);
                 if is_ctrl_c {
                     self.flash_ctrl_c_hint();
                 }
@@ -7321,8 +7408,14 @@ impl HomeView {
     /// `window-size latest` is best-effort: failures are swallowed so
     /// a stuck pane never blocks the user's exit.
     fn exit_live_send_and_restore_sizing(&mut self, state: &live_send::LiveSendState) {
-        let session = crate::tmux::Session::from_name(&state.tmux_name);
-        session.reset_size_to_latest_client();
+        if state.is_remote() {
+            if let Some(client) = self.remote_live.as_ref() {
+                client.exit_live_send();
+            }
+        } else {
+            let session = crate::tmux::Session::from_name(&state.tmux_name);
+            session.reset_size_to_latest_client();
+        }
         self.teardown_live_send();
     }
 
@@ -7385,6 +7478,17 @@ impl HomeView {
         let Some(inst) = self.get_instance(&state.session_id) else {
             return Some("Session was deleted while live mode was active.");
         };
+        if state.is_remote() {
+            let connected = inst.remote_origin().is_some_and(|origin| {
+                self.remote_machine_manager
+                    .as_ref()
+                    .is_some_and(|mgr| mgr.endpoint_for(&origin.machine_host).is_some())
+            });
+            if !connected {
+                return Some("Remote machine disconnected while live mode was active.");
+            }
+            return None;
+        }
         let current_name = match &state.target {
             live_send::LiveSendTarget::Agent => {
                 crate::tmux::Session::resolve_name(&inst.id, &inst.title)
@@ -7421,6 +7525,31 @@ impl HomeView {
     /// already resized the window to its grid, and `window-size latest`
     /// would stomp it.
     pub(in crate::tui) fn poll_live_send_takeover(&mut self) -> bool {
+        if let Some(state) = self.live_send.clone() {
+            if state.is_remote() {
+                let lock_lost = self
+                    .remote_live
+                    .as_ref()
+                    .is_some_and(crate::tui::remote_live::RemoteLiveClient::lock_lost);
+                if !lock_lost {
+                    return false;
+                }
+                if let Some(reason) = self.live_send_drift_reason(&state) {
+                    self.exit_live_send_and_restore_sizing(&state);
+                    self.info_dialog = Some(InfoDialog::new("Live send ended", reason));
+                    return true;
+                }
+                if let Some(client) = self.remote_live.as_ref() {
+                    client.exit_live_send();
+                }
+                self.teardown_live_send();
+                self.info_dialog = Some(InfoDialog::new(
+                    "Live send ended",
+                    "Another surface took over this remote session's live view.",
+                ));
+                return true;
+            }
+        }
         if !self
             .live_send_worker
             .as_ref()
@@ -7774,6 +7903,12 @@ impl HomeView {
             return None;
         }
         let target = self.current_send_target();
+        if inst.is_remote_daemon_session() {
+            if inst.is_archived() || inst.is_trashed() || inst.is_structured() {
+                return None;
+            }
+            return Some((inst.id.clone(), inst.title.clone(), target));
+        }
         let ready = match &target {
             live_send::LiveSendTarget::Agent => crate::tmux::Session::new(&inst.id, &inst.title)
                 .map(|s| s.exists())
@@ -8087,6 +8222,10 @@ impl HomeView {
         data: NewSessionData,
         hooks: Option<crate::session::HooksConfig>,
     ) -> Option<Action> {
+        if let Some(toast) = self.try_dispatch_remote_create_session(&data) {
+            self.new_dialog = None;
+            return Some(Action::SetTransientStatus(toast));
+        }
         let has_hooks = hooks
             .as_ref()
             .is_some_and(|h| !h.on_create.is_empty() || !h.on_launch.is_empty());

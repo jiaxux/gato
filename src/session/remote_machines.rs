@@ -821,25 +821,31 @@ pub async fn probe_remote_machine(target: &RemoteTarget) -> RemoteProbeResult {
     parse_remote_probe_output(&target.host, &stdout, cm_after)
 }
 
-/// Build the POSIX script that atomically installs a raw `gato` binary streamed
-/// on stdin into `$HOME/.local/bin/gato` after verifying `--version` starts with `gato `.
+/// Build the single-line POSIX script that atomically installs a raw `gato`
+/// binary streamed on stdin into `$HOME/.local/bin/gato` after verifying
+/// `--version` starts with `gato `.
+///
+/// Kept strictly single-line (no raw `\n`/`\r`) because `build_target_exec_argv`
+/// passes it through `shell_escape` (which turns raw newlines into literal `\n`
+/// sequences) when invoking `/bin/sh -c` over OpenSSH.
 pub fn build_stdin_atomic_install_script() -> &'static str {
-    r#"set -e
-umask 077
-mkdir -p "$HOME/.local/bin"
-TMP="$HOME/.local/bin/.gato.new.$$"
-trap 'rm -f "$TMP"' EXIT INT TERM
-cat > "$TMP"
-chmod 0755 "$TMP"
-VER="$("$TMP" --version 2>/dev/null | head -n1 | tr -d '\r' || true)"
-case "$VER" in
-  "gato "*) ;;
-  *) printf 'GATO_INSTALL_ERR\tremote binary verification failed (got: %s)\n' "$VER" >&2; exit 1 ;;
-esac
-mv -f "$TMP" "$HOME/.local/bin/gato"
-trap - EXIT INT TERM
-printf 'GATO_INSTALL_OK\t%s\t%s\n' "$HOME/.local/bin/gato" "$VER"
-"#
+    concat!(
+        "set -e; ",
+        "umask 077; ",
+        "mkdir -p \"$HOME/.local/bin\"; ",
+        "TMP=\"$HOME/.local/bin/.gato.new.$$\"; ",
+        "trap 'rm -f \"$TMP\"' EXIT INT TERM; ",
+        "cat > \"$TMP\"; ",
+        "chmod 0755 \"$TMP\"; ",
+        "VER=\"$(\"$TMP\" --version 2>/dev/null | head -n1 | tr -d '\\r' || true)\"; ",
+        "case \"$VER\" in ",
+        "\"gato \"*) ;; ",
+        "*) printf 'GATO_INSTALL_ERR\\tremote binary verification failed (got: %s)\\n' \"$VER\" >&2; exit 1 ;; ",
+        "esac; ",
+        "mv -f \"$TMP\" \"$HOME/.local/bin/gato\"; ",
+        "trap - EXIT INT TERM; ",
+        "printf 'GATO_INSTALL_OK\\t%s\\t%s\\n' \"$HOME/.local/bin/gato\" \"$VER\""
+    )
 }
 
 /// Build the POSIX script that downloads `tarball_url` on the remote host via
@@ -1432,8 +1438,14 @@ mod tests {
         let script = build_stdin_atomic_install_script();
 
         let run_install = |payload: &[u8]| -> std::process::Output {
+            // Exercise the exact SSH remote-shell quoting path used by `exec_on_target`
+            // so `shell_escape` cannot mangle newlines or quotes in the install script.
+            let ssh_target = RemoteTarget::from_host_and_via("p16", None, None).unwrap();
+            let (_prog, ssh_args) =
+                build_target_exec_argv(&ssh_target, &["/bin/sh", "-c", script]).unwrap();
+            let remote_cmd = ssh_args.last().expect("ssh remote command");
             let mut child = std::process::Command::new("/bin/sh")
-                .args(["-c", script])
+                .args(["-c", remote_cmd])
                 .env("HOME", home)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

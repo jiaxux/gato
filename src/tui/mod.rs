@@ -30,6 +30,8 @@ pub(crate) mod open_url;
 pub(crate) mod plugin_ui;
 #[cfg(feature = "serve")]
 pub(crate) mod remote_home;
+pub mod remote_live;
+pub mod remote_machines;
 pub(crate) mod responsive;
 mod restart_poller;
 pub mod settings;

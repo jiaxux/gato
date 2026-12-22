@@ -148,6 +148,19 @@ impl UpdateStatus {
     }
 }
 
+#[cfg(feature = "serve")]
+type PreviewConnectResult = (
+    String,
+    anyhow::Result<crate::tui::structured_view::embedded::EmbeddedView>,
+);
+
+#[cfg(feature = "serve")]
+type PreviewConnectTask = (
+    String,
+    tokio::task::AbortHandle,
+    tokio::sync::oneshot::Receiver<PreviewConnectResult>,
+);
+
 pub struct App {
     home: HomeView,
     should_quit: bool,
@@ -252,14 +265,7 @@ pub struct App {
     /// In-flight background `EmbeddedView::connect` task (session id, abort
     /// handle on selection change, and delivery channel).
     #[cfg(feature = "serve")]
-    preview_connect_task: Option<(
-        String,
-        tokio::task::AbortHandle,
-        tokio::sync::oneshot::Receiver<(
-            String,
-            anyhow::Result<crate::tui::structured_view::embedded::EmbeddedView>,
-        )>,
-    )>,
+    preview_connect_task: Option<PreviewConnectTask>,
     /// Cooldown backoff after a failed preview mount `(session_id, failed_at,
     /// consecutive_failures)` so a failing session never infinite-loops retries.
     #[cfg(feature = "serve")]
@@ -290,6 +296,20 @@ pub struct App {
     auto_install_probe_rx: Option<
         tokio::sync::oneshot::Receiver<Option<(crate::update::install::InstallMethod, String)>>,
     >,
+    /// Background remote-machine tunnel & session-sync supervisor. Initialized
+    /// on `App::run` startup (inside the Tokio runtime) and torn down cleanly
+    /// via `shutdown()` on `App::run` exit so all SSH tunnels close immediately.
+    remote_machines: Option<std::sync::Arc<super::remote_machines::RemoteMachineManager>>,
+    /// Wakeup signal notified by [`RemoteMachineManager`] whenever remote
+    /// machine events (`Snapshot`, `EndpointUpdated`, `NeedsLogin`, etc.) are
+    /// queued for draining in the main loop.
+    remote_machines_wake: std::sync::Arc<tokio::sync::Notify>,
+    /// `HomeView` session id (composite `remote::<host>::<remote_id>` for
+    /// remote sessions, local id for local sessions) currently mounted in
+    /// `self.home.structured_preview`. Kept alongside `structured_preview`
+    /// because `EmbeddedView::session_id()` stores the daemon-local id.
+    #[cfg(feature = "serve")]
+    mounted_structured_session_id: Option<String>,
 }
 
 /// Check if the app version changed and return the previous version if changelog should be shown.
@@ -840,6 +860,10 @@ impl App {
             idle_reap_rx: None,
             update_eval_rx: None,
             auto_install_probe_rx: None,
+            remote_machines: None,
+            remote_machines_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
+            #[cfg(feature = "serve")]
+            mounted_structured_session_id: None,
         })
     }
 
@@ -1133,6 +1157,21 @@ impl App {
         crate::tmux::refresh_session_cache();
         self.home.run_post_frame1_startup();
 
+        // Spawn the background remote-machine supervisor inside the active
+        // Tokio runtime and attach an RAII shutdown guard so all SSH tunnels
+        // and stdio bridges tear down cleanly on every App::run exit path.
+        let remote_shutdown_token = tokio_util::sync::CancellationToken::new();
+        let remote_mgr = std::sync::Arc::new(super::remote_machines::RemoteMachineManager::spawn(
+            std::sync::Arc::clone(&self.remote_machines_wake),
+        ));
+        self.home
+            .set_remote_machine_manager(std::sync::Arc::clone(&remote_mgr));
+        self.remote_machines = Some(std::sync::Arc::clone(&remote_mgr));
+        let _remote_shutdown_guard = RemoteMachinesShutdownGuard {
+            manager: std::sync::Arc::clone(&remote_mgr),
+            cancel: remote_shutdown_token.clone(),
+        };
+
         // If the user quit while actively typing in live-send and the restored
         // session's pane is still live (with no modal/onboarding dialog open),
         // jump straight back into live-send on launch.
@@ -1360,6 +1399,8 @@ impl App {
             // select! arm doesn't borrow `self`.
             let preview_wake = self.home.preview_wake.clone();
             let mut woke_via_preview = false;
+            let remote_wake = std::sync::Arc::clone(&self.remote_machines_wake);
+            let mut woke_via_remote_machines = false;
 
             // Whether an embedded structured view is mounted this
             // iteration, so its WebSocket is pumped. This is true for a
@@ -2324,6 +2365,7 @@ impl App {
                                 match result {
                                     Ok(view) => {
                                         self.home.structured_preview = Some(view);
+                                        self.mounted_structured_session_id = Some(sid);
                                         self.home.structured_preview_pending = false;
                                         self.failed_preview_mount = None;
                                         structured_dirty = false;
@@ -2371,6 +2413,9 @@ impl App {
                     // post-key wake and any post-settle reflow wake.
                     last_live_key_at = None;
                     post_settle_wake_at = None;
+                }
+                _ = remote_wake.notified() => {
+                    woke_via_remote_machines = true;
                 }
                 _ = async {
                     match post_settle_wake_at {
@@ -2509,6 +2554,11 @@ impl App {
             }
 
             if self.home.apply_status_updates() {
+                refresh_needed = true;
+                needs_full_refresh = true;
+            }
+
+            if self.drain_remote_machine_events() || woke_via_remote_machines {
                 refresh_needed = true;
                 needs_full_refresh = true;
             }
@@ -2961,6 +3011,10 @@ impl App {
             }
         }
 
+        remote_shutdown_token.cancel();
+        remote_mgr.shutdown();
+        self.remote_machines = None;
+
         self.home.apply_session_id_updates();
         // Drain any restart result that completed since the last tick so the
         // post-cascade snapshot (cleared stale sid, container id, final status)
@@ -3000,7 +3054,12 @@ impl App {
     fn build_telemetry_snapshot(&self) -> Option<crate::telemetry::UsageSnapshot> {
         // Boundary snapshot: `build_usage_snapshot` takes `&[Instance]`
         // (shared API with the daemon caller in `src/server/mod.rs`).
-        let instances: Vec<crate::session::Instance> = self.home.instances().cloned().collect();
+        let instances: Vec<crate::session::Instance> = self
+            .home
+            .instances()
+            .filter(|i| !i.is_remote_daemon_session())
+            .cloned()
+            .collect();
         crate::telemetry::build_usage_snapshot(
             crate::telemetry::Surface::Tui,
             &instances,
@@ -3883,6 +3942,87 @@ impl App {
         Ok(())
     }
 
+    /// Drain queued remote-machine events without blocking and apply them to
+    /// `HomeView`. Returns `true` when any event was processed.
+    fn drain_remote_machine_events(&mut self) -> bool {
+        let events = match self.remote_machines.as_ref() {
+            Some(mgr) => mgr.drain_events(),
+            None => return false,
+        };
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            #[cfg(feature = "serve")]
+            if let super::remote_machines::RemoteMachineEvent::EndpointUpdated {
+                machine_host,
+                endpoint: Some(_),
+                ..
+            } = &ev
+            {
+                self.failed_preview_mount = None;
+                let passive_on_host = self
+                    .home
+                    .structured_preview
+                    .as_ref()
+                    .is_some_and(|v| !v.is_active())
+                    && self
+                        .mounted_structured_session_id()
+                        .and_then(|id| self.remote_origin_for(id))
+                        .is_some_and(|origin| origin.machine_host == *machine_host);
+                if passive_on_host {
+                    self.close_embedded_structured();
+                }
+            }
+            if let Some(toast) = self.home.apply_remote_machine_event(ev) {
+                self.update_status = Some(UpdateStatus::transient(toast));
+            }
+        }
+        true
+    }
+
+    /// Resolve a remote session's `RemoteSessionOrigin` if `session_id` refers
+    /// to a synced remote-daemon session.
+    fn remote_origin_for(&self, session_id: &str) -> Option<crate::session::RemoteSessionOrigin> {
+        self.home
+            .get_instance(session_id)
+            .and_then(|inst| inst.remote_origin.clone())
+    }
+
+    /// Resolve `(DaemonEndpoint, daemon_session_id, machine_host)` for a remote
+    /// structured session, or `None` if `session_id` is local.
+    #[cfg(feature = "serve")]
+    fn resolve_remote_structured_target(
+        &self,
+        session_id: &str,
+    ) -> Option<std::result::Result<(crate::acp::client::DaemonEndpoint, String, String), String>>
+    {
+        let origin = self.remote_origin_for(session_id)?;
+        let endpoint = self
+            .remote_machines
+            .as_ref()
+            .and_then(|mgr| mgr.endpoint_for(&origin.machine_host));
+        match endpoint {
+            Some(ep) => Some(Ok((
+                ep.to_acp_daemon_endpoint(),
+                origin.remote_id,
+                origin.machine_host,
+            ))),
+            None => Some(Err(format!("{} is not connected", origin.machine_label))),
+        }
+    }
+
+    /// The `HomeView` session id (composite for remote, local id for local)
+    /// currently mounted in `self.home.structured_preview`.
+    #[cfg(feature = "serve")]
+    fn mounted_structured_session_id(&self) -> Option<&str> {
+        self.home.structured_preview.as_ref().map(|v| {
+            self.mounted_structured_session_id
+                .as_deref()
+                .unwrap_or_else(|| v.session_id())
+        })
+    }
+
     /// Run a stashed on-demand "Auto-name now" for a structured session: resolve
     /// the daemon and POST `/smart-rename`. The daemon forces past the disabled
     /// setting and runs the one-shot detached; the new title arrives over the
@@ -3899,19 +4039,29 @@ impl App {
             .map(|i| i.title.clone())
             .unwrap_or_default();
 
-        let endpoint = match require_daemon().await {
-            Ok(e) => e,
-            Err(ManagerError::NoDaemonRunning(_)) => {
-                self.update_status = Some(UpdateStatus::transient(
-                    "Auto-name needs a running daemon; open the structured view first.".into(),
-                ));
-                return;
-            }
-            Err(e) => {
+        let (endpoint, target_id, remote_host) = match self
+            .resolve_remote_structured_target(session_id)
+        {
+            Some(Ok((ep, remote_id, host))) => (ep, remote_id, Some(host)),
+            Some(Err(msg)) => {
                 self.update_status =
-                    Some(UpdateStatus::transient(format!("daemon unreachable: {e}")));
+                    Some(UpdateStatus::transient(format!("auto-name failed: {msg}")));
                 return;
             }
+            None => match require_daemon().await {
+                Ok(e) => (e, session_id.to_string(), None),
+                Err(ManagerError::NoDaemonRunning(_)) => {
+                    self.update_status = Some(UpdateStatus::transient(
+                        "Auto-name needs a running daemon; open the structured view first.".into(),
+                    ));
+                    return;
+                }
+                Err(e) => {
+                    self.update_status =
+                        Some(UpdateStatus::transient(format!("daemon unreachable: {e}")));
+                    return;
+                }
+            },
         };
         let http = match HttpClient::new(endpoint) {
             Ok(h) => h,
@@ -3921,12 +4071,16 @@ impl App {
                 return;
             }
         };
-        self.update_status = Some(UpdateStatus::transient(
-            match http.smart_rename(session_id).await {
-                Ok(()) => format!("auto-naming \"{title}\"…"),
-                Err(e) => format!("auto-name failed: {e}"),
-            },
-        ));
+        let res = http.smart_rename(&target_id).await;
+        if res.is_ok() {
+            if let (Some(host), Some(mgr)) = (remote_host, self.remote_machines.as_ref()) {
+                mgr.dispatch(super::remote_machines::RemoteAction::RefreshHost { host });
+            }
+        }
+        self.update_status = Some(UpdateStatus::transient(match res {
+            Ok(()) => format!("auto-naming \"{title}\"…"),
+            Err(e) => format!("auto-name failed: {e}"),
+        }));
     }
 
     /// Run a stashed view switch: resolve the daemon, POST the matching
@@ -3955,32 +4109,42 @@ impl App {
         let to_structured = !inst.is_structured();
         let title = inst.title.clone();
 
-        let endpoint = match require_daemon().await {
-            Ok(e) => e,
-            Err(ManagerError::NoDaemonRunning(_)) => {
-                self.update_status = Some(UpdateStatus::transient(
-                    "Starting local daemon for the view switch…".into(),
-                ));
-                let _ = self.draw(terminal);
-                match crate::tui::dialogs::start_local_daemon_and_wait().await {
-                    Ok(e) => e,
+        let (endpoint, target_id, remote_host) =
+            match self.resolve_remote_structured_target(session_id) {
+                Some(Ok((ep, remote_id, host))) => (ep, remote_id, Some(host)),
+                Some(Err(msg)) => {
+                    self.update_status = Some(UpdateStatus::transient(format!(
+                        "view switch failed: {msg}"
+                    )));
+                    return;
+                }
+                None => match require_daemon().await {
+                    Ok(e) => (e, session_id.to_string(), None),
+                    Err(ManagerError::NoDaemonRunning(_)) => {
+                        self.update_status = Some(UpdateStatus::transient(
+                            "Starting local daemon for the view switch…".into(),
+                        ));
+                        let _ = self.draw(terminal);
+                        match crate::tui::dialogs::start_local_daemon_and_wait().await {
+                            Ok(e) => (e, session_id.to_string(), None),
+                            Err(e) => {
+                                // Take the first line only: the log-tail hint is
+                                // multi-line and a transient status is one row.
+                                let first = e.lines().next().unwrap_or("unknown error");
+                                self.update_status = Some(UpdateStatus::transient(format!(
+                                    "view switch failed: {first}"
+                                )));
+                                return;
+                            }
+                        }
+                    }
                     Err(e) => {
-                        // Take the first line only: the log-tail hint is
-                        // multi-line and a transient status is one row.
-                        let first = e.lines().next().unwrap_or("unknown error");
-                        self.update_status = Some(UpdateStatus::transient(format!(
-                            "view switch failed: {first}"
-                        )));
+                        self.update_status =
+                            Some(UpdateStatus::transient(format!("daemon unreachable: {e}")));
                         return;
                     }
-                }
-            }
-            Err(e) => {
-                self.update_status =
-                    Some(UpdateStatus::transient(format!("daemon unreachable: {e}")));
-                return;
-            }
-        };
+                },
+            };
         let http = match HttpClient::new(endpoint) {
             Ok(h) => h,
             Err(e) => {
@@ -3990,10 +4154,15 @@ impl App {
             }
         };
         let result = if to_structured {
-            http.acp_enable(session_id).await
+            http.acp_enable(&target_id).await
         } else {
-            http.acp_disable(session_id).await
+            http.acp_disable(&target_id).await
         };
+        if result.is_ok() {
+            if let (Some(host), Some(mgr)) = (remote_host, self.remote_machines.as_ref()) {
+                mgr.dispatch(super::remote_machines::RemoteAction::RefreshHost { host });
+            }
+        }
         self.update_status = Some(UpdateStatus::transient(match result {
             Ok(()) if to_structured => format!("\"{title}\" switched to the structured view"),
             Ok(()) => format!("\"{title}\" switched to the terminal view"),
@@ -4026,12 +4195,7 @@ impl App {
             ));
             return Ok(());
         }
-        if self
-            .home
-            .structured_preview
-            .as_ref()
-            .is_some_and(|v| v.session_id() == session_id)
-        {
+        if self.mounted_structured_session_id() == Some(session_id) {
             self.activate_embedded();
             self.drain_pending_paste_for_structured_view(session_id)
                 .await;
@@ -4039,11 +4203,28 @@ impl App {
         }
         self.cancel_preview_connect_task();
         self.failed_preview_mount = None;
+        if let Some(remote_target) = self.resolve_remote_structured_target(session_id) {
+            match remote_target {
+                Ok((endpoint, remote_id, _host)) => {
+                    self.connect_embedded_structured(endpoint, session_id, &remote_id)
+                        .await;
+                    self.activate_embedded();
+                    self.drain_pending_paste_for_structured_view(session_id)
+                        .await;
+                }
+                Err(msg) => {
+                    self.update_status =
+                        Some(UpdateStatus::transient(format!("structured view: {msg}")));
+                }
+            }
+            return Ok(());
+        }
         match require_daemon().await {
             Ok(endpoint) => {
                 self.cached_daemon_discovery =
                     Some((std::time::Instant::now(), Ok(endpoint.clone())));
-                self.connect_embedded_structured(endpoint, session_id).await;
+                self.connect_embedded_structured(endpoint, session_id, session_id)
+                    .await;
                 self.activate_embedded();
                 self.drain_pending_paste_for_structured_view(session_id)
                     .await;
@@ -4071,12 +4252,10 @@ impl App {
     /// Consume the requested session's draft only if that session mounted.
     #[cfg(feature = "serve")]
     async fn drain_pending_paste_for_structured_view(&mut self, session_id: &str) {
-        let Some(view) = self
-            .home
-            .structured_preview
-            .as_mut()
-            .filter(|view| view.session_id() == session_id)
-        else {
+        if self.mounted_structured_session_id() != Some(session_id) {
+            return;
+        }
+        let Some(view) = self.home.structured_preview.as_mut() else {
             return;
         };
         if let Some(buf) = self
@@ -4105,14 +4284,16 @@ impl App {
     async fn connect_embedded_structured(
         &mut self,
         endpoint: crate::acp::client::DaemonEndpoint,
-        session_id: &str,
+        home_session_id: &str,
+        daemon_session_id: &str,
     ) {
         use crate::tui::structured_view::embedded::EmbeddedView;
 
         self.cancel_preview_connect_task();
-        match EmbeddedView::connect(endpoint, session_id).await {
+        match EmbeddedView::connect(endpoint, daemon_session_id).await {
             Ok(view) => {
                 self.home.structured_preview = Some(view);
+                self.mounted_structured_session_id = Some(home_session_id.to_string());
                 self.preview_mount_pending = None;
                 self.home.structured_preview_pending = false;
                 self.failed_preview_mount = None;
@@ -4136,6 +4317,7 @@ impl App {
     fn close_embedded_structured(&mut self) {
         self.cancel_preview_connect_task();
         self.home.structured_preview = None;
+        self.mounted_structured_session_id = None;
     }
 
     /// The Yes path of the "start a local daemon?" confirm: spawn a
@@ -4155,7 +4337,8 @@ impl App {
                 self.failed_preview_mount = None;
                 self.cached_daemon_discovery =
                     Some((std::time::Instant::now(), Ok(endpoint.clone())));
-                self.connect_embedded_structured(endpoint, session_id).await;
+                self.connect_embedded_structured(endpoint, session_id, session_id)
+                    .await;
                 self.activate_embedded();
                 // Preserve the captured draft until its requested view mounts.
                 self.drain_pending_paste_for_structured_view(session_id)
@@ -4198,11 +4381,7 @@ impl App {
             .as_ref()
             .is_some_and(|v| v.is_active())
         {
-            let mounted_id = self
-                .home
-                .structured_preview
-                .as_ref()
-                .map(|v| v.session_id().to_string());
+            let mounted_id = self.mounted_structured_session_id().map(str::to_string);
             let still_valid = mounted_id
                 .as_deref()
                 .is_some_and(|id| self.home.selected_structured_session().as_deref() == Some(id));
@@ -4218,11 +4397,7 @@ impl App {
             return false;
         }
         let desired = self.home.selected_structured_session();
-        let mounted = self
-            .home
-            .structured_preview
-            .as_ref()
-            .map(|v| v.session_id().to_string());
+        let mounted = self.mounted_structured_session_id().map(str::to_string);
         if desired.as_deref() == mounted.as_deref() {
             self.cancel_preview_connect_task();
             self.preview_mount_pending = None;
@@ -4236,6 +4411,7 @@ impl App {
             self.cancel_preview_connect_task();
             self.preview_mount_pending = None;
             self.failed_preview_mount = None;
+            self.mounted_structured_session_id = None;
             let was_pending = self.home.structured_preview_pending;
             self.home.structured_preview_pending = false;
             return self.home.structured_preview.take().is_some() || was_pending;
@@ -4252,6 +4428,9 @@ impl App {
 
         // Drop any old mounted preview for a different session immediately.
         let dropped_old = self.home.structured_preview.take().is_some();
+        if dropped_old {
+            self.mounted_structured_session_id = None;
+        }
 
         // If a background connect is already running for this exact session,
         // keep waiting on its channel. If it's for a different session, abort it.
@@ -4296,35 +4475,50 @@ impl App {
             return dropped_old;
         }
 
-        // Cached daemon discovery (1.5s TTL) populated via `spawn_blocking` so
-        // `/bin/ps` never runs synchronously on the UI thread.
-        const DISCOVERY_CACHE_TTL: Duration = Duration::from_millis(1500);
-        let discovery_fresh = self
-            .cached_daemon_discovery
-            .as_ref()
-            .is_some_and(|(at, _)| now.duration_since(*at) < DISCOVERY_CACHE_TTL);
-        if !discovery_fresh {
-            if self.discovery_rx.is_none() && tokio::runtime::Handle::try_current().is_ok() {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                tokio::task::spawn_blocking(move || {
-                    let res = crate::acp::client::discover().map_err(|e| e.to_string());
-                    let _ = tx.send(res);
-                });
-                self.discovery_rx = Some(rx);
-            }
-            self.home.structured_preview_pending = true;
-            return dropped_old;
-        }
-
-        let endpoint = match &self.cached_daemon_discovery {
-            Some((_, Ok(ep))) => ep.clone(),
-            Some((_, Err(_))) | None => {
-                // No daemon running: clear the quiet beat so the actionable
-                // "press Enter" placeholder renders.
+        let (endpoint, target_sid) = match self.resolve_remote_structured_target(&sid) {
+            Some(Ok((ep, remote_id, _host))) => (ep, remote_id),
+            Some(Err(_)) => {
+                // Remote machine tunnel is not online yet; clear pending cleanly
+                // and let the next EndpointUpdated wake retry mount.
                 self.preview_mount_pending = None;
                 let was_pending = self.home.structured_preview_pending;
                 self.home.structured_preview_pending = false;
                 return dropped_old || was_pending;
+            }
+            None => {
+                // Cached daemon discovery (1.5s TTL) populated via `spawn_blocking` so
+                // `/bin/ps` never runs synchronously on the UI thread.
+                const DISCOVERY_CACHE_TTL: Duration = Duration::from_millis(1500);
+                let discovery_fresh = self
+                    .cached_daemon_discovery
+                    .as_ref()
+                    .is_some_and(|(at, _)| now.duration_since(*at) < DISCOVERY_CACHE_TTL);
+                if !discovery_fresh {
+                    if self.discovery_rx.is_none() && tokio::runtime::Handle::try_current().is_ok()
+                    {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        tokio::task::spawn_blocking(move || {
+                            let res = crate::acp::client::discover().map_err(|e| e.to_string());
+                            let _ = tx.send(res);
+                        });
+                        self.discovery_rx = Some(rx);
+                    }
+                    self.home.structured_preview_pending = true;
+                    return dropped_old;
+                }
+
+                let ep = match &self.cached_daemon_discovery {
+                    Some((_, Ok(ep))) => ep.clone(),
+                    Some((_, Err(_))) | None => {
+                        // No daemon running: clear the quiet beat so the actionable
+                        // "press Enter" placeholder renders.
+                        self.preview_mount_pending = None;
+                        let was_pending = self.home.structured_preview_pending;
+                        self.home.structured_preview_pending = false;
+                        return dropped_old || was_pending;
+                    }
+                };
+                (ep, sid.clone())
             }
         };
 
@@ -4334,13 +4528,14 @@ impl App {
         self.home.structured_preview_pending = true;
         if tokio::runtime::Handle::try_current().is_ok() {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let sid_owned = sid.clone();
+            let home_sid = sid.clone();
             let handle = tokio::spawn(async move {
                 let res = crate::tui::structured_view::embedded::EmbeddedView::connect(
-                    endpoint, &sid_owned,
+                    endpoint,
+                    &target_sid,
                 )
                 .await;
-                let _ = tx.send((sid_owned, res));
+                let _ = tx.send((home_sid, res));
             });
             self.preview_connect_task = Some((sid, handle.abort_handle(), rx));
         }
@@ -4355,7 +4550,12 @@ impl App {
     /// per-profile config resolution cached per profile, and lifecycle claim
     /// flock) so it never blocks the UI thread.
     fn spawn_idle_reap(&mut self) {
-        let instances: Vec<crate::session::Instance> = self.home.instances().cloned().collect();
+        let instances: Vec<crate::session::Instance> = self
+            .home
+            .instances()
+            .filter(|i| !i.is_remote_daemon_session())
+            .cloned()
+            .collect();
         if instances.is_empty() {
             return;
         }
@@ -4475,7 +4675,23 @@ impl App {
                 self.edit_file(&path, terminal)?;
             }
             Action::StopSession(id) => {
-                if let Some(inst) = self.home.get_instance(&id) {
+                if let Some(inst) = self.home.get_instance(&id).cloned() {
+                    if let Some(origin) = inst.remote_origin {
+                        self.home
+                            .set_instance_status(&id, crate::session::Status::Stopped);
+                        if let Some(mgr) = self.remote_machines.as_ref() {
+                            mgr.dispatch(super::remote_machines::RemoteAction::Stop {
+                                host: origin.machine_host,
+                                remote_id: origin.remote_id,
+                            });
+                        } else {
+                            self.update_status = Some(UpdateStatus::transient(format!(
+                                "{}: remote machine manager is not active",
+                                origin.machine_label
+                            )));
+                        }
+                        return Ok(());
+                    }
                     // Run the stop on a background thread: `inst.stop()` calls
                     // `docker stop` for sandboxed sessions, which can block for
                     // the container's grace period (~10s) and would otherwise
@@ -4485,7 +4701,7 @@ impl App {
                     // `apply_stop_results`.
                     let request = crate::tui::stop_poller::StopRequest {
                         session_id: id.clone(),
-                        instance: inst.clone(),
+                        instance: inst,
                     };
                     self.home
                         .set_instance_status(&id, crate::session::Status::Stopped);
@@ -4517,6 +4733,31 @@ impl App {
                 self.spawn_image_pull(image);
             }
             Action::SendMessage(id, message) => {
+                if let Some(origin) = self.remote_origin_for(&id) {
+                    if let Some(mgr) = self.remote_machines.as_ref() {
+                        if self.home.get_instance(&id).is_some_and(|inst| {
+                            matches!(
+                                inst.status,
+                                crate::session::Status::Stopped | crate::session::Status::Error
+                            )
+                        }) {
+                            self.home
+                                .set_instance_status(&id, crate::session::Status::Starting);
+                        }
+                        self.home.clear_unread_on_view(&id);
+                        mgr.dispatch(super::remote_machines::RemoteAction::SendMessage {
+                            host: origin.machine_host,
+                            remote_id: origin.remote_id,
+                            message,
+                        });
+                    } else {
+                        self.update_status = Some(UpdateStatus::transient(format!(
+                            "{}: remote machine manager is not active",
+                            origin.machine_label
+                        )));
+                    }
+                    return Ok(());
+                }
                 // Flip the row to Starting and show a toast so the user has
                 // visible feedback during ensure_pane_ready, which can take
                 // several seconds on a cold-start sandboxed session (Docker
@@ -4556,7 +4797,15 @@ impl App {
                 // Snapshot `preview_pane_area` BEFORE any toast renders so even
                 // a slow sandbox revival boots the pane at the exact post-toast
                 // dimensions (eliminating the J2 41->40->41 SIGWINCH bounce).
-                let warm = self.home.live_entry_is_warm(&id);
+                let warm = match self.home.get_instance(&id) {
+                    Some(inst) if inst.is_remote_daemon_session() => matches!(
+                        inst.status,
+                        crate::session::Status::Running
+                            | crate::session::Status::Waiting
+                            | crate::session::Status::Idle
+                    ),
+                    _ => self.home.live_entry_is_warm(&id),
+                };
                 let pre_toast_boot_size = self.home.live_send_boot_size();
                 let show_revive_toast = !warm
                     && self
@@ -4683,6 +4932,10 @@ impl App {
         if instance.is_structured() {
             let _ = terminal;
             return Ok(());
+        }
+
+        if let Some(origin) = instance.remote_origin.as_ref() {
+            return self.attach_remote_session(session_id, &instance, origin, false, terminal);
         }
 
         let tmux_session = instance.tmux_session()?;
@@ -4867,6 +5120,138 @@ impl App {
         Ok(())
     }
 
+    fn attach_remote_session(
+        &mut self,
+        session_id: &str,
+        instance: &crate::session::Instance,
+        origin: &crate::session::RemoteSessionOrigin,
+        is_terminal_pane: bool,
+        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    ) -> Result<()> {
+        // When attaching directly to a stopped/errored remote agent session and
+        // its daemon tunnel is connected, revive the remote pane first so
+        // `gato session attach <remote_id>` finds a live session.
+        if !is_terminal_pane
+            && matches!(
+                instance.status,
+                crate::session::Status::Stopped | crate::session::Status::Error
+            )
+        {
+            if let Some(endpoint) = self
+                .remote_machines
+                .as_ref()
+                .and_then(|mgr| mgr.endpoint_for(&origin.machine_host))
+            {
+                let prev_status = self.update_status.take();
+                self.update_status = Some(UpdateStatus::transient(format!(
+                    "Starting remote session on {}…",
+                    origin.machine_label
+                )));
+                let _ = self.draw(terminal);
+                let ensure_res = ensure_remote_session_for_attach(&endpoint, &origin.remote_id);
+                self.update_status = prev_status.filter(|s| !s.is_expired());
+                if let Err(err) = ensure_res {
+                    tracing::warn!(
+                        target: "tui.input",
+                        host = %origin.machine_host,
+                        remote_id = %origin.remote_id,
+                        error = %err,
+                        "remote ensure before attach failed"
+                    );
+                    self.update_status = Some(UpdateStatus::transient(format!(
+                        "{}: start failed before attach: {err}",
+                        origin.machine_label
+                    )));
+                    return Ok(());
+                }
+            }
+        }
+
+        let cmd_res = if is_terminal_pane {
+            super::remote_machines::build_remote_attach_command_with_path(
+                origin,
+                true,
+                Some(&instance.project_path),
+            )
+        } else {
+            super::remote_machines::build_remote_attach_command(origin, false)
+        };
+        let (program, args) = match cmd_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.update_status = Some(UpdateStatus::transient(format!(
+                    "{}: remote attach failed: {e}",
+                    origin.machine_label
+                )));
+                return Ok(());
+            }
+        };
+
+        self.home.exit_live_send_if_active();
+        self.home.clear_preview_pane_sync();
+
+        let prog_clone = program.clone();
+        let args_clone = args.clone();
+        let attach_status = self.with_raw_mode_disabled(terminal, move || {
+            let mut cmd = std::process::Command::new(&prog_clone);
+            cmd.args(&args_clone);
+            // Reset SIGINT/SIGQUIT before exec so Ctrl+C reaches the remote
+            // ssh/agent process instead of inheriting `IgnoreSignalsGuard`'s
+            // SIG_IGN (which survives exec).
+            #[cfg(unix)]
+            crate::process::reset_signals_on_exec(&mut cmd);
+            cmd.status()
+        })?;
+
+        self.needs_redraw = true;
+        if !is_terminal_pane {
+            self.home.clear_unread_on_view(session_id);
+        }
+        self.home.select_session_by_id(session_id);
+
+        if let Some(mgr) = self.remote_machines.as_ref() {
+            mgr.dispatch(super::remote_machines::RemoteAction::RefreshHost {
+                host: origin.machine_host.clone(),
+            });
+        }
+
+        match attach_status {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                tracing::warn!(
+                    target: "tui.input",
+                    host = %origin.machine_host,
+                    remote_id = %origin.remote_id,
+                    status = %status,
+                    "remote attach exited with non-zero status"
+                );
+                if let Some(toast) = remote_attach_exit_toast(
+                    &origin.machine_label,
+                    &origin.machine_host,
+                    is_terminal_pane,
+                    status.code(),
+                ) {
+                    self.update_status = Some(UpdateStatus::transient(toast));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "tui.input",
+                    host = %origin.machine_host,
+                    remote_id = %origin.remote_id,
+                    error = %e,
+                    "failed to spawn remote attach command"
+                );
+                self.update_status = Some(UpdateStatus::transient(format!(
+                    "{}: failed to launch '{program}': {e}",
+                    origin.machine_label
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
     fn attach_terminal(
         &mut self,
         session_id: &str,
@@ -4877,6 +5262,10 @@ impl App {
             Some(inst) => inst.clone(),
             None => return Ok(()),
         };
+
+        if let Some(origin) = instance.remote_origin.as_ref() {
+            return self.attach_remote_session(session_id, &instance, origin, true, terminal);
+        }
 
         // Get terminal size to pass to tmux session creation
         let size = crate::terminal::get_size();
@@ -4941,6 +5330,14 @@ impl App {
             Some(inst) => inst.clone(),
             None => return Ok(()),
         };
+
+        if instance.is_remote_daemon_session() {
+            self.update_status = Some(UpdateStatus::transient(format!(
+                "Tool '{}' is only available for local sessions",
+                tool_name
+            )));
+            return Ok(());
+        }
 
         let tool_config = match self.home.tool_configs.get(tool_name) {
             Some(tc) => tc.clone(),
@@ -5025,6 +5422,14 @@ impl App {
                 return;
             }
         };
+
+        if instance.is_remote_daemon_session() {
+            self.update_status = Some(UpdateStatus::transient(format!(
+                "Tool '{}' is only available for local sessions",
+                tool_name
+            )));
+            return;
+        }
 
         let tool_config = match self.home.tool_configs.get(tool_name) {
             Some(tc) => tc.clone(),
@@ -5118,6 +5523,110 @@ impl App {
         }
 
         Ok(())
+    }
+}
+
+struct RemoteMachinesShutdownGuard {
+    manager: std::sync::Arc<super::remote_machines::RemoteMachineManager>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for RemoteMachinesShutdownGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.manager.shutdown();
+    }
+}
+
+fn remote_attach_exit_toast(
+    label: &str,
+    host: &str,
+    is_terminal_pane: bool,
+    exit_code: Option<i32>,
+) -> Option<String> {
+    match exit_code {
+        None | Some(0) => None,
+        Some(255) => Some(format!(
+            "{label}: SSH attach failed (exit 255) — check connectivity or run `gato ssh login {host}`"
+        )),
+        Some(127) if !is_terminal_pane => Some(format!(
+            "{label}: remote gato binary not found — run `gato machine update {host}`"
+        )),
+        Some(code) if !is_terminal_pane => {
+            Some(format!("{label}: remote attach exited with status {code}"))
+        }
+        Some(_) => None,
+    }
+}
+
+async fn ensure_remote_session_for_attach_async(
+    endpoint: &super::remote_machines::RemoteDaemonEndpoint,
+    remote_id: &str,
+) -> std::result::Result<(), String> {
+    if !crate::session::is_safe_remote_session_id(remote_id) {
+        return Err(format!("invalid remote session id '{remote_id}'"));
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .user_agent("gato-tui-remote")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let build_post = |path: String| {
+        let mut req = client
+            .post(endpoint.api_url(&path))
+            .timeout(Duration::from_secs(15));
+        if let Some(tok) = endpoint
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.bearer_auth(tok);
+        }
+        req
+    };
+
+    let ensure_resp = build_post(format!("/api/sessions/{remote_id}/ensure"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if ensure_resp.status().is_success() {
+        return Ok(());
+    }
+    if matches!(
+        ensure_resp.status(),
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+    ) {
+        let start_resp = build_post(format!("/api/sessions/{remote_id}/start"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if start_resp.status().is_success() {
+            return Ok(());
+        }
+        return Err(format!("HTTP {}", start_resp.status()));
+    }
+    Err(format!("HTTP {}", ensure_resp.status()))
+}
+
+fn ensure_remote_session_for_attach(
+    endpoint: &super::remote_machines::RemoteDaemonEndpoint,
+    remote_id: &str,
+) -> std::result::Result<(), String> {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return Ok(());
+    };
+    let ep = endpoint.clone();
+    let rid = remote_id.to_string();
+    match handle.runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(move || {
+            handle.block_on(ensure_remote_session_for_attach_async(&ep, &rid))
+        }),
+        _ => std::thread::spawn(move || {
+            handle.block_on(ensure_remote_session_for_attach_async(&ep, &rid))
+        })
+        .join()
+        .unwrap_or_else(|_| Err("remote ensure worker panicked".to_string())),
     }
 }
 
@@ -6413,5 +6922,98 @@ mod tests {
             }
             other => panic!("expected preserved click after scroll burst, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn remote_attach_exit_toast_formats_ssh_and_missing_bin_errors() {
+        assert_eq!(remote_attach_exit_toast("p16", "p16", false, Some(0)), None);
+        assert_eq!(remote_attach_exit_toast("p16", "p16", false, None), None);
+        let ssh_err =
+            remote_attach_exit_toast("p16", "p16", false, Some(255)).expect("ssh error toast");
+        assert!(ssh_err.contains("255"));
+        assert!(ssh_err.contains("gato ssh login p16"));
+        let bin_err =
+            remote_attach_exit_toast("p16", "p16", false, Some(127)).expect("missing bin toast");
+        assert!(bin_err.contains("gato machine update p16"));
+        let generic_err =
+            remote_attach_exit_toast("p16", "p16", false, Some(1)).expect("generic exit toast");
+        assert!(generic_err.contains("status 1"));
+        // Terminal shell returning non-zero (non-255) stays quiet; SSH 255 still surfaces.
+        assert_eq!(remote_attach_exit_toast("p16", "p16", true, Some(1)), None);
+        assert!(remote_attach_exit_toast("p16", "p16", true, Some(255)).is_some());
+    }
+
+    #[tokio::test]
+    async fn remote_machines_shutdown_guard_cancels_on_drop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mgr = std::sync::Arc::new(
+            crate::tui::remote_machines::RemoteMachineManager::spawn_for_app_dir(
+                dir.path().to_path_buf(),
+                wake,
+            ),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let guard = RemoteMachinesShutdownGuard {
+            manager: std::sync::Arc::clone(&mgr),
+            cancel: cancel.clone(),
+        };
+        assert!(!cancel.is_cancelled());
+        drop(guard);
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ensure_remote_session_for_attach_falls_back_from_404_ensure_to_start() {
+        use axum::routing::post;
+        use axum::Router;
+
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let c1 = std::sync::Arc::clone(&calls);
+        let c2 = std::sync::Arc::clone(&calls);
+        let app = Router::new()
+            .route(
+                "/api/sessions/{id}/ensure",
+                post(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let c = std::sync::Arc::clone(&c1);
+                        async move {
+                            c.lock().unwrap().push(format!("ensure:{id}"));
+                            axum::http::StatusCode::NOT_FOUND
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/sessions/{id}/start",
+                post(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let c = std::sync::Arc::clone(&c2);
+                        async move {
+                            c.lock().unwrap().push(format!("start:{id}"));
+                            axum::http::StatusCode::OK
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ep = crate::tui::remote_machines::RemoteDaemonEndpoint {
+            base_url: format!("http://{addr}"),
+            token: Some("tok".to_string()),
+            remote_bin: None,
+            via: None,
+        };
+        ensure_remote_session_for_attach(&ep, "abc123").expect("fallback to /start");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["ensure:abc123".to_string(), "start:abc123".to_string()]
+        );
+        assert!(ensure_remote_session_for_attach(&ep, "../bad").is_err());
+        server.abort();
     }
 }

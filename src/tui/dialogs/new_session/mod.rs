@@ -536,11 +536,12 @@ impl NewSessionDialog {
             profile,
             std::path::Path::new(&current_dir),
         );
-        let recent_ssh_hosts = load_config()
+        let mut recent_ssh_hosts = load_config()
             .ok()
             .flatten()
             .map(|c| c.app_state.recent_ssh_hosts)
             .unwrap_or_default();
+        merge_configured_remote_machine_hosts(&mut recent_ssh_hosts);
 
         // Determine default tool index based on config
         let tool_index = if let Some(ref default_tool) = config.session.default_tool {
@@ -714,11 +715,34 @@ impl NewSessionDialog {
 
     /// Replace the recent SSH host candidates used ahead of `~/.ssh/config`
     /// entries in host autocomplete and the `Ctrl+P` picker.
-    pub fn set_recent_ssh_hosts(&mut self, hosts: Vec<String>) {
+    pub fn set_recent_ssh_hosts(&mut self, mut hosts: Vec<String>) {
+        merge_configured_remote_machine_hosts(&mut hosts);
         self.recent_ssh_hosts = hosts;
         self.ssh_hosts_loaded = false;
         if self.remote_ssh {
             self.recompute_ssh_host_ghost();
+        }
+    }
+
+    /// Switch into Remote (SSH) mode and pre-fill the host input for a
+    /// configured remote machine (e.g. pressing `n` on a remote machine group
+    /// or session). Keeps existing constructors 100% backward-compatible.
+    pub fn prefill_remote_machine(&mut self, host: &str) {
+        let trimmed = host.trim();
+        if !self.remote_ssh {
+            self.enter_remote_ssh_mode(false);
+        } else {
+            self.ensure_ssh_hosts_loaded();
+        }
+        self.ssh_host = Input::new(trimmed.to_string());
+        self.error_message = None;
+        self.clear_ssh_host_ghost();
+        let fields = self.form_fields();
+        if trimmed.is_empty() {
+            self.focused_field = fields.ssh_host;
+            self.recompute_ssh_host_ghost();
+        } else {
+            self.focused_field = fields.remote_path;
         }
     }
 
@@ -2802,6 +2826,24 @@ fn last_browse_dir() -> Option<String> {
     }
 }
 
+fn merge_remote_machine_hosts_from_dir(app_dir: &std::path::Path, hosts: &mut Vec<String>) {
+    for machine in crate::session::remote_machines::load_remote_machines(app_dir) {
+        let trimmed = machine.host.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(trimmed)) {
+            hosts.push(trimmed.to_string());
+        }
+    }
+}
+
+fn merge_configured_remote_machine_hosts(hosts: &mut Vec<String>) {
+    if let Ok(app_dir) = crate::session::remote_machines::resolve_shared_app_dir() {
+        merge_remote_machine_hosts_from_dir(&app_dir, hosts);
+    }
+}
+
 fn persist_last_browse_dir(selected: &str) {
     let path = std::path::PathBuf::from(selected);
     let dir = if path.is_dir() {
@@ -2816,5 +2858,122 @@ fn persist_last_browse_dir(selected: &str) {
     });
     if let Err(e) = result {
         tracing::warn!(target: "tui.dialog", "Failed to save last_browse_dir: {}", e);
+    }
+}
+
+#[cfg(test)]
+mod remote_machine_tests {
+    use super::*;
+    use crate::session::remote_machines::{save_remote_machines, RemoteMachineConfig};
+
+    #[test]
+    fn prefill_remote_machine_switches_to_remote_mode_and_populates_host() {
+        let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], "/tmp".into());
+        assert!(!dialog.is_remote_ssh());
+        assert_eq!(dialog.ssh_host_value(), "");
+
+        dialog.prefill_remote_machine("  p16  ");
+
+        assert!(dialog.is_remote_ssh());
+        assert_eq!(dialog.ssh_host_value(), "p16");
+        assert_eq!(dialog.remote_path_value(), DEFAULT_REMOTE_PATH);
+        assert_eq!(dialog.focused_field, dialog.form_fields().remote_path);
+        assert!(dialog.error_message.is_none());
+        assert!(!dialog.scratch);
+        assert!(!dialog.structured_enabled);
+    }
+
+    #[test]
+    fn prefill_remote_machine_empty_host_focuses_ssh_host_field() {
+        let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], "/tmp".into());
+        dialog.prefill_remote_machine("   ");
+
+        assert!(dialog.is_remote_ssh());
+        assert_eq!(dialog.ssh_host_value(), "");
+        assert_eq!(dialog.focused_field, dialog.form_fields().ssh_host);
+    }
+
+    #[test]
+    fn prefill_remote_machine_submits_remote_ssh_info() {
+        let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], "/tmp".into());
+        dialog.prefill_remote_machine("p16");
+
+        let res = dialog.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match res {
+            DialogResult::Submit(data) => {
+                let ssh = data.ssh.expect("remote submit must include ssh info");
+                assert_eq!(ssh.host, "p16");
+                assert_eq!(data.path, "~");
+            }
+            other => panic!(
+                "expected Submit, got {}",
+                matches!(other, DialogResult::Cancel)
+            ),
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn new_session_dialog_seeds_ssh_host_entries_from_remote_machines_json() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let app_dir = crate::session::remote_machines::resolve_shared_app_dir().unwrap();
+        save_remote_machines(
+            &app_dir,
+            &[
+                RemoteMachineConfig {
+                    host: "p16".to_string(),
+                    label: "p16".to_string(),
+                    auto_connect: true,
+                    remote_bin: None,
+                    last_connected_at: None,
+                    via: None,
+                },
+                RemoteMachineConfig {
+                    host: "ubuntu@gpu-box.internal:2222".to_string(),
+                    label: "gpu-box".to_string(),
+                    auto_connect: true,
+                    remote_bin: None,
+                    last_connected_at: None,
+                    via: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        let mut dialog = NewSessionDialog::new(
+            AvailableTools::with_tools(&["claude"]),
+            Vec::new(),
+            "default",
+            vec!["default".to_string()],
+        );
+        dialog.enter_remote_ssh_mode(true);
+        assert!(
+            dialog.ssh_host_entries.iter().any(|e| e.alias == "p16"),
+            "configured machine p16 must be seeded into ssh_host_entries"
+        );
+        assert!(
+            dialog
+                .ssh_host_entries
+                .iter()
+                .any(|e| e.alias == "ubuntu@gpu-box.internal:2222"),
+            "configured machine with user/port must be seeded into ssh_host_entries"
+        );
+
+        // Replacing recent_ssh_hosts must still retain configured remote machines
+        // and deduplicate case-insensitively.
+        dialog.set_recent_ssh_hosts(vec!["P16".to_string(), "devbox".to_string()]);
+        dialog.ensure_ssh_hosts_loaded();
+        let p16_count = dialog
+            .ssh_host_entries
+            .iter()
+            .filter(|e| e.alias.eq_ignore_ascii_case("p16"))
+            .count();
+        assert_eq!(p16_count, 1, "p16 must be deduplicated case-insensitively");
+        assert!(dialog.ssh_host_entries.iter().any(|e| e.alias == "devbox"));
+        assert!(dialog
+            .ssh_host_entries
+            .iter()
+            .any(|e| e.alias == "ubuntu@gpu-box.internal:2222"));
     }
 }

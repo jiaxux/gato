@@ -166,10 +166,14 @@ pub(super) fn poll_statuses_batch_once(
     // tmux pane (daemon owns their status) so structured-only workspaces skip
     // spawning tmux entirely unless the UI is actively viewing tool panes.
     let any_tmux_pollable = instances.iter().any(|inst| {
-        !inst.is_archived() && !inst.is_trashed() && !inst.is_structured() && {
-            let tier = polling_tier(inst.status);
-            tier != 0 && state.cycle_count % tier == 0
-        }
+        !inst.is_archived()
+            && !inst.is_trashed()
+            && !inst.is_structured()
+            && !inst.is_remote_daemon_session()
+            && {
+                let tier = polling_tier(inst.status);
+                tier != 0 && state.cycle_count % tier == 0
+            }
     });
 
     let should_query_tmux = any_tmux_pollable || include_tools;
@@ -197,12 +201,12 @@ pub(super) fn poll_statuses_batch_once(
         (HashMap::new(), None)
     };
 
-    // Refresh container health only when at least one non-structured sandboxed
-    // session is being polled this cycle.
+    // Refresh container health only when at least one non-structured local
+    // sandboxed session is being polled this cycle.
     if any_tmux_pollable {
         let has_terminal_sandboxed = instances
             .iter()
-            .any(|i| !i.is_structured() && i.is_sandboxed());
+            .any(|i| !i.is_structured() && !i.is_remote_daemon_session() && i.is_sandboxed());
         let container_check_due = state
             .last_container_check
             .is_none_or(|t| t.elapsed() >= state.container_check_interval);
@@ -213,14 +217,19 @@ pub(super) fn poll_statuses_batch_once(
     }
 
     // Periodically re-sync sandbox credentials from the macOS Keychain
-    // so long-lived sessions don't lose auth mid-run (gated on any sandboxed
-    // session, including structured sandboxed ones).
-    let any_sandboxed = instances.iter().any(|i| i.is_sandboxed());
+    // so long-lived sessions don't lose auth mid-run (gated on any local
+    // sandboxed session, including structured sandboxed ones).
+    let any_sandboxed = instances
+        .iter()
+        .any(|i| !i.is_remote_daemon_session() && i.is_sandboxed());
     if any_sandboxed && state.last_credential_refresh.elapsed() >= state.credential_refresh_interval
     {
         state.last_credential_refresh = Instant::now();
         crate::session::container_config::refresh_shared_agent_configs();
-        for instance in instances.iter().filter(|inst| inst.is_sandboxed()) {
+        for instance in instances
+            .iter()
+            .filter(|inst| !inst.is_remote_daemon_session() && inst.is_sandboxed())
+        {
             crate::session::container_config::refresh_codex_agent_config_for_instance(
                 &instance.effective_profile(),
                 &instance.id,
@@ -242,8 +251,11 @@ pub(super) fn poll_statuses_batch_once(
 
                 // Structured (ACP) rows have no tmux pane, and their sandbox
                 // container is owned by the worker rather than by a tmux pane, so
-                // neither probe below can say anything true about them.
-                if inst.is_structured() {
+                // neither probe below can say anything true about them. Remote
+                // daemon sessions are synced from their remote `gato serve`
+                // daemon; local tmux/muxd and docker must never mark them
+                // Stopped/Error.
+                if inst.is_structured() || inst.is_remote_daemon_session() {
                     return None;
                 }
 

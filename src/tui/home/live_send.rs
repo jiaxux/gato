@@ -303,6 +303,16 @@ pub(in crate::tui) struct LiveSendState {
     pub leader: Option<(KeyCode, KeyModifiers)>,
 }
 
+impl LiveSendState {
+    /// True when this live-send session targets a remote-machine daemon
+    /// session (`remote::<host>::<remote_id>`) streamed over `/live-ws`
+    /// instead of a local tmux/muxd pane.
+    pub(super) fn is_remote(&self) -> bool {
+        self.session_id
+            .starts_with(crate::session::REMOTE_SESSION_ID_PREFIX)
+    }
+}
+
 /// Which paired tmux pane a live-send dispatch targets. The agent
 /// pane is the historical default; terminal panes (host and
 /// container) reuse the same live-send dispatch machinery but route
@@ -2045,6 +2055,40 @@ fn native_alt_page_seq(name: &str) -> Option<&'static [u8]> {
     }
 }
 
+/// Encode a single [`TmuxKey`] into raw terminal/PTY bytes for direct delivery
+/// over a remote `/live-ws` binary WebSocket frame (zero local tmux/mux forks).
+/// Multi-line [`TmuxKey::Paste`] payloads are framed with bracketed-paste
+/// markers (`\x1b[200~` .. `\x1b[201~`) and `\n` -> `\r` normalization.
+pub(super) fn encode_tmux_key_bytes(key: &TmuxKey, app_cursor: bool) -> Vec<u8> {
+    match key {
+        TmuxKey::Literal(s) => s.as_bytes().to_vec(),
+        TmuxKey::Named(name) => encode_named_key(name, app_cursor),
+        TmuxKey::NamedRepeat { name, count } => {
+            let one = encode_named_key(name, app_cursor);
+            one.repeat(*count)
+        }
+        TmuxKey::HexBytes(bytes) => bytes.clone(),
+        TmuxKey::Paste(text) => encode_bracketed_paste_bytes(text),
+    }
+}
+
+/// Frame a sanitized multi-line paste payload for raw PTY delivery over
+/// WebSocket binary frames. Mirrors tmux `paste-buffer -p` (LF -> CR) wrapped
+/// in DECSET 2004 bracketed-paste delimiters.
+pub(super) fn encode_bracketed_paste_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    for &byte in text.as_bytes() {
+        if byte == b'\n' {
+            out.push(b'\r');
+        } else {
+            out.push(byte);
+        }
+    }
+    out.extend_from_slice(b"\x1b[201~");
+    out
+}
+
 /// Encode a `TmuxAction` to the raw terminal bytes for the persistent-input
 /// fast path. We bypass tmux's `send-keys` key translation, so we reproduce it
 /// here, honoring the pane's cursor-key mode (`app_cursor`, DECCKM) for arrows
@@ -2070,7 +2114,6 @@ fn encode_action_bytes(action: &TmuxAction, app_cursor: bool) -> Vec<u8> {
 
 /// Strip tmux modifier prefixes (`C-`, `M-`, `S-`, in any order) off a key
 /// name, returning `(ctrl, alt, shift, base)`.
-#[cfg(unix)]
 fn split_mods(name: &str) -> (bool, bool, bool, &str) {
     let (mut ctrl, mut alt, mut shift) = (false, false, false);
     let mut rest = name;
@@ -2094,7 +2137,6 @@ fn split_mods(name: &str) -> (bool, bool, bool, &str) {
 /// Encode one tmux key name (e.g. `Up`, `C-c`, `S-Up`, `M-x`, `F5`) to terminal
 /// bytes. Cursor/nav keys honor `app_cursor` (DECCKM) and the xterm modifier
 /// parameter (`1 + shift + alt*2 + ctrl*4`). Empty vec = unencodable.
-#[cfg(unix)]
 fn encode_named_key(name: &str, app_cursor: bool) -> Vec<u8> {
     let (ctrl, alt, shift, base) = split_mods(name);
     let modp = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);

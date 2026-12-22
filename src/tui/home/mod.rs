@@ -12,6 +12,9 @@ mod tests;
 #[cfg(test)]
 mod file_watch_tests;
 
+#[cfg(test)]
+mod remote_tests;
+
 // LiveSendState is intentionally NOT re-exported: it's an internal
 // detail of the home module. Tests that need to install it directly
 // go through the `super::live_send::LiveSendState` path.
@@ -688,10 +691,56 @@ enum AgentChatEvent {
     },
 }
 
+struct CombinedInstancesIter<'a> {
+    local: indexmap::map::Values<'a, String, Instance>,
+    remote: indexmap::map::Values<'a, String, Instance>,
+}
+
+impl<'a> Iterator for CombinedInstancesIter<'a> {
+    type Item = &'a Instance;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.local.next().or_else(|| self.remote.next())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.local.len() + self.remote.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for CombinedInstancesIter<'_> {}
+
 pub struct HomeView {
     pub(super) storages: HashMap<String, Storage>,
     pub(super) active_profile: Option<String>,
     instances: indexmap::IndexMap<String, Instance>,
+    /// In-memory mirror of sessions synced from connected remote machines
+    /// (`remote-machines.json`), keyed by composite ID
+    /// `remote::<machine_host>::<remote_id>`. Strictly separated from local
+    /// `self.instances` so `save()` and `reload_storage_only()` never write
+    /// remote sessions into local `sessions.json`.
+    pub(super) remote_instances: indexmap::IndexMap<String, Instance>,
+    /// Collapsed state for synthetic remote-machine groups in Manual mode
+    /// (keyed by group path such as `"p16"` or `"p16/web"`). Kept separate
+    /// from local `self.group_trees` so toggling collapse never mutates or
+    /// persists to local `groups.json`.
+    pub(super) remote_group_collapsed: HashMap<String, bool>,
+    /// Background remote-machine supervisor injected by `App::run`.
+    pub(super) remote_machine_manager:
+        Option<std::sync::Arc<crate::tui::remote_machines::RemoteMachineManager>>,
+    /// Lazily spawned non-blocking remote `/live-ws` streaming client for the
+    /// currently previewed remote daemon session, wired to `preview_wake`.
+    pub(super) remote_live: Option<crate::tui::remote_live::RemoteLiveClient>,
+    /// Composite session ID currently targeted by `remote_live` (`Some` iff
+    /// the active preview pane is backed by `remote_live`).
+    pub(super) remote_live_session_id: Option<String>,
+    /// Known `machine_host -> machine_label` mappings for connected remote
+    /// machines (used to map remote group headers back to canonical host keys).
+    pub(super) remote_machine_labels: HashMap<String, String>,
+    /// Composite remote session ID awaiting the next snapshot so a freshly
+    /// created remote session can be auto-selected once it appears.
+    pending_remote_select_id: Option<String>,
     /// Per-profile tombstones for ids removed since last `save`. Drained
     /// on Ok return so the next save retries on transient failure.
     pending_deletions: HashMap<String, HashSet<String>>,
@@ -2627,6 +2676,13 @@ impl HomeView {
             storages,
             active_profile,
             instances: Self::build_instances_map(all_instances),
+            remote_instances: indexmap::IndexMap::new(),
+            remote_group_collapsed: HashMap::new(),
+            remote_machine_manager: None,
+            remote_live: None,
+            remote_live_session_id: None,
+            remote_machine_labels: HashMap::new(),
+            pending_remote_select_id: None,
             pending_deletions: HashMap::new(),
             pending_group_deletions: HashMap::new(),
             pending_added: HashMap::new(),
@@ -3238,8 +3294,11 @@ impl HomeView {
 
         self.update_selected();
         let instances = &self.instances;
-        self.preview_scroll_offsets
-            .retain(|key, _| instances.contains_key(&key.session_id));
+        let remote_instances = &self.remote_instances;
+        self.preview_scroll_offsets.retain(|key, _| {
+            instances.contains_key(&key.session_id)
+                || remote_instances.contains_key(&key.session_id)
+        });
         Ok(())
     }
 
@@ -3385,7 +3444,9 @@ impl HomeView {
         self.instances
             .values()
             .filter(|i| {
-                !self.recovery_in_flight.contains(&i.id) && !self.restart_in_flight.contains(&i.id)
+                !i.is_remote_daemon_session()
+                    && !self.recovery_in_flight.contains(&i.id)
+                    && !self.restart_in_flight.contains(&i.id)
             })
             .cloned()
             .collect()
@@ -3541,6 +3602,9 @@ impl HomeView {
         else {
             return;
         };
+        if inst.is_remote_daemon_session() {
+            return;
+        }
         let due = self
             .usage_requested
             .as_ref()
@@ -5995,7 +6059,7 @@ impl HomeView {
     /// Used to drop collapse entries for projects that no longer exist.
     fn known_project_group_paths(&self) -> std::collections::HashSet<String> {
         let mut paths = std::collections::HashSet::new();
-        for inst in self.instances.values() {
+        for inst in self.instances() {
             let group = project_group_key(inst);
             if group.is_empty() {
                 continue;
@@ -6041,7 +6105,7 @@ impl HomeView {
     /// registry to surface empty "pinned" headers from (#3283 out of scope).
     fn known_org_group_paths(&self) -> std::collections::HashSet<String> {
         let mut paths = std::collections::HashSet::new();
-        for inst in self.instances.values() {
+        for inst in self.instances() {
             let group = self.org_group_key(inst);
             if group.is_empty() {
                 continue;
@@ -6173,16 +6237,424 @@ impl HomeView {
         self.telemetry_consent_dialog = Some(super::dialogs::TelemetryConsentDialog::new());
     }
 
+    pub fn set_remote_machine_manager(
+        &mut self,
+        manager: std::sync::Arc<crate::tui::remote_machines::RemoteMachineManager>,
+    ) {
+        self.remote_machine_manager = Some(manager);
+        let _ = self.ensure_remote_live();
+    }
+
+    #[allow(dead_code)]
+    pub fn remote_machine_manager(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::tui::remote_machines::RemoteMachineManager>> {
+        self.remote_machine_manager.as_ref()
+    }
+
+    /// Drain any pending OSC 52 clipboard payload emitted by the remote pane
+    /// and forward it to the host clipboard when `agent_clipboard_forward` is
+    /// enabled. Drains unconditionally so disabling the setting discards stale
+    /// copies instead of replaying them if re-enabled later.
+    pub fn remote_live_poll_clipboard(&mut self) {
+        if let Some(text) = self
+            .remote_live
+            .as_ref()
+            .and_then(crate::tui::remote_live::RemoteLiveClient::take_clipboard)
+        {
+            if self.agent_clipboard_forward {
+                crate::tui::clipboard::copy_to_clipboard(&text);
+            }
+        }
+    }
+
+    /// Lazily spawn the remote `/live-ws` streaming client when running inside
+    /// a Tokio runtime (keeps synchronous unit tests that construct `HomeView`
+    /// without a runtime panic-free).
+    pub(super) fn ensure_remote_live(
+        &mut self,
+    ) -> Option<&crate::tui::remote_live::RemoteLiveClient> {
+        if self.remote_live.is_none() && tokio::runtime::Handle::try_current().is_ok() {
+            let wake = std::sync::Arc::clone(&self.preview_wake);
+            self.remote_live = Some(crate::tui::remote_live::RemoteLiveClient::spawn(
+                std::sync::Arc::new(move || wake.notify_one()),
+            ));
+        }
+        self.remote_live.as_ref()
+    }
+
+    /// Idle the remote `/live-ws` client (closing any active remote WebSocket).
+    pub(super) fn idle_remote_live(&mut self) {
+        if let Some(client) = self.remote_live.as_ref() {
+            client.set_target(None);
+        }
+        self.remote_live_session_id = None;
+    }
+
+    /// Reconcile `remote_live` with the currently selected remote daemon
+    /// session and active view mode (`Structured` -> agent pane, `Terminal` ->
+    /// paired terminal pane). Idempotent on every frame.
+    pub(super) fn sync_remote_live_target(&mut self, should_stream: bool) {
+        if !should_stream {
+            self.idle_remote_live();
+            return;
+        }
+        let is_terminal_pane = match self.view_mode {
+            ViewMode::Structured => false,
+            ViewMode::Terminal => true,
+            ViewMode::Tool(_) => {
+                self.idle_remote_live();
+                return;
+            }
+        };
+        let Some((session_id, origin)) = self.selected_session.as_deref().and_then(|id| {
+            self.get_instance(id)
+                .and_then(|inst| inst.remote_origin().cloned().map(|o| (inst.id.clone(), o)))
+        }) else {
+            self.idle_remote_live();
+            return;
+        };
+        let Some(endpoint) = self
+            .remote_machine_manager
+            .as_ref()
+            .and_then(|mgr| mgr.endpoint_for(&origin.machine_host))
+        else {
+            self.idle_remote_live();
+            return;
+        };
+        let target = crate::tui::remote_live::RemoteLiveTarget {
+            endpoint,
+            remote_id: origin.remote_id,
+            is_terminal_pane,
+        };
+        if let Some(client) = self.ensure_remote_live() {
+            client.set_target(Some(target));
+            self.remote_live_session_id = Some(session_id);
+        } else {
+            self.remote_live_session_id = None;
+        }
+    }
+
+    /// Push the current preview scrollback line budget to `remote_live` so
+    /// scrolling back via wheel or `Shift+PgUp` immediately requests deeper
+    /// remote scrollback.
+    pub(super) fn sync_remote_live_window_lines(&self) {
+        if self.remote_live_session_id.is_none() {
+            return;
+        }
+        let Some(client) = self.remote_live.as_ref() else {
+            return;
+        };
+        let height = if self.preview_pane_area.height > 0 {
+            self.preview_pane_area.height
+        } else {
+            self.preview_visible_rows as u16
+        };
+        let lines = render::capture_lines_for(height.max(24), self.preview_scroll_offset) as u32;
+        client.set_window_lines(lines);
+    }
+
+    /// Remove all synced remote instances belonging to `machine_host`, tearing
+    /// down remote live-send / preview if currently focused on that host.
+    fn clear_remote_instances_for_host(&mut self, machine_host: &str) {
+        let prefix = format!(
+            "{}{machine_host}::",
+            crate::session::REMOTE_SESSION_ID_PREFIX
+        );
+        self.remote_instances.retain(|id, inst| {
+            let matches_host = inst
+                .remote_origin()
+                .is_some_and(|o| o.machine_host == machine_host)
+                || id.starts_with(&prefix);
+            !matches_host
+        });
+        let live_on_host = self
+            .live_send
+            .as_ref()
+            .is_some_and(|st| st.session_id.starts_with(&prefix));
+        if live_on_host {
+            if let Some(client) = self.remote_live.as_ref() {
+                client.exit_live_send();
+            }
+            self.live_send = None;
+            self.live_send_last_resize = None;
+            self.live_send_pending_leader = false;
+            self.live_send_ctrl_c_flash_until = None;
+            self.live_send_cold_boot_size = None;
+        }
+        if self
+            .remote_live_session_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(&prefix))
+        {
+            self.idle_remote_live();
+        }
+    }
+
+    /// Apply one [`crate::tui::remote_machines::RemoteMachineEvent`] delivered
+    /// by the background supervisor. Returns an optional transient toast string
+    /// for the status bar.
+    pub fn apply_remote_machine_event(
+        &mut self,
+        event: crate::tui::remote_machines::RemoteMachineEvent,
+    ) -> Option<String> {
+        use crate::tui::remote_machines::RemoteMachineEvent;
+        match event {
+            RemoteMachineEvent::Snapshot {
+                machine_host,
+                machine_label,
+                instances,
+            } => {
+                self.remote_machine_labels
+                    .insert(machine_host.clone(), machine_label);
+                let prefix = format!(
+                    "{}{machine_host}::",
+                    crate::session::REMOTE_SESSION_ID_PREFIX
+                );
+                self.remote_instances.retain(|id, inst| {
+                    let matches_host = inst
+                        .remote_origin()
+                        .is_some_and(|o| o.machine_host == machine_host)
+                        || id.starts_with(&prefix);
+                    !matches_host
+                });
+                for mut inst in instances {
+                    let id = if inst
+                        .id
+                        .starts_with(crate::session::REMOTE_SESSION_ID_PREFIX)
+                    {
+                        inst.id.clone()
+                    } else if let Some(origin) = inst.remote_origin() {
+                        crate::session::make_remote_session_id(
+                            &origin.machine_host,
+                            &origin.remote_id,
+                        )
+                    } else {
+                        crate::session::make_remote_session_id(&machine_host, &inst.id)
+                    };
+                    inst.id = id.clone();
+                    self.remote_instances.insert(id, inst);
+                }
+                self.refresh_rows_preserving_selection();
+                if let Some(pending_id) = self.pending_remote_select_id.clone() {
+                    if self.remote_instances.contains_key(&pending_id) {
+                        self.pending_remote_select_id = None;
+                        self.select_and_reveal_session(&pending_id);
+                    }
+                }
+                None
+            }
+            RemoteMachineEvent::EndpointUpdated {
+                machine_host,
+                machine_label,
+                endpoint,
+            } => {
+                self.remote_machine_labels
+                    .insert(machine_host.clone(), machine_label);
+                let selected_on_host = self.selected_session.as_deref().and_then(|id| {
+                    let inst = self.remote_instances.get(id)?;
+                    let origin = inst.remote_origin()?;
+                    if origin.machine_host != machine_host
+                        || inst.is_archived()
+                        || inst.is_trashed()
+                        || inst.is_structured()
+                        || inst.status == Status::Stopped
+                    {
+                        return None;
+                    }
+                    Some((inst.id.clone(), origin.remote_id.clone()))
+                });
+                if let Some((session_id, remote_id)) = selected_on_host {
+                    match endpoint {
+                        Some(ep) => {
+                            let is_terminal_pane = matches!(self.view_mode, ViewMode::Terminal);
+                            if !matches!(self.view_mode, ViewMode::Tool(_)) {
+                                let target = crate::tui::remote_live::RemoteLiveTarget {
+                                    endpoint: ep,
+                                    remote_id,
+                                    is_terminal_pane,
+                                };
+                                let live_dims = self
+                                    .live_send
+                                    .as_ref()
+                                    .filter(|st| st.session_id == session_id)
+                                    .map(|_| self.live_send_boot_size().unwrap_or((80, 24)));
+                                if let Some(client) = self.ensure_remote_live() {
+                                    client.set_target(Some(target));
+                                    if let Some((cols, rows)) = live_dims {
+                                        client.enter_live_send(cols, rows);
+                                    }
+                                    self.remote_live_session_id = Some(session_id);
+                                }
+                            }
+                        }
+                        None => {
+                            self.idle_remote_live();
+                        }
+                    }
+                }
+                None
+            }
+            RemoteMachineEvent::Disconnected {
+                machine_host,
+                machine_label,
+                error,
+            } => {
+                self.clear_remote_instances_for_host(&machine_host);
+                self.refresh_rows_preserving_selection();
+                let trimmed = error.trim();
+                if trimmed.is_empty() {
+                    Some(format!("{machine_label}: disconnected"))
+                } else {
+                    Some(format!("{machine_label}: disconnected — {trimmed}"))
+                }
+            }
+            RemoteMachineEvent::MachineRemoved { machine_host } => {
+                self.remote_machine_labels.remove(&machine_host);
+                self.clear_remote_instances_for_host(&machine_host);
+                self.refresh_rows_preserving_selection();
+                None
+            }
+            RemoteMachineEvent::NeedsLogin {
+                machine_host,
+                machine_label,
+            } => Some(format!(
+                "{machine_label}: SSH auth required — run `gato ssh login {machine_host}`"
+            )),
+            RemoteMachineEvent::Error {
+                machine_label,
+                message,
+                ..
+            } => Some(format!("{machine_label}: {message}")),
+            RemoteMachineEvent::ActionComplete {
+                machine_label,
+                action,
+                result,
+                ..
+            } => match result {
+                Ok(Some(created_id)) => {
+                    if self.remote_instances.contains_key(&created_id) {
+                        self.select_and_reveal_session(&created_id);
+                    } else {
+                        self.pending_remote_select_id = Some(created_id);
+                    }
+                    Some(format!("{machine_label}: session created"))
+                }
+                Ok(None) => Some(format!("{machine_label}: {action} completed")),
+                Err(err) => Some(format!("{machine_label}: {action} failed — {err}")),
+            },
+        }
+    }
+
+    /// True when the group at `self.cursor` (matching `path`) is a synthetic
+    /// Manual-mode remote-machine group (not backed by local `group_trees`).
+    pub(super) fn is_selected_remote_group(&self, path: &str) -> bool {
+        if let Some(Item::Group {
+            path: item_path,
+            profile,
+            ..
+        }) = self.flat_items.get(self.cursor)
+        {
+            if item_path == path && profile.as_deref().is_some_and(|p| p.starts_with("remote:")) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolve a remote machine's canonical `machine_host` from the current
+    /// cursor selection (either a remote session or a remote machine group in
+    /// Manual/Project mode), used to prefill `NewSessionDialog` on `n`.
+    pub(super) fn selected_remote_machine_host(&self) -> Option<String> {
+        if let Some(id) = self.selected_session.as_deref() {
+            if let Some(origin) = self.get_instance(id).and_then(Instance::remote_origin) {
+                return Some(origin.machine_host.clone());
+            }
+            return None;
+        }
+        let item = self.flat_items.get(self.cursor)?;
+        let Item::Group { path, profile, .. } = item else {
+            return None;
+        };
+        let label = if let Some(ssh_label) = path.strip_prefix("ssh:") {
+            ssh_label
+        } else if profile.as_deref().is_some_and(|p| p.starts_with("remote:")) {
+            path.split('/').next().unwrap_or(path.as_str())
+        } else {
+            return None;
+        };
+        self.remote_host_for_label(label)
+    }
+
+    fn remote_host_for_label(&self, label: &str) -> Option<String> {
+        if let Some((host, _)) = self
+            .remote_machine_labels
+            .iter()
+            .find(|(_, l)| l.eq_ignore_ascii_case(label))
+        {
+            return Some(host.clone());
+        }
+        if let Some(origin) = self
+            .remote_instances
+            .values()
+            .filter_map(Instance::remote_origin)
+            .find(|o| o.machine_label.eq_ignore_ascii_case(label))
+        {
+            return Some(origin.machine_host.clone());
+        }
+        self.remote_machine_manager
+            .as_ref()
+            .and_then(|mgr| mgr.resolve_connected_host(label))
+    }
+
+    /// If `ssh` names a currently connected remote machine managed by
+    /// `RemoteMachineManager`, return `(canonical_host, display_label)`.
+    pub(super) fn resolve_connected_remote_machine_host(
+        &self,
+        ssh: &crate::session::SshInfo,
+    ) -> Option<(String, String)> {
+        let mgr = self.remote_machine_manager.as_ref()?;
+        let display = ssh.display_host();
+        let canonical = if mgr.endpoint_for(&display).is_some() {
+            mgr.resolve_connected_host(&display).unwrap_or(display)
+        } else if mgr.endpoint_for(&ssh.host).is_some() {
+            mgr.resolve_connected_host(&ssh.host)
+                .unwrap_or_else(|| ssh.host.clone())
+        } else {
+            return None;
+        };
+        let label = self
+            .remote_machine_labels
+            .get(&canonical)
+            .cloned()
+            .unwrap_or_else(|| {
+                crate::session::remote_machines::default_machine_group_label(&canonical, None)
+            });
+        Some((canonical, label))
+    }
+
     pub fn instances(&self) -> impl ExactSizeIterator<Item = &Instance> + '_ {
-        self.instances.values()
+        CombinedInstancesIter {
+            local: self.instances.values(),
+            remote: self.remote_instances.values(),
+        }
     }
 
     pub(super) fn has_instances(&self) -> bool {
-        !self.instances.is_empty()
+        !self.instances.is_empty() || !self.remote_instances.is_empty()
     }
 
     pub fn get_instance(&self, id: &str) -> Option<&Instance> {
-        self.instances.get(id)
+        self.instances
+            .get(id)
+            .or_else(|| self.remote_instances.get(id))
+    }
+
+    #[allow(dead_code)]
+    pub fn get_selected_instance(&self) -> Option<&Instance> {
+        self.selected_session
+            .as_deref()
+            .and_then(|id| self.get_instance(id))
     }
 
     /// Title of the currently selected session row, if the cursor is on one.
@@ -6224,13 +6696,16 @@ impl HomeView {
     }
 
     /// `cloned_instances_for_profile` on `self.active_profile` when set,
-    /// else the unfiltered `cloned_instances`. The scope every UI-facing
-    /// build path (flat items, project view) shares.
+    /// else the unfiltered `cloned_instances`, plus any synced remote-machine
+    /// sessions. The scope every UI-facing build path (flat items, project
+    /// view, org view) shares.
     pub(super) fn cloned_instances_in_active_view(&self) -> Vec<Instance> {
-        match &self.active_profile {
+        let mut out = match &self.active_profile {
             Some(profile) => self.cloned_instances_for_profile(profile),
             None => self.cloned_instances(),
-        }
+        };
+        out.extend(self.remote_instances.values().cloned());
+        out
     }
 
     #[cfg(test)]
@@ -6262,7 +6737,7 @@ impl HomeView {
     pub fn has_animated_sessions(&self) -> bool {
         use crate::session::Status;
         let unread_enabled = crate::session::unread_enabled();
-        self.instances.values().any(|inst| {
+        self.instances().any(|inst| {
             matches!(
                 inst.status,
                 Status::Running
@@ -6329,20 +6804,60 @@ impl HomeView {
             return items;
         }
 
+        let local_pool: Vec<Instance> = match &self.active_profile {
+            Some(profile) => self.cloned_instances_for_profile(profile),
+            None => self.cloned_instances(),
+        };
         let archive_pool: Vec<Instance> = self.cloned_instances_in_active_view();
         let mut items = if let Some(profile) = &self.active_profile {
             match self.group_trees.get(profile) {
-                Some(tree) => flatten_tree(tree, &archive_pool, self.sort_order),
+                Some(tree) => flatten_tree(tree, &local_pool, self.sort_order),
                 None => Vec::new(),
             }
         } else if self.storages.len() <= 1 {
             match self.group_trees.values().next() {
-                Some(tree) => flatten_tree(tree, &archive_pool, self.sort_order),
+                Some(tree) => flatten_tree(tree, &local_pool, self.sort_order),
                 None => Vec::new(),
             }
         } else {
-            flatten_tree_all_profiles(&archive_pool, &self.group_trees, self.sort_order)
+            flatten_tree_all_profiles(&local_pool, &self.group_trees, self.sort_order)
         };
+
+        // Inject synthetic collapsible remote-machine groups (e.g. `▼ p16`)
+        // using the exact existing Manual-mode GroupTree flattening while
+        // keeping remote collapse state isolated in `remote_group_collapsed`
+        // so local `group_trees` / `groups.json` are never mutated.
+        if !self.remote_instances.is_empty() {
+            let remote_live: Vec<Instance> = self
+                .remote_instances
+                .values()
+                .filter(|i| !i.is_archived() && !i.is_trashed() && !i.is_buffered())
+                .cloned()
+                .collect();
+            if !remote_live.is_empty() {
+                let mut seen_labels = HashSet::new();
+                let seed_groups: Vec<Group> = remote_live
+                    .iter()
+                    .filter_map(|i| i.remote_origin().map(|o| o.machine_label.as_str()))
+                    .filter(|label| !label.is_empty() && seen_labels.insert(*label))
+                    .map(|label| Group::new(label, label))
+                    .collect();
+                let mut remote_tree = GroupTree::new_with_groups(&remote_live, &seed_groups);
+                for (path, &collapsed) in &self.remote_group_collapsed {
+                    if collapsed {
+                        remote_tree.set_collapsed(path, true);
+                    }
+                }
+                let mut remote_items = flatten_tree(&remote_tree, &remote_live, self.sort_order);
+                for item in &mut remote_items {
+                    if let Item::Group { path, profile, .. } = item {
+                        let root_label = path.split('/').next().unwrap_or(path.as_str());
+                        *profile = Some(format!("remote:{root_label}"));
+                    }
+                }
+                items.extend(remote_items);
+            }
+        }
 
         // Inactive buffer folder sits right below ongoing chats, above the
         // bottom-pinned Archived / Trash shelf.
@@ -9319,7 +9834,11 @@ impl HomeView {
 
     pub fn set_instance_status(&mut self, id: &str, status: crate::session::Status) {
         let old_status = self.get_instance(id).map(|inst| inst.status);
-        self.mutate_instance(id, |inst| inst.status = status);
+        if let Some(remote) = self.remote_instances.get_mut(id) {
+            remote.status = status;
+        } else {
+            self.mutate_instance(id, |inst| inst.status = status);
+        }
         if let Some(old) = old_status {
             if old != status {
                 if let Some(inst) = self.get_instance(id).cloned() {
@@ -9339,6 +9858,10 @@ impl HomeView {
     /// the cheap mutate_instance path; their only mutation is the timestamp,
     /// which save() already mirrors via merge_from_tui.
     pub fn stamp_last_accessed(&mut self, id: &str) {
+        if let Some(remote) = self.remote_instances.get_mut(id) {
+            remote.last_accessed_at = Some(chrono::Utc::now());
+            return;
+        }
         let was_sunk = self
             .instances
             .get(id)
@@ -9370,6 +9893,36 @@ impl HomeView {
             &mut self.pending_send_target,
             live_send::LiveSendTarget::Agent,
         );
+        if let Some(origin) = self
+            .get_instance(session_id)
+            .and_then(Instance::remote_origin)
+            .cloned()
+        {
+            let Some(mgr) = self.remote_machine_manager.as_ref() else {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Send Failed",
+                    &format!(
+                        "Remote machine '{}' is not connected.",
+                        origin.machine_label
+                    ),
+                ));
+                return;
+            };
+            mgr.dispatch(crate::tui::remote_machines::RemoteAction::SendMessage {
+                host: origin.machine_host,
+                remote_id: origin.remote_id,
+                message: message.to_string(),
+            });
+            if self.selected_session.as_deref() == Some(session_id)
+                && self.current_send_target() == target
+                && self.preview_scroll_offset != 0
+            {
+                self.return_current_preview_to_live_edge();
+            }
+            self.stamp_last_accessed(session_id);
+            self.pending_status_toast = Some(format!("{}: message sent", origin.machine_label));
+            return;
+        }
         // Same pane-readiness cascades as live-send: agent runs the
         // full `ensure_pane_ready` (Docker, splash, resume); terminals
         // just need their tmux session to exist with a live pane. Every cold
@@ -9579,6 +10132,9 @@ impl HomeView {
         ) {
             return false;
         }
+        if inst.is_remote_daemon_session() {
+            return true;
+        }
         inst.tmux_session().is_ok_and(|s| s.exists())
     }
 
@@ -9590,6 +10146,14 @@ impl HomeView {
         let Some(inst) = self.get_instance(session_id) else {
             return false;
         };
+        if inst.is_remote_daemon_session() {
+            return match target {
+                live_send::LiveSendTarget::Agent => self.agent_pane_is_warm(session_id),
+                live_send::LiveSendTarget::Terminal
+                | live_send::LiveSendTarget::ContainerTerminal
+                | live_send::LiveSendTarget::Tool(_) => true,
+            };
+        }
         let tmux_name = match target {
             live_send::LiveSendTarget::Agent => return self.agent_pane_is_warm(session_id),
             live_send::LiveSendTarget::Terminal => {
@@ -9759,6 +10323,13 @@ impl HomeView {
     /// switching onto an unsnapshotted stopped session never leaks another
     /// session's screen.
     pub(super) fn ensure_snapshot_loaded(&mut self, id: &str, dims: (u16, u16)) -> bool {
+        if id.starts_with(crate::session::REMOTE_SESSION_ID_PREFIX)
+            || self
+                .get_instance(id)
+                .is_some_and(Instance::is_remote_daemon_session)
+        {
+            return false;
+        }
         if self.preview_cache.session_id.as_deref() == Some(id)
             && crate::session::snapshots::has_visible_content(&self.preview_cache.content)
         {
@@ -9917,6 +10488,132 @@ impl HomeView {
             &mut self.pending_live_send_target,
             live_send::LiveSendTarget::Agent,
         );
+        if let Some((inst, origin)) = self
+            .get_instance(session_id)
+            .and_then(|i| i.remote_origin().cloned().map(|o| (i.clone(), o)))
+        {
+            let is_terminal_pane = match &target {
+                live_send::LiveSendTarget::Agent => false,
+                live_send::LiveSendTarget::Terminal => true,
+                live_send::LiveSendTarget::ContainerTerminal
+                | live_send::LiveSendTarget::Tool(_) => {
+                    self.info_dialog = Some(InfoDialog::new(
+                        "Live send unavailable",
+                        "This view mode is not supported for remote machine live-send.",
+                    ));
+                    return Err(());
+                }
+            };
+            let Some(endpoint) = self
+                .remote_machine_manager
+                .as_ref()
+                .and_then(|mgr| mgr.endpoint_for(&origin.machine_host))
+            else {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Live send failed",
+                    &format!(
+                        "Remote machine '{}' is not currently connected.",
+                        origin.machine_label
+                    ),
+                ));
+                return Err(());
+            };
+            if !is_terminal_pane
+                && matches!(
+                    inst.status,
+                    Status::Stopped | Status::Error | Status::Unknown
+                )
+            {
+                if let Some(mgr) = self.remote_machine_manager.as_ref() {
+                    mgr.dispatch(crate::tui::remote_machines::RemoteAction::Ensure {
+                        host: origin.machine_host.clone(),
+                        remote_id: origin.remote_id.clone(),
+                    });
+                }
+                if let Some(remote) = self.remote_instances.get_mut(session_id) {
+                    if remote.status == Status::Stopped {
+                        remote.status = Status::Starting;
+                    }
+                }
+            }
+            if let Some(prev) = self.live_send.as_ref() {
+                if !prev.is_remote() {
+                    let prev_name = prev.tmux_name.clone();
+                    self.live_send_worker = None;
+                    crate::tmux::Session::from_name(&prev_name).reset_size_to_latest_client();
+                } else if prev.session_id != inst.id || prev.target != target {
+                    if let Some(client) = self.remote_live.as_ref() {
+                        client.exit_live_send();
+                    }
+                }
+                if prev.session_id != inst.id {
+                    self.preview_cache = PreviewCache::default();
+                    self.terminal_preview_cache = PreviewCache::default();
+                    self.container_terminal_preview_cache = PreviewCache::default();
+                    self.tool_preview_cache = PreviewCache::default();
+                }
+            }
+            let boot_size = boot_size_override
+                .filter(|&(cols, rows)| cols > 0 && rows > 0)
+                .or_else(|| self.live_send_boot_size());
+            let (cols, rows) = boot_size.unwrap_or((80, 24));
+            let resolved_config = resolve_config_or_warn(&self.config_profile());
+            let exit_chords =
+                live_send::parse_chord_list(&resolved_config.session.live_send_exit_chord);
+            let leader_spec = resolved_config.session.live_send_leader;
+            let leader = if leader_spec.trim().is_empty() {
+                None
+            } else {
+                live_send::parse_chord(&leader_spec).or_else(|| {
+                    tracing::warn!(
+                        "live-send: unparseable leader chord '{}'; falling back to default '{}'",
+                        leader_spec,
+                        live_send::DEFAULT_LEADER
+                    );
+                    live_send::parse_chord(live_send::DEFAULT_LEADER)
+                })
+            };
+            self.live_send = Some(live_send::LiveSendState {
+                session_id: inst.id.clone(),
+                title: inst.title.clone(),
+                tmux_name: inst.id.clone(),
+                target,
+                exit_chords,
+                leader,
+            });
+            self.live_send_worker = None;
+            self.sync_preview_capture_worker(None);
+            self.clear_unread_on_view(&inst.id);
+            let live_target = crate::tui::remote_live::RemoteLiveTarget {
+                endpoint,
+                remote_id: origin.remote_id,
+                is_terminal_pane,
+            };
+            if let Some(client) = self.ensure_remote_live() {
+                client.set_target(Some(live_target));
+                client.enter_live_send(cols, rows);
+                self.remote_live_session_id = Some(inst.id.clone());
+            }
+            self.live_send_pending_leader = false;
+            self.live_send_last_resize = Some((cols, rows));
+            self.live_send_cold_boot_size = None;
+            self.preview_pane_synced = None;
+            self.stamp_last_accessed(session_id);
+            self.mark_continuity_dirty();
+            return Ok(());
+        }
+        // If switching from remote live-send to a local session, release remote
+        // `@aoe_size_owner` before installing local live-send.
+        if self
+            .live_send
+            .as_ref()
+            .is_some_and(live_send::LiveSendState::is_remote)
+        {
+            if let Some(client) = self.remote_live.as_ref() {
+                client.exit_live_send();
+            }
+            self.idle_remote_live();
+        }
         // Agent targets revive the agent pane via the interactive
         // ensure_pane_ready_interactive cascade (Docker, resume, background
         // crash probe). Terminal targets are simpler: the paired terminal is a
@@ -10042,6 +10739,7 @@ impl HomeView {
         let prev_tmux_name = self
             .live_send
             .as_ref()
+            .filter(|state| !state.is_remote())
             .map(|state| state.tmux_name.clone())
             .filter(|name| name != &tmux_name);
         if prev_tmux_name.is_some() {
@@ -10169,6 +10867,20 @@ impl HomeView {
         let Some(state) = self.live_send.as_ref() else {
             return;
         };
+        if state.is_remote() {
+            let pane = self.preview_pane_area;
+            self.live_send_cold_boot_size = None;
+            if pane.width > 0 && pane.height > 0 {
+                let next = (pane.width, pane.height);
+                if self.live_send_last_resize != Some(next) {
+                    if let Some(client) = self.remote_live.as_ref() {
+                        client.resize_live_send(pane.width, pane.height);
+                    }
+                    self.live_send_last_resize = Some(next);
+                }
+            }
+            return;
+        }
         let tmux_name = state.tmux_name.clone();
         let pane = self.preview_pane_area;
         if pane.width == 0 || pane.height == 0 {
@@ -10773,6 +11485,10 @@ impl HomeView {
         if self.manual_unread_hold.as_deref() == Some(id) {
             self.manual_unread_hold = None;
         }
+        if let Some(remote) = self.remote_instances.get_mut(id) {
+            remote.unread = false;
+            return;
+        }
         let is_unread = self.get_instance(id).is_some_and(|i| i.is_unread());
         if is_unread {
             let _ = self.apply_user_action(id, |i| i.mark_read());
@@ -11313,7 +12029,7 @@ impl HomeView {
         if inst.is_structured() {
             return None;
         }
-        let profile = if inst.source_profile.is_empty() {
+        let profile = if inst.is_remote_daemon_session() || inst.source_profile.is_empty() {
             self.config_profile()
         } else {
             inst.source_profile.clone()
@@ -11330,7 +12046,7 @@ impl HomeView {
         let Some(inst) = self.get_instance(session_id) else {
             return false;
         };
-        let profile = if inst.source_profile.is_empty() {
+        let profile = if inst.is_remote_daemon_session() || inst.source_profile.is_empty() {
             self.config_profile()
         } else {
             inst.source_profile.clone()
@@ -11415,6 +12131,7 @@ impl HomeView {
             }
         };
         let target_profile = inst.source_profile.clone();
+        let is_remote = inst.is_remote_daemon_session();
         let selection_changed = self.selected_session.as_deref() != Some(session_id);
         if selection_changed {
             self.remember_current_preview_scroll();
@@ -11436,7 +12153,16 @@ impl HomeView {
                     self.org_group_collapsed.insert(gpath, false);
                 }
                 GroupByMode::Manual => {
-                    if let Some(tree) = self.group_trees.get_mut(&target_profile) {
+                    if is_remote {
+                        let mut acc = String::new();
+                        for part in gpath.split('/') {
+                            if !acc.is_empty() {
+                                acc.push('/');
+                            }
+                            acc.push_str(part);
+                            self.remote_group_collapsed.insert(acc.clone(), false);
+                        }
+                    } else if let Some(tree) = self.group_trees.get_mut(&target_profile) {
                         tree.set_collapsed(&gpath, false);
                     }
                 }
