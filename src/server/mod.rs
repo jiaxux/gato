@@ -17,6 +17,7 @@ mod pane;
 pub mod push;
 pub mod push_send;
 pub mod rate_limit;
+pub mod remote_proxy;
 pub(crate) mod session_service;
 pub(crate) mod session_spawn;
 pub mod tunnel;
@@ -547,6 +548,14 @@ pub struct AppState {
     /// graceful drain open until the browser tab decides to disconnect.
     /// See #1198.
     pub shutdown: CancellationToken,
+    /// Ephemeral per-process UUID exposed on `/api/about` so federated remote
+    /// supervisors can detect and abort self-loops even behind SSH aliases.
+    pub server_instance_id: String,
+    /// Optional headless remote-machine supervisor (`desktop-state/remote-machines.json`)
+    /// powering federated session listing and HTTP/WS reverse-proxying.
+    /// `None` in CityHall mode, unit test harnesses (unless injected), or when
+    /// `GATO_DISABLE_REMOTE_FEDERATION=1`.
+    pub remote_machines: Option<Arc<crate::tui::remote_machines::RemoteMachineManager>>,
     /// Process-wide file-watch primitive. Threaded into `Storage::new` so
     /// in-process writes surface immediately via `notify_local_change`,
     /// and used to register per-profile `subscribe_channel` watches that
@@ -1262,13 +1271,35 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         "resolved DNS-rebinding allowlist"
     );
 
+    let cityhall_mode = std::env::var_os("AOE_CITYHALL_MODE").is_some();
+    let shutdown = CancellationToken::new();
+    let server_instance_id = uuid::Uuid::new_v4().to_string();
+    let remote_federation_disabled = std::env::var("GATO_DISABLE_REMOTE_FEDERATION")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let remote_machines = if cityhall_mode || remote_federation_disabled {
+        None
+    } else {
+        crate::session::remote_machines::resolve_shared_app_dir()
+            .ok()
+            .map(|app_dir| {
+                Arc::new(
+                    crate::tui::remote_machines::RemoteMachineManager::spawn_for_server(
+                        app_dir,
+                        server_instance_id.clone(),
+                        shutdown.clone(),
+                    ),
+                )
+            })
+    };
+
     let state = Arc::new(AppState {
         profile: profile.to_string(),
         read_only,
         approval_autopilot_enabled: std::sync::atomic::AtomicBool::new(
             crate::session::resolve_approval_autopilot(),
         ),
-        cityhall_mode: std::env::var_os("AOE_CITYHALL_MODE").is_some(),
+        cityhall_mode,
         instances,
         session_service,
         token_manager: Arc::clone(&token_manager),
@@ -1324,7 +1355,9 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         telemetry_session_creates,
         telemetry_structured: StructuredTelemetryCounters::default(),
         telemetry_last_reported: std::sync::Mutex::new(None),
-        shutdown: CancellationToken::new(),
+        shutdown,
+        server_instance_id,
+        remote_machines,
         file_watch: Arc::clone(&file_watch),
         disk_changed: Arc::new(tokio::sync::Notify::new()),
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
@@ -2260,6 +2293,14 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/agent-icons/{file}", get(serve_agent_icon))
         // SPA fallback: all other GET routes serve index.html
         .fallback(get(serve_index))
+        // Remote-machine HTTP reverse proxy sits INSIDE `cityhall_gate` and
+        // `auth_middleware` so every proxied `/api/sessions/remote::*` route
+        // inherits full passphrase/token auth, DNS-rebinding checks, and rate
+        // limiting automatically.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            remote_proxy::remote_http_proxy_middleware,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             cityhall_gate,
@@ -6958,11 +6999,36 @@ pub mod test_support {
             telemetry_structured: StructuredTelemetryCounters::default(),
             telemetry_last_reported: std::sync::Mutex::new(None),
             shutdown: CancellationToken::new(),
+            server_instance_id: uuid::Uuid::new_v4().to_string(),
+            remote_machines: None,
             file_watch,
             disk_changed: Arc::new(tokio::sync::Notify::new()),
             disk_watch_handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             _test_acp_db_dir: Some(app_dir),
         })
+    }
+
+    pub fn build_federated_test_app_state(
+        prior: Vec<Instance>,
+        passphrase: Option<&str>,
+        read_only: bool,
+        remote_machines: Option<Arc<crate::tui::remote_machines::RemoteMachineManager>>,
+    ) -> Arc<AppState> {
+        let base = build_test_app_state_impl(
+            prior,
+            vec!["127.0.0.1".to_string(), "localhost".to_string()],
+            vec![
+                "http://127.0.0.1".to_string(),
+                "http://localhost".to_string(),
+            ],
+            None,
+            passphrase,
+            false,
+        );
+        let mut inner = Arc::try_unwrap(base).unwrap_or_else(|_| panic!("unique test AppState"));
+        inner.read_only = read_only;
+        inner.remote_machines = remote_machines;
+        Arc::new(inner)
     }
 
     pub async fn drain_session_id_updates_for_test(state: &Arc<AppState>) {

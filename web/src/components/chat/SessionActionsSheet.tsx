@@ -1,7 +1,9 @@
 import { memo, useCallback, useEffect, useRef } from "react";
 import type { ReactNode } from "react";
+import { Server } from "lucide-react";
 
 import { getAgentDisplayName, getAgentIconUrl } from "../../lib/agentIcons";
+import { getRemoteMachineLabel } from "../../lib/remoteSession";
 import type { SessionResponse, SessionStatus } from "../../lib/types";
 
 const DISMISS_DRAG_PX = 56;
@@ -157,6 +159,7 @@ export const SessionActionsSheet = memo(function SessionActionsSheet({
   const agentName = getAgentDisplayName(session.tool) ?? session.tool;
   const agentIcon = getAgentIconUrl(session.tool);
   const repoLabel = projectBasename(session.main_repo_path ?? session.project_path);
+  const remoteMachineLabel = getRemoteMachineLabel(session);
 
   const runAction = (fn?: (s: SessionResponse) => void | Promise<void>) => {
     if (!fn) return;
@@ -220,7 +223,21 @@ export const SessionActionsSheet = memo(function SessionActionsSheet({
             />
           </div>
           <div className="min-w-0 flex-1">
-            <div className="truncate text-[16px] font-semibold leading-tight text-text-primary">{session.title}</div>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <div className="min-w-0 truncate text-[16px] font-semibold leading-tight text-text-primary">
+                {session.title}
+              </div>
+              {remoteMachineLabel && (
+                <span
+                  data-testid="session-actions-remote-badge"
+                  title={`Remote machine: ${remoteMachineLabel}`}
+                  className="inline-flex max-w-[7.5rem] shrink-0 items-center gap-1 rounded-full border border-accent-500/35 bg-accent-500/12 px-2 py-0.5 font-mono text-[10.5px] font-medium leading-tight text-accent-500"
+                >
+                  <Server className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{remoteMachineLabel}</span>
+                </span>
+              )}
+            </div>
             <div className="mt-0.5 flex items-center gap-1.5 text-xs text-text-dim">
               <span className="shrink-0 font-medium text-text-secondary">{statusLabel(session.status)}</span>
               {repoLabel && (

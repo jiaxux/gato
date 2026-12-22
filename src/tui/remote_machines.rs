@@ -42,8 +42,22 @@ use crate::session::stdio_transport::{
 };
 use crate::session::{
     is_safe_remote_session_id, make_remote_session_id, Instance, RemoteSessionOrigin, Status,
-    TerminalInfo, View,
+    TerminalInfo, View, REMOTE_SESSION_ID_PREFIX,
 };
+
+/// Header sent on federated daemon-to-daemon requests so the remote daemon
+/// returns local sessions only and never recurses into transitive federation.
+pub const FEDERATED_REQUEST_HEADER: &str = "x-gato-federated";
+
+/// Cached raw JSON session objects polled from one connected remote daemon.
+/// Preserves every `SessionResponse` field losslessly for server-side
+/// federation without blocking `GET /api/sessions` on remote network I/O.
+#[derive(Debug, Clone)]
+pub struct CachedRemoteMachineSnapshot {
+    pub machine_host: String,
+    pub machine_label: String,
+    pub sessions: Vec<serde_json::Value>,
+}
 
 const REMOTE_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(25);
 const TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(8);
@@ -732,7 +746,7 @@ pub(crate) fn map_remote_session_to_instance(
     remote_bin: Option<&str>,
     dto: RemoteSessionDto,
 ) -> Option<Instance> {
-    if !is_safe_remote_session_id(&dto.id) {
+    if dto.id.starts_with(REMOTE_SESSION_ID_PREFIX) || !is_safe_remote_session_id(&dto.id) {
         return None;
     }
 
@@ -825,39 +839,170 @@ fn attach_auth_header(
     }
 }
 
+#[cfg(unix)]
+fn local_hostnames() -> Vec<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid writable memory of `buf.len()` bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if rc != 0 {
+        return Vec::new();
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let Ok(full) = std::str::from_utf8(&buf[..nul]) else {
+        return Vec::new();
+    };
+    let lower = full.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![lower.clone()];
+    if let Some((short, _)) = lower.split_once('.') {
+        if !short.is_empty() && short != lower {
+            out.push(short.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn local_hostnames() -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let lower = val.trim().to_ascii_lowercase();
+            if !lower.is_empty() && !out.contains(&lower) {
+                out.push(lower.clone());
+                if let Some((short, _)) = lower.split_once('.') {
+                    if !short.is_empty() && !out.contains(&short.to_string()) {
+                        out.push(short.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fast pre-connect check rejecting obvious self-targets (`localhost`, loopback
+/// IPs, or this machine's own hostname) when running inside `gato serve`.
+pub(crate) fn is_probable_self_host(host: &str) -> bool {
+    let Ok((_user, bare, _port)) = parse_ssh_destination(host) else {
+        return false;
+    };
+    let norm = bare
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if matches!(norm.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return true;
+    }
+    let locals = local_hostnames();
+    if locals.iter().any(|h| h == &norm) {
+        return true;
+    }
+    if let Some((short, _)) = norm.split_once('.') {
+        if !short.is_empty() && locals.iter().any(|h| h == short) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Authoritative self-loop check against a tunneled daemon's `GET /api/about`
+/// JSON response body. Returns `true` when `server_instance_id` matches our
+/// own `gato serve` process UUID.
+pub(crate) fn about_body_matches_self_server_id(body: &str, self_server_id: &str) -> bool {
+    if self_server_id.trim().is_empty() {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("server_instance_id")
+                .and_then(|id| id.as_str())
+                .map(|id| id == self_server_id)
+        })
+        .unwrap_or(false)
+}
+
+enum TunnelReadyError {
+    SelfHost,
+    Other(String),
+}
+
 async fn wait_for_tunnel_http_ready(
     client: &reqwest::Client,
     endpoint: &RemoteDaemonEndpoint,
     tunnel_child: &mut tokio::process::Child,
+    self_server_id: Option<&str>,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> std::result::Result<(), TunnelReadyError> {
     let url = endpoint.api_url("/api/about");
     let deadline = tokio::time::Instant::now() + TUNNEL_READY_TIMEOUT;
 
     loop {
         if cancel.is_cancelled() {
-            bail!("cancelled");
+            return Err(TunnelReadyError::Other("cancelled".to_string()));
         }
         if let Ok(Some(status)) = tunnel_child.try_wait() {
-            bail!("SSH tunnel exited prematurely with {status}");
+            return Err(TunnelReadyError::Other(format!(
+                "SSH tunnel exited prematurely with {status}"
+            )));
         }
         let req = attach_auth_header(client.get(&url), endpoint.token.as_deref())
+            .header(FEDERATED_REQUEST_HEADER, "1")
             .timeout(TUNNEL_PING_TIMEOUT);
         match req.send().await {
-            Ok(resp) if resp.status().is_success() => return Ok(()),
+            Ok(resp) if resp.status().is_success() => {
+                if let Some(self_id) = self_server_id {
+                    let body = resp.text().await.unwrap_or_default();
+                    if about_body_matches_self_server_id(&body, self_id) {
+                        return Err(TunnelReadyError::SelfHost);
+                    }
+                }
+                return Ok(());
+            }
             Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                bail!("Remote daemon rejected auth token (HTTP 401)");
+                return Err(TunnelReadyError::Other(
+                    "Remote daemon rejected auth token (HTTP 401)".to_string(),
+                ));
             }
             _ => {}
         }
         if tokio::time::Instant::now() >= deadline {
-            bail!("Timed out waiting for tunneled remote daemon at {url}");
+            return Err(TunnelReadyError::Other(format!(
+                "Timed out waiting for tunneled remote daemon at {url}"
+            )));
         }
         tokio::select! {
-            _ = cancel.cancelled() => bail!("cancelled"),
+            _ = cancel.cancelled() => return Err(TunnelReadyError::Other("cancelled".to_string())),
             _ = tokio::time::sleep(Duration::from_millis(120)) => {}
         }
     }
+}
+
+async fn verify_endpoint_not_self_host(
+    client: &reqwest::Client,
+    endpoint: &RemoteDaemonEndpoint,
+    self_server_id: Option<&str>,
+) -> std::result::Result<(), TunnelReadyError> {
+    let Some(self_id) = self_server_id else {
+        return Ok(());
+    };
+    let url = endpoint.api_url("/api/about");
+    let req = attach_auth_header(client.get(&url), endpoint.token.as_deref())
+        .header(FEDERATED_REQUEST_HEADER, "1")
+        .timeout(TUNNEL_PING_TIMEOUT);
+    if let Ok(resp) = req.send().await {
+        if resp.status().is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            if about_body_matches_self_server_id(&body, self_id) {
+                return Err(TunnelReadyError::SelfHost);
+            }
+        }
+    }
+    Ok(())
 }
 
 enum ActiveTunnel {
@@ -983,18 +1128,28 @@ async fn connect_via_stdio_bridge(
 
 enum EstablishError {
     NeedsLogin,
+    SelfHost,
     Other(String),
 }
 
 async fn establish_machine_tunnel(
     cfg: &RemoteMachineConfig,
     client: &reqwest::Client,
+    self_server_id: Option<&str>,
     cancel: &CancellationToken,
 ) -> std::result::Result<(RemoteDaemonEndpoint, ActiveTunnel), EstablishError> {
     if cfg.via.is_some() {
-        return connect_via_stdio_bridge(cfg, cfg.remote_bin.clone(), cancel.clone())
-            .await
-            .map_err(|e| EstablishError::Other(e.to_string()));
+        let (endpoint, tunnel) =
+            connect_via_stdio_bridge(cfg, cfg.remote_bin.clone(), cancel.clone())
+                .await
+                .map_err(|e| EstablishError::Other(e.to_string()))?;
+        if let Err(TunnelReadyError::SelfHost) =
+            verify_endpoint_not_self_host(client, &endpoint, self_server_id).await
+        {
+            drop(tunnel);
+            return Err(EstablishError::SelfHost);
+        }
+        return Ok((endpoint, tunnel));
     }
 
     let target = RemoteTarget::from_host_and_via(&cfg.host, None, None)
@@ -1080,9 +1235,13 @@ async fn establish_machine_tunnel(
         via: None,
     };
 
-    match wait_for_tunnel_http_ready(client, &endpoint, &mut child, cancel).await {
+    match wait_for_tunnel_http_ready(client, &endpoint, &mut child, self_server_id, cancel).await {
         Ok(()) => Ok((endpoint, ActiveTunnel::SshProcess(child))),
-        Err(tunnel_err) => {
+        Err(TunnelReadyError::SelfHost) => {
+            let _ = child.kill().await;
+            Err(EstablishError::SelfHost)
+        }
+        Err(TunnelReadyError::Other(tunnel_err)) => {
             let _ = child.kill().await;
             if cancel.is_cancelled() {
                 return Err(EstablishError::Other("cancelled".to_string()));
@@ -1093,13 +1252,21 @@ async fn establish_machine_tunnel(
                 error = %tunnel_err,
                 "ssh -L tunnel failed; attempting GATO_STDIO_V1 bridge fallback"
             );
-            connect_via_stdio_bridge(cfg, remote_bin, cancel.clone())
-                .await
-                .map_err(|bridge_err| {
-                    EstablishError::Other(format!(
-                        "SSH tunnel failed ({tunnel_err}); stdio fallback failed ({bridge_err})"
-                    ))
-                })
+            let (bridge_ep, bridge_tunnel) =
+                connect_via_stdio_bridge(cfg, remote_bin, cancel.clone())
+                    .await
+                    .map_err(|bridge_err| {
+                        EstablishError::Other(format!(
+                            "SSH tunnel failed ({tunnel_err}); stdio fallback failed ({bridge_err})"
+                        ))
+                    })?;
+            if let Err(TunnelReadyError::SelfHost) =
+                verify_endpoint_not_self_host(client, &bridge_ep, self_server_id).await
+            {
+                drop(bridge_tunnel);
+                return Err(EstablishError::SelfHost);
+            }
+            Ok((bridge_ep, bridge_tunnel))
         }
     }
 }
@@ -1108,8 +1275,9 @@ async fn fetch_remote_sessions_raw(
     client: &reqwest::Client,
     endpoint: &RemoteDaemonEndpoint,
 ) -> Result<String> {
-    let url = endpoint.api_url("/api/sessions");
+    let url = endpoint.api_url("/api/sessions?local_only=1");
     let resp = attach_auth_header(client.get(&url), endpoint.token.as_deref())
+        .header(FEDERATED_REQUEST_HEADER, "1")
         .timeout(SESSION_FETCH_TIMEOUT)
         .send()
         .await
@@ -1118,6 +1286,30 @@ async fn fetch_remote_sessions_raw(
         bail!("GET /api/sessions returned HTTP {}", resp.status());
     }
     resp.text().await.context("read /api/sessions body")
+}
+
+/// Extract validated raw local-session JSON objects from a remote daemon's
+/// `/api/sessions` response (`SessionsEnvelope` or legacy bare array),
+/// stripping any nested `remote::*` or unsafe session IDs to guarantee
+/// loop-free single-hop federation even against older remote daemons.
+pub(crate) fn extract_remote_session_values(body: &str) -> Result<Vec<serde_json::Value>> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(body).context("parse remote /api/sessions JSON")?;
+    let raw_list = if let Some(arr) = parsed.get("sessions").and_then(|v| v.as_array()) {
+        arr.clone()
+    } else if let Some(arr) = parsed.as_array() {
+        arr.clone()
+    } else {
+        bail!("unexpected remote /api/sessions JSON shape");
+    };
+    Ok(raw_list
+        .into_iter()
+        .filter(|item| {
+            item.get("id").and_then(|v| v.as_str()).is_some_and(|id| {
+                !id.starts_with(REMOTE_SESSION_ID_PREFIX) && is_safe_remote_session_id(id)
+            })
+        })
+        .collect())
 }
 
 /// Parse a raw `/api/sessions` JSON body (`SessionsEnvelope` or legacy bare
@@ -1272,12 +1464,14 @@ async fn execute_remote_action_http(
 }
 
 fn emit_event(
-    event_tx: &mpsc::UnboundedSender<RemoteMachineEvent>,
+    event_tx: Option<&mpsc::UnboundedSender<RemoteMachineEvent>>,
     ui_wake: &Arc<Notify>,
     event: RemoteMachineEvent,
 ) {
-    let _ = event_tx.send(event);
-    ui_wake.notify_one();
+    if let Some(tx) = event_tx {
+        let _ = tx.send(event);
+        ui_wake.notify_one();
+    }
 }
 
 struct MachineWorkerHandle {
@@ -1287,12 +1481,14 @@ struct MachineWorkerHandle {
 }
 
 /// Manages auto-connected remote machines, SSH tunnels, background session
-/// polling, and non-blocking lifecycle RPCs for the Gato TUI.
+/// polling, and non-blocking lifecycle RPCs for the Gato TUI and `gato serve`
+/// federation.
 pub struct RemoteMachineManager {
     action_tx: mpsc::UnboundedSender<RemoteAction>,
-    event_rx: Mutex<mpsc::UnboundedReceiver<RemoteMachineEvent>>,
+    event_rx: Mutex<Option<mpsc::UnboundedReceiver<RemoteMachineEvent>>>,
     endpoints: Arc<RwLock<HashMap<String, RemoteDaemonEndpoint>>>,
     configured: Arc<RwLock<Vec<RemoteMachineConfig>>>,
+    snapshots: Arc<RwLock<HashMap<String, CachedRemoteMachineSnapshot>>>,
     shutdown: CancellationToken,
     _drop_guard: DropGuard,
 }
@@ -1314,27 +1510,104 @@ impl RemoteMachineManager {
         let endpoints: Arc<RwLock<HashMap<String, RemoteDaemonEndpoint>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let configured: Arc<RwLock<Vec<RemoteMachineConfig>>> = Arc::new(RwLock::new(Vec::new()));
+        let snapshots: Arc<RwLock<HashMap<String, CachedRemoteMachineSnapshot>>> =
+            Arc::new(RwLock::new(HashMap::new()));
         let shutdown = CancellationToken::new();
         let _drop_guard = shutdown.clone().drop_guard();
 
         let sup_endpoints = Arc::clone(&endpoints);
         let sup_configured = Arc::clone(&configured);
+        let sup_snapshots = Arc::clone(&snapshots);
         let sup_shutdown = shutdown.clone();
         tokio::spawn(supervisor_loop(
             app_dir,
             action_rx,
-            event_tx,
+            Some(event_tx),
             ui_wake,
             sup_endpoints,
             sup_configured,
+            sup_snapshots,
+            None,
             sup_shutdown,
         ));
 
         Self {
             action_tx,
-            event_rx: Mutex::new(event_rx),
+            event_rx: Mutex::new(Some(event_rx)),
             endpoints,
             configured,
+            snapshots,
+            shutdown,
+            _drop_guard,
+        }
+    }
+
+    /// Spawn a headless remote-machine supervisor for `gato serve` federation:
+    /// - Shares the server's `shutdown` token so graceful shutdown terminates
+    ///   all SSH tunnels and stdio bridges promptly.
+    /// - Omits the TUI `event_rx` queue so headless daemons never accumulate
+    ///   unread events in memory.
+    /// - Enforces self-loop detection via both pre-connect hostname checks and
+    ///   authoritative `GET /api/about` `server_instance_id` verification.
+    pub fn spawn_for_server(
+        app_dir: PathBuf,
+        self_server_id: String,
+        shutdown: CancellationToken,
+    ) -> Self {
+        let (action_tx, action_rx) = mpsc::unbounded_channel();
+        let ui_wake = Arc::new(Notify::new());
+        let endpoints: Arc<RwLock<HashMap<String, RemoteDaemonEndpoint>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let configured: Arc<RwLock<Vec<RemoteMachineConfig>>> = Arc::new(RwLock::new(Vec::new()));
+        let snapshots: Arc<RwLock<HashMap<String, CachedRemoteMachineSnapshot>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let child_shutdown = shutdown.child_token();
+        let _drop_guard = child_shutdown.clone().drop_guard();
+
+        let sup_endpoints = Arc::clone(&endpoints);
+        let sup_configured = Arc::clone(&configured);
+        let sup_snapshots = Arc::clone(&snapshots);
+        let sup_shutdown = child_shutdown.clone();
+        tokio::spawn(supervisor_loop(
+            app_dir,
+            action_rx,
+            None,
+            ui_wake,
+            sup_endpoints,
+            sup_configured,
+            sup_snapshots,
+            Some(self_server_id),
+            sup_shutdown,
+        ));
+
+        Self {
+            action_tx,
+            event_rx: Mutex::new(None),
+            endpoints,
+            configured,
+            snapshots,
+            shutdown: child_shutdown,
+            _drop_guard,
+        }
+    }
+
+    /// Construct an in-memory manager pre-seeded with configured hosts,
+    /// loopback endpoints, and cached snapshots (no background SSH spawning).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(
+        configured: Vec<RemoteMachineConfig>,
+        endpoints: HashMap<String, RemoteDaemonEndpoint>,
+        snapshots: HashMap<String, CachedRemoteMachineSnapshot>,
+    ) -> Self {
+        let (action_tx, _action_rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let _drop_guard = shutdown.clone().drop_guard();
+        Self {
+            action_tx,
+            event_rx: Mutex::new(None),
+            endpoints: Arc::new(RwLock::new(endpoints)),
+            configured: Arc::new(RwLock::new(configured)),
+            snapshots: Arc::new(RwLock::new(snapshots)),
             shutdown,
             _drop_guard,
         }
@@ -1345,15 +1618,17 @@ impl RemoteMachineManager {
         self.event_rx
             .lock()
             .ok()
-            .and_then(|mut rx| rx.try_recv().ok())
+            .and_then(|mut rx| rx.as_mut()?.try_recv().ok())
     }
 
     /// Drain all pending [`RemoteMachineEvent`]s without blocking.
     pub fn drain_events(&self) -> Vec<RemoteMachineEvent> {
         let mut out = Vec::new();
-        if let Ok(mut rx) = self.event_rx.lock() {
-            while let Ok(evt) = rx.try_recv() {
-                out.push(evt);
+        if let Ok(mut guard) = self.event_rx.lock() {
+            if let Some(rx) = guard.as_mut() {
+                while let Ok(evt) = rx.try_recv() {
+                    out.push(evt);
+                }
             }
         }
         out
@@ -1381,6 +1656,61 @@ impl RemoteMachineManager {
             .read()
             .ok()
             .and_then(|g| g.get(&canonical).cloned())
+    }
+
+    /// Strict allowlist lookup for reverse-proxy routing: returns an active
+    /// loopback endpoint ONLY when `host` exactly matches a configured
+    /// `auto_connect` machine key in `remote-machines.json`.
+    pub fn endpoint_for_exact_host(&self, host: &str) -> Option<RemoteDaemonEndpoint> {
+        if !self.is_configured_host(host) {
+            return None;
+        }
+        self.endpoints
+            .read()
+            .ok()
+            .and_then(|g| g.get(host).cloned())
+    }
+
+    /// Returns `true` iff `host` is an exact configured `auto_connect` entry
+    /// in `remote-machines.json`.
+    pub fn is_configured_host(&self, host: &str) -> bool {
+        let trimmed = host.trim();
+        if trimmed.is_empty() || trimmed != host {
+            return false;
+        }
+        self.configured
+            .read()
+            .ok()
+            .is_some_and(|g| g.iter().any(|m| m.auto_connect && m.host == host))
+    }
+
+    /// Resolve the display/group label for a configured `host`.
+    pub fn label_for_host(&self, host: &str) -> String {
+        self.configured
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.iter()
+                    .find(|m| m.host == host)
+                    .map(|m| default_machine_group_label(&m.host, Some(&m.label)))
+            })
+            .unwrap_or_else(|| default_machine_group_label(host, None))
+    }
+
+    /// Non-blocking snapshot of all cached remote-machine session lists,
+    /// ordered deterministically by `(machine_label, machine_host)`.
+    pub fn cached_remote_snapshots(&self) -> Vec<CachedRemoteMachineSnapshot> {
+        let mut out: Vec<CachedRemoteMachineSnapshot> = self
+            .snapshots
+            .read()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        out.sort_by(|a, b| {
+            a.machine_label
+                .cmp(&b.machine_label)
+                .then_with(|| a.machine_host.cmp(&b.machine_host))
+        });
+        out
     }
 
     /// Snapshot of currently loaded `remote-machines.json` entries.
@@ -1425,13 +1755,16 @@ impl RemoteMachineManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn supervisor_loop(
     app_dir: PathBuf,
     mut action_rx: mpsc::UnboundedReceiver<RemoteAction>,
-    event_tx: mpsc::UnboundedSender<RemoteMachineEvent>,
+    event_tx: Option<mpsc::UnboundedSender<RemoteMachineEvent>>,
     ui_wake: Arc<Notify>,
     endpoints: Arc<RwLock<HashMap<String, RemoteDaemonEndpoint>>>,
     configured: Arc<RwLock<Vec<RemoteMachineConfig>>>,
+    snapshots: Arc<RwLock<HashMap<String, CachedRemoteMachineSnapshot>>>,
+    self_server_id: Option<String>,
     shutdown: CancellationToken,
 ) {
     let client = reqwest::Client::builder()
@@ -1450,10 +1783,12 @@ async fn supervisor_loop(
         &mut last_fingerprint,
         &mut workers,
         &client,
-        &event_tx,
+        event_tx.as_ref(),
         &ui_wake,
         &endpoints,
         &configured,
+        &snapshots,
+        self_server_id.as_deref(),
         &shutdown,
     );
 
@@ -1467,6 +1802,12 @@ async fn supervisor_loop(
                 for (_, w) in workers.drain() {
                     w.cancel.cancel();
                 }
+                if let Ok(mut guard) = endpoints.write() {
+                    guard.clear();
+                }
+                if let Ok(mut guard) = snapshots.write() {
+                    guard.clear();
+                }
                 break;
             }
             _ = watch_tick.tick() => {
@@ -1476,10 +1817,12 @@ async fn supervisor_loop(
                     &mut last_fingerprint,
                     &mut workers,
                     &client,
-                    &event_tx,
+                    event_tx.as_ref(),
                     &ui_wake,
                     &endpoints,
                     &configured,
+                    &snapshots,
+                    self_server_id.as_deref(),
                     &shutdown,
                 );
             }
@@ -1489,7 +1832,7 @@ async fn supervisor_loop(
                     &workers,
                     &client,
                     &endpoints,
-                    &event_tx,
+                    event_tx.as_ref(),
                     &ui_wake,
                 );
             }
@@ -1504,10 +1847,12 @@ fn reconcile_configured_machines(
     last_fingerprint: &mut Option<Option<(SystemTime, u64)>>,
     workers: &mut HashMap<String, MachineWorkerHandle>,
     client: &reqwest::Client,
-    event_tx: &mpsc::UnboundedSender<RemoteMachineEvent>,
+    event_tx: Option<&mpsc::UnboundedSender<RemoteMachineEvent>>,
     ui_wake: &Arc<Notify>,
     endpoints: &Arc<RwLock<HashMap<String, RemoteDaemonEndpoint>>>,
     configured: &Arc<RwLock<Vec<RemoteMachineConfig>>>,
+    snapshots: &Arc<RwLock<HashMap<String, CachedRemoteMachineSnapshot>>>,
+    self_server_id: Option<&str>,
     shutdown: &CancellationToken,
 ) {
     let fp = file_mtime_fingerprint(config_file);
@@ -1517,11 +1862,25 @@ fn reconcile_configured_machines(
     *last_fingerprint = Some(fp);
 
     let machines = load_remote_machines(app_dir);
+    let filtered_machines: Vec<RemoteMachineConfig> = machines
+        .into_iter()
+        .filter(|m| {
+            if self_server_id.is_some() && m.via.is_none() && is_probable_self_host(&m.host) {
+                tracing::warn!(
+                    target: "server.remote_proxy",
+                    host = %m.host,
+                    "skipping remote machine matching local host to prevent self-proxy loop"
+                );
+                return false;
+            }
+            true
+        })
+        .collect();
     if let Ok(mut guard) = configured.write() {
-        *guard = machines.clone();
+        *guard = filtered_machines.clone();
     }
 
-    let desired: HashMap<String, RemoteMachineConfig> = machines
+    let desired: HashMap<String, RemoteMachineConfig> = filtered_machines
         .into_iter()
         .filter(|m| m.auto_connect)
         .map(|m| (m.host.clone(), m))
@@ -1538,6 +1897,9 @@ fn reconcile_configured_machines(
                 handle.cancel.cancel();
             }
             if let Ok(mut guard) = endpoints.write() {
+                guard.remove(&host);
+            }
+            if let Ok(mut guard) = snapshots.write() {
                 guard.remove(&host);
             }
             if !desired.contains_key(&host) {
@@ -1562,9 +1924,11 @@ fn reconcile_configured_machines(
         let refresh = Arc::new(Notify::new());
         let worker_cfg = cfg.clone();
         let worker_client = client.clone();
-        let worker_tx = event_tx.clone();
+        let worker_tx = event_tx.cloned();
         let worker_wake = Arc::clone(ui_wake);
         let worker_endpoints = Arc::clone(endpoints);
+        let worker_snapshots = Arc::clone(snapshots);
+        let worker_self_id = self_server_id.map(str::to_string);
         let worker_cancel = cancel.clone();
         let worker_refresh = Arc::clone(&refresh);
         tokio::spawn(machine_supervisor_loop(
@@ -1573,6 +1937,8 @@ fn reconcile_configured_machines(
             worker_tx,
             worker_wake,
             worker_endpoints,
+            worker_snapshots,
+            worker_self_id,
             worker_refresh,
             worker_cancel,
         ));
@@ -1592,7 +1958,7 @@ fn handle_dispatched_action(
     workers: &HashMap<String, MachineWorkerHandle>,
     client: &reqwest::Client,
     endpoints: &Arc<RwLock<HashMap<String, RemoteDaemonEndpoint>>>,
-    event_tx: &mpsc::UnboundedSender<RemoteMachineEvent>,
+    event_tx: Option<&mpsc::UnboundedSender<RemoteMachineEvent>>,
     ui_wake: &Arc<Notify>,
 ) {
     match action {
@@ -1646,14 +2012,14 @@ fn handle_dispatched_action(
             };
 
             let client = client.clone();
-            let tx = event_tx.clone();
+            let tx = event_tx.cloned();
             let wake = Arc::clone(ui_wake);
             tokio::spawn(async move {
                 let res = execute_remote_action_http(&client, &endpoint, &host, &other)
                     .await
                     .map_err(|e| e.to_string());
                 emit_event(
-                    &tx,
+                    tx.as_ref(),
                     &wake,
                     RemoteMachineEvent::ActionComplete {
                         machine_host: host,
@@ -1671,12 +2037,15 @@ fn handle_dispatched_action(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn machine_supervisor_loop(
     cfg: RemoteMachineConfig,
     client: reqwest::Client,
-    event_tx: mpsc::UnboundedSender<RemoteMachineEvent>,
+    event_tx: Option<mpsc::UnboundedSender<RemoteMachineEvent>>,
     ui_wake: Arc<Notify>,
     endpoints: Arc<RwLock<HashMap<String, RemoteDaemonEndpoint>>>,
+    snapshots: Arc<RwLock<HashMap<String, CachedRemoteMachineSnapshot>>>,
+    self_server_id: Option<String>,
     refresh_notify: Arc<Notify>,
     cancel: CancellationToken,
 ) {
@@ -1688,14 +2057,14 @@ async fn machine_supervisor_loop(
             break;
         }
 
-        match establish_machine_tunnel(&cfg, &client, &cancel).await {
+        match establish_machine_tunnel(&cfg, &client, self_server_id.as_deref(), &cancel).await {
             Ok((endpoint, mut tunnel)) => {
                 backoff_secs = 5;
                 if let Ok(mut guard) = endpoints.write() {
                     guard.insert(cfg.host.clone(), endpoint.clone());
                 }
                 emit_event(
-                    &event_tx,
+                    event_tx.as_ref(),
                     &ui_wake,
                     RemoteMachineEvent::EndpointUpdated {
                         machine_host: cfg.host.clone(),
@@ -1710,8 +2079,9 @@ async fn machine_supervisor_loop(
                     &client,
                     &endpoint,
                     &mut tunnel,
-                    &event_tx,
+                    event_tx.as_ref(),
                     &ui_wake,
+                    &snapshots,
                     &refresh_notify,
                     &cancel,
                 )
@@ -1722,8 +2092,11 @@ async fn machine_supervisor_loop(
                         guard.remove(&cfg.host);
                     }
                 }
+                if let Ok(mut guard) = snapshots.write() {
+                    guard.remove(&cfg.host);
+                }
                 emit_event(
-                    &event_tx,
+                    event_tx.as_ref(),
                     &ui_wake,
                     RemoteMachineEvent::EndpointUpdated {
                         machine_host: cfg.host.clone(),
@@ -1736,7 +2109,7 @@ async fn machine_supervisor_loop(
                     break;
                 }
                 emit_event(
-                    &event_tx,
+                    event_tx.as_ref(),
                     &ui_wake,
                     RemoteMachineEvent::Disconnected {
                         machine_host: cfg.host.clone(),
@@ -1745,12 +2118,29 @@ async fn machine_supervisor_loop(
                     },
                 );
             }
+            Err(EstablishError::SelfHost) => {
+                tracing::warn!(
+                    target: "server.remote_proxy",
+                    host = %cfg.host,
+                    "detected self-loop via remote /api/about server_instance_id; stopping supervisor for host"
+                );
+                if let Ok(mut guard) = endpoints.write() {
+                    guard.remove(&cfg.host);
+                }
+                if let Ok(mut guard) = snapshots.write() {
+                    guard.remove(&cfg.host);
+                }
+                // Park until cancelled (e.g. config edit or daemon shutdown)
+                // so we never reconnect to ourselves.
+                cancel.cancelled().await;
+                break;
+            }
             Err(EstablishError::NeedsLogin) => {
                 if cancel.is_cancelled() {
                     break;
                 }
                 emit_event(
-                    &event_tx,
+                    event_tx.as_ref(),
                     &ui_wake,
                     RemoteMachineEvent::NeedsLogin {
                         machine_host: cfg.host.clone(),
@@ -1765,7 +2155,7 @@ async fn machine_supervisor_loop(
                     break;
                 }
                 emit_event(
-                    &event_tx,
+                    event_tx.as_ref(),
                     &ui_wake,
                     RemoteMachineEvent::Disconnected {
                         machine_host: cfg.host.clone(),
@@ -1821,8 +2211,9 @@ async fn run_connected_poll_loop(
     client: &reqwest::Client,
     endpoint: &RemoteDaemonEndpoint,
     tunnel: &mut ActiveTunnel,
-    event_tx: &mpsc::UnboundedSender<RemoteMachineEvent>,
+    event_tx: Option<&mpsc::UnboundedSender<RemoteMachineEvent>>,
     ui_wake: &Arc<Notify>,
+    snapshots: &Arc<RwLock<HashMap<String, CachedRemoteMachineSnapshot>>>,
     refresh_notify: &Arc<Notify>,
     cancel: &CancellationToken,
 ) -> String {
@@ -1843,24 +2234,53 @@ async fn run_connected_poll_loop(
             Ok(body) => {
                 consecutive_failures = 0;
                 if last_body.as_deref() != Some(body.as_str()) {
-                    match parse_remote_sessions_payload(
-                        &cfg.host,
-                        label,
-                        cfg.via.as_deref(),
-                        endpoint.remote_bin.as_deref(),
-                        &body,
-                    ) {
-                        Ok(instances) => {
-                            last_body = Some(body);
-                            emit_event(
-                                event_tx,
-                                ui_wake,
-                                RemoteMachineEvent::Snapshot {
-                                    machine_host: cfg.host.clone(),
-                                    machine_label: label.to_string(),
-                                    instances,
-                                },
-                            );
+                    match extract_remote_session_values(&body) {
+                        Ok(raw_sessions) => {
+                            if let Ok(mut guard) = snapshots.write() {
+                                guard.insert(
+                                    cfg.host.clone(),
+                                    CachedRemoteMachineSnapshot {
+                                        machine_host: cfg.host.clone(),
+                                        machine_label: label.to_string(),
+                                        sessions: raw_sessions,
+                                    },
+                                );
+                            }
+                            if event_tx.is_some() {
+                                match parse_remote_sessions_payload(
+                                    &cfg.host,
+                                    label,
+                                    cfg.via.as_deref(),
+                                    endpoint.remote_bin.as_deref(),
+                                    &body,
+                                ) {
+                                    Ok(instances) => {
+                                        last_body = Some(body);
+                                        emit_event(
+                                            event_tx,
+                                            ui_wake,
+                                            RemoteMachineEvent::Snapshot {
+                                                machine_host: cfg.host.clone(),
+                                                machine_label: label.to_string(),
+                                                instances,
+                                            },
+                                        );
+                                    }
+                                    Err(err) => {
+                                        emit_event(
+                                            event_tx,
+                                            ui_wake,
+                                            RemoteMachineEvent::Error {
+                                                machine_host: cfg.host.clone(),
+                                                machine_label: label.to_string(),
+                                                message: err.to_string(),
+                                            },
+                                        );
+                                    }
+                                }
+                            } else {
+                                last_body = Some(body);
+                            }
                         }
                         Err(err) => {
                             emit_event(
@@ -2353,5 +2773,80 @@ mod tests {
         );
         assert!(mgr.resolve_connected_host("gpu-box").is_none());
         mgr.shutdown();
+    }
+
+    #[test]
+    fn extract_remote_session_values_strips_nested_remote_and_unsafe_ids() {
+        let payload = serde_json::json!({
+            "sessions": [
+                {"id": "fb44b305731d43a2", "title": "email", "branch": "main"},
+                {"id": "remote::workstation::abc123", "title": "looped"},
+                {"id": "../etc/passwd", "title": "traversal"},
+                {"id": "-flag", "title": "flag"}
+            ]
+        })
+        .to_string();
+
+        let extracted = extract_remote_session_values(&payload).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0]["id"], "fb44b305731d43a2");
+        assert_eq!(extracted[0]["branch"], "main");
+    }
+
+    #[test]
+    fn self_loop_detection_catches_loopback_and_matching_server_instance_id() {
+        assert!(is_probable_self_host("localhost"));
+        assert!(is_probable_self_host("user@127.0.0.1:2222"));
+        assert!(is_probable_self_host("[::1]:22"));
+        assert!(!is_probable_self_host("p16-definitely-remote-host.invalid"));
+
+        assert!(about_body_matches_self_server_id(
+            r#"{"version":"0.1.0","server_instance_id":"uuid-self-123"}"#,
+            "uuid-self-123"
+        ));
+        assert!(!about_body_matches_self_server_id(
+            r#"{"version":"0.1.0","server_instance_id":"uuid-other-456"}"#,
+            "uuid-self-123"
+        ));
+        assert!(!about_body_matches_self_server_id(
+            r#"{"version":"0.1.0"}"#,
+            "uuid-self-123"
+        ));
+    }
+
+    #[tokio::test]
+    async fn verify_endpoint_not_self_host_detects_matching_about_uuid() {
+        let app = Router::new().route(
+            "/api/about",
+            get(|| async {
+                Json(serde_json::json!({
+                    "version": "0.1.0",
+                    "server_instance_id": "self-uuid-999"
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ep = RemoteDaemonEndpoint {
+            base_url: format!("http://127.0.0.1:{}", addr.port()),
+            token: None,
+            remote_bin: None,
+            via: None,
+        };
+        assert!(matches!(
+            verify_endpoint_not_self_host(&client, &ep, Some("self-uuid-999")).await,
+            Err(TunnelReadyError::SelfHost)
+        ));
+        assert!(
+            verify_endpoint_not_self_host(&client, &ep, Some("different-uuid"))
+                .await
+                .is_ok()
+        );
+        server.abort();
     }
 }

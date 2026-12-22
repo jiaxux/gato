@@ -12,20 +12,21 @@ import { WebMediaPreviewModal } from "../WebMediaPreviewModal";
 let blobCounter = 0;
 const createObjectURLSpy = vi.fn((_blob: Blob) => `blob:mock-${++blobCounter}`);
 const revokeObjectURLSpy = vi.fn();
+const origCreateObjectURL = URL.createObjectURL;
+const origRevokeObjectURL = URL.revokeObjectURL;
 
 beforeEach(() => {
   blobCounter = 0;
   createObjectURLSpy.mockClear();
   revokeObjectURLSpy.mockClear();
-  vi.stubGlobal("URL", {
-    ...URL,
-    createObjectURL: createObjectURLSpy,
-    revokeObjectURL: revokeObjectURLSpy,
-  });
+  URL.createObjectURL = createObjectURLSpy;
+  URL.revokeObjectURL = revokeObjectURLSpy;
 });
 
 afterEach(() => {
   cleanup();
+  URL.createObjectURL = origCreateObjectURL;
+  URL.revokeObjectURL = origRevokeObjectURL;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -36,9 +37,7 @@ describe("WebMediaPreviewModal", () => {
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(new Response(new Blob(["img"], { type: "image/png" }), { status: 200 }));
 
-    const { unmount } = render(
-      <WebMediaPreviewModal sessionId="s1" mediaPath="/tmp/shot.png" onClose={vi.fn()} />,
-    );
+    const { unmount } = render(<WebMediaPreviewModal sessionId="s1" mediaPath="/tmp/shot.png" onClose={vi.fn()} />);
 
     const img = (await screen.findByAltText("shot.png")) as HTMLImageElement;
     expect(img.src).toBe("blob:mock-1");
@@ -119,5 +118,90 @@ describe("WebMediaPreviewModal", () => {
     const video = container.querySelector("video") as HTMLVideoElement;
     expect(video).toBeTruthy();
     expect(video.getAttribute("src")).toBe("/api/sessions/s1/media?path=%2Ftmp%2Fdemo.mp4");
+  });
+
+  it("applies iOS PWA z-[95], data-no-swipe-drawer, and Open Full PDF action bar", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(new Blob(["%PDF"], { type: "application/pdf" }), { status: 200 }),
+    );
+    render(<WebMediaPreviewModal sessionId="s1" mediaPath="/docs/multi.pdf" onClose={vi.fn()} />);
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.className).toContain("z-[95]");
+    expect(dialog.getAttribute("data-no-swipe-drawer")).toBe("true");
+
+    await screen.findByTitle("multi.pdf");
+    const openFullPdf = screen.getByRole("link", { name: /Open Full PDF/i });
+    expect(openFullPdf.getAttribute("href")).toBe("blob:mock-1");
+    expect(openFullPdf.getAttribute("target")).toBe("_blank");
+  });
+
+  it("toggles 1x/2x image zoom on double-click and zoom button", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(new Blob(["img"], { type: "image/png" }), { status: 200 }),
+    );
+    render(<WebMediaPreviewModal sessionId="s1" mediaPath="/tmp/zoom.png" onClose={vi.fn()} />);
+
+    const img = (await screen.findByAltText("zoom.png")) as HTMLImageElement;
+    expect(img.getAttribute("data-zoom")).toBe("1");
+
+    fireEvent.doubleClick(img);
+    expect(img.getAttribute("data-zoom")).toBe("2");
+
+    fireEvent.click(screen.getByRole("button", { name: "Zoom out to 1x" }));
+    expect(img.getAttribute("data-zoom")).toBe("1");
+  });
+
+  it("dismisses on downward swipe past threshold and stays open below threshold", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(new Blob(["img"], { type: "image/png" }), { status: 200 }),
+    );
+    const onClose = vi.fn();
+    render(<WebMediaPreviewModal sessionId="s1" mediaPath="/tmp/swipe.png" onClose={onClose} />);
+    await screen.findByAltText("swipe.png");
+
+    const dialog = screen.getByRole("dialog");
+    // Short drag (30px, slow) snaps back without closing.
+    const perfSpy = vi.spyOn(performance, "now");
+    perfSpy.mockReturnValue(1000);
+    fireEvent.touchStart(dialog, { touches: [{ clientX: 120, clientY: 100 }] });
+    perfSpy.mockReturnValue(1400);
+    fireEvent.touchMove(dialog, { touches: [{ clientX: 120, clientY: 130 }] });
+    fireEvent.touchEnd(dialog);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Long drag (150px) dismisses.
+    perfSpy.mockReturnValue(2000);
+    fireEvent.touchStart(dialog, { touches: [{ clientX: 120, clientY: 100 }] });
+    perfSpy.mockReturnValue(2200);
+    fireEvent.touchMove(dialog, { touches: [{ clientX: 122, clientY: 250 }] });
+    fireEvent.touchEnd(dialog);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("invokes navigator.share with File when available", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(new Blob(["img"], { type: "image/png" }), { status: 200 }),
+    );
+    const shareSpy = vi.fn().mockResolvedValue(undefined);
+    const canShareSpy = vi.fn().mockReturnValue(true);
+    Object.defineProperty(navigator, "share", { value: shareSpy, configurable: true });
+    Object.defineProperty(navigator, "canShare", { value: canShareSpy, configurable: true });
+
+    render(<WebMediaPreviewModal sessionId="s1" mediaPath="/tmp/share.png" onClose={vi.fn()} />);
+    await screen.findByAltText("share.png");
+
+    fireEvent.click(screen.getByRole("button", { name: "Share share.png" }));
+    await waitFor(() => expect(shareSpy).toHaveBeenCalledTimes(1));
+    expect(shareSpy.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({
+        title: "share.png",
+        files: [expect.any(File)],
+      }),
+    );
+
+    // Clean up custom navigator props so other tests aren't affected.
+    Object.defineProperty(navigator, "share", { value: undefined, configurable: true });
+    Object.defineProperty(navigator, "canShare", { value: undefined, configurable: true });
   });
 });

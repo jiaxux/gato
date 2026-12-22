@@ -105,7 +105,20 @@ pub async fn acp_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<AcpWsQuery>,
+    uri: axum::http::Uri,
 ) -> impl IntoResponse {
+    if let Some((host, remote_id)) = crate::session::parse_remote_session_id(&id) {
+        return super::remote_proxy::proxy_session_ws(
+            ws,
+            &state,
+            host,
+            remote_id,
+            "acp/ws",
+            uri.query(),
+            false,
+        )
+        .await;
+    }
     // Logged at DEBUG so we can prove the route was reached even
     // when the upgrade fails. If this line is missing from debug.log
     // for a session that's stuck on "no live updates", the request
@@ -127,6 +140,7 @@ pub async fn acp_ws(
             debug!(target: "acp.ws", session = %session_for_handler, "agent ws upgrade complete");
             handle(socket, session_for_handler, state, since, forward_frames).await
         })
+        .into_response()
 }
 
 async fn handle(

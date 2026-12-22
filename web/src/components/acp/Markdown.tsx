@@ -14,11 +14,7 @@
 // useStreamReveal hook). The primitive replaces both.
 
 import * as ReactMarkdownMod from "@assistant-ui/react-markdown";
-import type {
-  CodeHeaderProps,
-  MarkdownTextPrimitiveProps,
-  SyntaxHighlighterProps,
-} from "@assistant-ui/react-markdown";
+import type { CodeHeaderProps, MarkdownTextPrimitiveProps, SyntaxHighlighterProps } from "@assistant-ui/react-markdown";
 import type { SmoothOptions } from "@assistant-ui/react";
 
 const { MarkdownTextPrimitive } = ReactMarkdownMod;
@@ -31,9 +27,12 @@ import { ensureThemeLoaded, getHighlighter, langKeyForExt, loadLanguage } from "
 import { makeHighlightCacheKey, readHighlightCache, writeHighlightCache } from "./highlightCache";
 import { useShikiTheme } from "../../hooks/useShikiTheme";
 import { parseFileRef, resolveArtifactUrl, resolveToRepoRelative } from "../../lib/fileRef";
+import { buildSessionMediaUrl, detectMediaKind, isMediaPath } from "../../lib/media";
 import { useAcpFileRef } from "./AcpFileRefContext";
 import { openArtifactInNewTab } from "../../lib/artifacts";
 import { ArtifactImage } from "./artifactMedia";
+import { useMediaViewer } from "../MediaViewerContext";
+import { InlineImageCard } from "../InlineMediaAttachments";
 
 interface Props {
   /** Optional explicit markdown source. When rendered inside assistant-ui's
@@ -121,6 +120,7 @@ export function Markdown({ text, smooth = false, defer = false, breaks = false }
  */
 function TranscriptLink({ href, onClick, children, ...rest }: React.ComponentPropsWithoutRef<"a">) {
   const { onOpenFileRef, fileRefSession } = useAcpFileRef();
+  const media = useMediaViewer();
   const ref = href ? parseFileRef(href) : null;
   const artifactUrl = ref && fileRefSession ? resolveArtifactUrl(ref.path, fileRefSession) : null;
 
@@ -136,6 +136,26 @@ function TranscriptLink({ href, onClick, children, ...rest }: React.ComponentPro
         onClick={(e) => {
           e.preventDefault();
           void openArtifactInNewTab(artifactUrl);
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
+
+  // Local media link (image, PDF, video): open directly in the media preview lightbox
+  // when rendered inside a MediaViewerContext provider.
+  if (ref && isMediaPath(ref.path) && media.sessionId && media.onOpenMedia) {
+    const mediaPath = ref.path;
+    const sessionId = media.sessionId;
+    const onOpenMedia = media.onOpenMedia;
+    return (
+      <a
+        {...rest}
+        href={buildSessionMediaUrl(sessionId, mediaPath)}
+        onClick={(e) => {
+          e.preventDefault();
+          onOpenMedia(mediaPath, sessionId);
         }}
       >
         {children}
@@ -173,16 +193,31 @@ function TranscriptLink({ href, onClick, children, ...rest }: React.ComponentPro
  * Transcript image. An agent may embed a screenshot with markdown image
  * syntax (`![alt](/aoe/artifacts/shot.png)`); map a path under a session
  * artifact root to the authenticated route and render the fetched bytes
- * inline. A local path we cannot serve renders as inert text rather than a
- * broken image icon. Everything else keeps default <img> behavior. See #2587.
+ * inline. Local media images inside a `MediaViewerContext` render inline via
+ * `/api/sessions/:id/media` with lightbox support and inert fallback on error.
+ * A local path we cannot serve renders as inert text rather than a broken image
+ * icon. Everything else keeps default <img> behavior. See #2587.
  */
 function TranscriptImage({ src, alt, ...rest }: React.ComponentPropsWithoutRef<"img">) {
   const { fileRefSession } = useAcpFileRef();
+  const media = useMediaViewer();
   const ref = typeof src === "string" ? parseFileRef(src) : null;
   const artifactUrl = ref && fileRefSession ? resolveArtifactUrl(ref.path, fileRefSession) : null;
 
   if (artifactUrl) {
     return <ArtifactImage url={artifactUrl} alt={typeof alt === "string" ? alt : undefined} />;
+  }
+  if (ref && media.sessionId && detectMediaKind(ref.path) === "image") {
+    return (
+      <InlineImageCard
+        sessionId={media.sessionId}
+        mediaPath={ref.path}
+        alt={typeof alt === "string" ? alt : undefined}
+        onOpen={media.onOpenMedia ? (p) => media.onOpenMedia?.(p, media.sessionId ?? undefined) : undefined}
+        fallback={<span className="acp-inert-path">{alt || src}</span>}
+        className="my-1.5 max-w-[320px]"
+      />
+    );
   }
   if (ref && fileRefSession && !resolveToRepoRelative(ref.path, fileRefSession)) {
     return <span className="acp-inert-path">{alt || src}</span>;

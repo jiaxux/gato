@@ -26,7 +26,84 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-#[derive(Serialize)]
+fn deserialize_bool_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoolFlagVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BoolFlagVisitor {
+        type Value = bool;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a boolean or 0/1 flag")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<bool, E> {
+            Ok(v)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<bool, E> {
+            Ok(v != 0)
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<bool, E> {
+            Ok(v != 0)
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<bool, E>
+        where
+            E: serde::de::Error,
+        {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Ok(true),
+                "" | "0" | "false" | "no" | "off" => Ok(false),
+                other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
+            }
+        }
+    }
+
+    deserializer.deserialize_any(BoolFlagVisitor)
+}
+
+fn deserialize_smart_rename_state<'de, D>(
+    deserializer: D,
+) -> Result<crate::session::smart_rename::SmartRenameState, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use crate::session::smart_rename::SmartRenameState;
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(match raw.as_deref().map(str::trim) {
+        Some("pending") => SmartRenameState::Pending,
+        Some("running") => SmartRenameState::Running,
+        _ => SmartRenameState::Inactive,
+    })
+}
+
+#[cfg(feature = "serve")]
+fn default_acp_worker_state() -> crate::acp::supervisor::AcpWorkerState {
+    crate::acp::supervisor::AcpWorkerState::Absent
+}
+
+#[cfg(feature = "serve")]
+fn deserialize_acp_worker_state<'de, D>(
+    deserializer: D,
+) -> Result<crate::acp::supervisor::AcpWorkerState, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use crate::acp::supervisor::AcpWorkerState;
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(match raw.as_deref().map(str::trim) {
+        Some("resuming") => AcpWorkerState::Resuming,
+        Some("running") => AcpWorkerState::Running,
+        _ => AcpWorkerState::Absent,
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
 pub struct SessionResponse {
     pub id: String,
     pub title: String,
@@ -171,7 +248,7 @@ pub struct SessionResponse {
     /// `running` (a one-shot title call is in flight), or `inactive`. Populated
     /// by `list_sessions`; single-session responses leave it `inactive`. See
     /// `session::smart_rename`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_smart_rename_state")]
     pub smart_rename: crate::session::smart_rename::SmartRenameState,
     /// Whether the session still carries its auto-generated civilization name.
     /// The sidebar gates the manual "Auto-name now" action on this (it only
@@ -213,6 +290,10 @@ pub struct SessionResponse {
     /// sidebar `Resuming…` chip and the per-session banner in the
     /// structured view. See #1088.
     #[cfg(feature = "serve")]
+    #[serde(
+        default = "default_acp_worker_state",
+        deserialize_with = "deserialize_acp_worker_state"
+    )]
     pub acp_worker_state: crate::acp::supervisor::AcpWorkerState,
     /// True when this session's agent can run in structured view: a built-in
     /// with an ACP adapter, or a custom agent whose profile config
@@ -341,9 +422,106 @@ pub struct SessionResponse {
     /// `/swarm` active on disk. Omitted on the wire when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub swarm_active: bool,
+    /// Host key of the federated remote machine serving this session (e.g.
+    /// `"p16"`). Omitted for local and raw SSH-tmux sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_machine_host: Option<String>,
+    /// Display/group label of the federated remote machine (e.g. `"p16"`).
+    /// Omitted for local and raw SSH-tmux sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_machine_label: Option<String>,
+    /// Original session ID on the federated remote daemon (e.g.
+    /// `"fb44b305731d43a2"`). Omitted for local and raw SSH-tmux sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_session_id: Option<String>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+impl Default for SessionResponse {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            project_path: String::new(),
+            artifact_dir: String::new(),
+            group_path: String::new(),
+            tool: String::new(),
+            status: String::new(),
+            dormant: false,
+            yolo_mode: false,
+            created_at: String::new(),
+            last_accessed_at: None,
+            idle_entered_at: None,
+            last_error: None,
+            branch: None,
+            main_repo_path: None,
+            base_branch: None,
+            base_branch_override: None,
+            is_sandboxed: false,
+            ssh_host: None,
+            ssh_remote_tmux: false,
+            scratch: false,
+            favorited: false,
+            color: None,
+            comment: None,
+            workspace_status: None,
+            hibernated: false,
+            urgent: false,
+            pinned_at: None,
+            archived_at: None,
+            snoozed_until: None,
+            trashed_at: None,
+            unread: false,
+            has_managed_worktree: false,
+            has_cleanable_worktree: false,
+            tie_workdir_to_name: false,
+            smart_rename: crate::session::smart_rename::SmartRenameState::Inactive,
+            default_name: false,
+            has_terminal: false,
+            profile: String::new(),
+            cleanup_defaults: CleanupDefaults::default(),
+            remote_owner: None,
+            remote_owner_key: None,
+            notify_on_waiting: None,
+            notify_on_idle: None,
+            notify_on_error: None,
+            #[cfg(feature = "serve")]
+            view: crate::session::View::Terminal,
+            #[cfg(feature = "serve")]
+            acp_worker_state: crate::acp::supervisor::AcpWorkerState::Absent,
+            #[cfg(feature = "serve")]
+            acp_capable: false,
+            #[cfg(feature = "serve")]
+            queued_prompts: Vec::new(),
+            #[cfg(feature = "serve")]
+            acp_session_id: None,
+            #[cfg(feature = "serve")]
+            acp_agent: None,
+            #[cfg(feature = "serve")]
+            acp_can_fork: false,
+            #[cfg(feature = "serve")]
+            keeps_context: false,
+            #[cfg(feature = "serve")]
+            clear_aliases: Vec::new(),
+            claude_fullscreen: false,
+            workspace_repos: Vec::new(),
+            warnings: Vec::new(),
+            plan_summary: None,
+            next_wakeup_at: None,
+            next_wakeup_reason: None,
+            monitor_active: false,
+            monitor_description: None,
+            chat_unread: 0,
+            chat_active: false,
+            swarm_active: false,
+            remote_machine_host: None,
+            remote_machine_label: None,
+            remote_session_id: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
 pub struct PlanSummary {
     /// First non-completed step's title, truncated to ~80 chars so the
     /// sidebar row doesn't overflow.
@@ -354,14 +532,16 @@ pub struct PlanSummary {
     pub total: u32,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
 pub struct WorkspaceRepoSummary {
     pub name: String,
     pub source_path: String,
     pub branch: String,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct CleanupDefaults {
     pub delete_worktree: bool,
     pub delete_branch: bool,
@@ -370,6 +550,17 @@ pub struct CleanupDefaults {
     /// defaults to "Move to Trash" with a permanent-delete disclosure;
     /// when false it goes straight to permanent delete. See #2489.
     pub delete_to_trash: bool,
+}
+
+impl Default for CleanupDefaults {
+    fn default() -> Self {
+        Self {
+            delete_worktree: true,
+            delete_branch: false,
+            delete_sandbox: true,
+            delete_to_trash: true,
+        }
+    }
 }
 
 impl SessionResponse {
@@ -585,6 +776,9 @@ impl SessionResponse {
             chat_active: false,
             swarm_active:
                 crate::session::antigravity_swarm::is_antigravity_swarm_active_for_instance(inst),
+            remote_machine_host: None,
+            remote_machine_label: None,
+            remote_session_id: None,
         }
     }
 }
@@ -893,14 +1087,19 @@ pub async fn get_recent_projects() -> Json<RecentProjectsResponse> {
 /// Query params for `GET /api/sessions`. `state` shares its vocabulary with
 /// the CLI's `aoe list --state` via [`crate::session::SessionScope`] so a
 /// future third caller cannot drift.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct ListSessionsQuery {
     pub state: Option<crate::session::SessionScope>,
+    /// When true (or `local_only=1`), omit federated remote-machine sessions
+    /// so peer daemons never create transitive federation loops.
+    #[serde(default, deserialize_with = "deserialize_bool_flag")]
+    pub local_only: bool,
 }
 
 pub async fn list_sessions(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<ListSessionsQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Json<SessionsEnvelope> {
     // Snapshot the filtered instances and release the RwLock read guard
     // immediately so blocking SQLite/config/disk I/O below never holds the
@@ -1215,7 +1414,7 @@ pub async fn list_sessions(
     })
     .await;
 
-    let (envelope, refreshed_defaults, new_remote_owners) = match blocking_result {
+    let (mut envelope, refreshed_defaults, new_remote_owners) = match blocking_result {
         Ok(res) => res,
         Err(e) => {
             tracing::error!(target: "http.api.sessions", "list_sessions blocking task failed: {e}");
@@ -1237,6 +1436,18 @@ pub async fn list_sessions(
         for (path, resolved) in new_remote_owners {
             cache.entry(path).or_insert(resolved);
         }
+    }
+
+    let skip_remote = query.local_only
+        || headers
+            .get(crate::tui::remote_machines::FEDERATED_REQUEST_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || state.cityhall_mode;
+    if !skip_remote {
+        let mut remote_sessions =
+            crate::server::remote_proxy::merged_remote_session_responses(&state, query.state);
+        envelope.sessions.append(&mut remote_sessions);
     }
 
     Json(envelope)
@@ -9512,7 +9723,11 @@ mod tests {
         LIST_SESSIONS_RESOLVER_MISSES.store(0, Ordering::Relaxed);
         let _envelope = list_sessions(
             axum::extract::State(state.clone()),
-            axum::extract::Query(ListSessionsQuery { state: None }),
+            axum::extract::Query(ListSessionsQuery {
+                state: None,
+                local_only: false,
+            }),
+            axum::http::HeaderMap::new(),
         )
         .await;
         let misses = LIST_SESSIONS_RESOLVER_MISSES.load(Ordering::Relaxed);
@@ -9548,7 +9763,11 @@ mod tests {
 
         let all = list_sessions(
             axum::extract::State(state.clone()),
-            axum::extract::Query(ListSessionsQuery { state: None }),
+            axum::extract::Query(ListSessionsQuery {
+                state: None,
+                local_only: false,
+            }),
+            axum::http::HeaderMap::new(),
         )
         .await;
         assert_eq!(
@@ -9561,7 +9780,9 @@ mod tests {
             axum::extract::State(state.clone()),
             axum::extract::Query(ListSessionsQuery {
                 state: Some(crate::session::SessionScope::Live),
+                local_only: false,
             }),
+            axum::http::HeaderMap::new(),
         )
         .await;
         assert_eq!(ids(&live_only), vec!["scope-live".to_string()]);
@@ -9570,7 +9791,9 @@ mod tests {
             axum::extract::State(state.clone()),
             axum::extract::Query(ListSessionsQuery {
                 state: Some(crate::session::SessionScope::Trashed),
+                local_only: false,
             }),
+            axum::http::HeaderMap::new(),
         )
         .await;
         assert_eq!(ids(&trashed_only), vec!["scope-trashed".to_string()]);
@@ -9579,7 +9802,9 @@ mod tests {
             axum::extract::State(state),
             axum::extract::Query(ListSessionsQuery {
                 state: Some(crate::session::SessionScope::All),
+                local_only: false,
             }),
+            axum::http::HeaderMap::new(),
         )
         .await;
         assert_eq!(ids(&explicit_all).len(), 3);
@@ -13631,6 +13856,9 @@ mod workspace_ordering_tests {
             unread: false,
             ssh_host: None,
             ssh_remote_tmux: false,
+            remote_machine_host: None,
+            remote_machine_label: None,
+            remote_session_id: None,
         }
     }
 

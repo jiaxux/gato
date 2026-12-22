@@ -1,6 +1,7 @@
 import { memo } from "react";
-import { ChevronLeft, FileDiff, MessageSquare, MoreHorizontal, Terminal } from "lucide-react";
+import { ChevronLeft, FileDiff, MessageSquare, MoreHorizontal, Server, Terminal } from "lucide-react";
 import { getAgentDisplayName, getAgentIconUrl } from "../../lib/agentIcons";
+import { getRemoteMachineLabel } from "../../lib/remoteSession";
 import { getStatusDotClass } from "../../lib/session";
 import type { RightPanelView } from "../../lib/rightPanelView";
 import type { SessionResponse } from "../../lib/types";
@@ -78,6 +79,7 @@ export const MobileChannelHeader = memo(function MobileChannelHeader({
   const isWaiting = session.status === "Waiting";
   const isWorking = session.status === "Running" || session.status === "Starting";
   const branchOrRepo = session.branch || repoBasename(session.main_repo_path || session.project_path);
+  const remoteMachineLabel = getRemoteMachineLabel(session);
   const subView = subViewBadge(rightPanelView);
   const isStructured = session.view === "structured";
   const isDiffActive = rightPanelView === "diff";
@@ -147,8 +149,20 @@ export const MobileChannelHeader = memo(function MobileChannelHeader({
         </span>
 
         <span className="min-w-0 flex-1 overflow-hidden">
-          <span className="flex min-w-0 items-center gap-1.5">
-            <span className="truncate text-[15px] font-semibold leading-tight text-text-primary">{session.title}</span>
+          <span className="flex min-w-0 items-center gap-1">
+            <span className="min-w-0 truncate text-[15px] font-semibold leading-tight text-text-primary">
+              {session.title}
+            </span>
+            {remoteMachineLabel && (
+              <span
+                data-testid="mobile-header-remote-badge"
+                title={`Remote machine: ${remoteMachineLabel}`}
+                className="inline-flex max-w-[4.5rem] shrink-0 items-center gap-0.5 rounded-full border border-accent-500/35 bg-accent-500/12 px-1.5 py-px font-mono text-[10px] font-medium leading-tight text-accent-500"
+              >
+                <Server className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                <span className="truncate">{remoteMachineLabel}</span>
+              </span>
+            )}
             {subView && (
               <span className="shrink-0 rounded-md bg-brand-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-brand-400">
                 {subView}

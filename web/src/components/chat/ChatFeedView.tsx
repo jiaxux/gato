@@ -1,9 +1,15 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { TextMessagePartProvider } from "@assistant-ui/react";
 
 import { Markdown } from "../acp/Markdown";
+import { InlineMediaGallery } from "../InlineMediaAttachments";
+import { MediaViewerContext } from "../MediaViewerContext";
 import { ChatComposer, type NextAttentionTarget } from "./ChatComposer";
+
+const WebMediaPreviewModal = lazy(() =>
+  import("../WebMediaPreviewModal").then((m) => ({ default: m.WebMediaPreviewModal })),
+);
 import { useSessionFeed } from "../../hooks/useSessionFeed";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { isMobileViewportRootLocked } from "../../hooks/useMobileViewportLock";
@@ -130,6 +136,12 @@ export function ChatFeedView({
 
   const agentName = getAgentDisplayName(session.tool) ?? session.tool;
   const agentIcon = getAgentIconUrl(session.tool);
+
+  const [previewMediaPath, setPreviewMediaPath] = useState<string | null>(null);
+  const openMedia = useCallback((mediaPath: string) => {
+    setPreviewMediaPath(mediaPath);
+  }, []);
+  const mediaViewerValue = useMemo(() => ({ sessionId: session.id, onOpenMedia: openMedia }), [session.id, openMedia]);
 
   useEffect(() => {
     if (supported === false) onUnsupported();
@@ -440,50 +452,53 @@ export function ChatFeedView({
         </div>
       )}
 
-      <div className="relative z-0 flex-1 min-h-0 min-w-0 overflow-hidden">
-        <div
-          ref={scrollerRef}
-          onScroll={onScroll}
-          onTouchStart={handleFeedTouchStart}
-          onTouchMove={handleFeedTouchMove}
-          onTouchEnd={handleFeedTouchEnd}
-          onTouchCancel={handleFeedTouchEnd}
-          className="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-y-contain [-webkit-overflow-scrolling:touch]"
-          data-testid="chat-feed-scroller"
-        >
-          <div ref={contentRef} className="flex min-h-full max-w-full flex-col justify-end pt-3 pb-2">
-            {supported === null && <FeedSkeleton />}
-            {feed && feed.start === 0 && <ChannelIntro icon={agentIcon} name={agentName} title={session.title} />}
-            {loadingOlder && <div className="py-3 text-center text-xs text-text-dim">Loading earlier messages…</div>}
-            {rows.map((row) => (
-              <Row key={row.key} row={row} agentName={agentName} agentIcon={agentIcon} />
-            ))}
-            {feed && rows.length === 0 && pending.length === 0 && (
-              <p className="px-4 pb-6 text-center text-sm text-text-dim">No messages yet. Say hello.</p>
-            )}
-            {pending.map((message, index) => (
-              <PendingRow
-                key={message.id}
-                message={message}
-                head={index === 0 && lastSender(rows) !== "user"}
-                onRetry={retry}
-              />
-            ))}
-            {working && <TypingRow name={agentName} />}
-          </div>
-        </div>
-        {!following && (
-          <button
-            type="button"
-            onClick={() => scrollToEnd(true)}
-            aria-label="Jump to latest"
-            data-testid="chat-feed-jump"
-            className="absolute bottom-3 right-3 grid place-items-center size-10 rounded-full border border-surface-700 bg-surface-800/95 text-text-primary shadow-lg active:scale-95 cursor-pointer touch-manipulation"
+      <MediaViewerContext.Provider value={mediaViewerValue}>
+        <div className="relative z-0 flex-1 min-h-0 min-w-0 overflow-hidden">
+          <div
+            ref={scrollerRef}
+            onScroll={onScroll}
+            onTouchStart={handleFeedTouchStart}
+            onTouchMove={handleFeedTouchMove}
+            onTouchEnd={handleFeedTouchEnd}
+            onTouchCancel={handleFeedTouchEnd}
+            className="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-y-contain [-webkit-overflow-scrolling:touch]"
+            data-testid="chat-feed-scroller"
           >
-            <ArrowDownIcon />
-          </button>
-        )}
-      </div>
+            <div ref={contentRef} className="flex min-h-full max-w-full flex-col justify-end pt-3 pb-2">
+              {supported === null && <FeedSkeleton />}
+              {feed && feed.start === 0 && <ChannelIntro icon={agentIcon} name={agentName} title={session.title} />}
+              {loadingOlder && <div className="py-3 text-center text-xs text-text-dim">Loading earlier messages…</div>}
+              {rows.map((row) => (
+                <Row key={row.key} row={row} sessionId={session.id} agentName={agentName} agentIcon={agentIcon} />
+              ))}
+              {feed && rows.length === 0 && pending.length === 0 && (
+                <p className="px-4 pb-6 text-center text-sm text-text-dim">No messages yet. Say hello.</p>
+              )}
+              {pending.map((message, index) => (
+                <PendingRow
+                  key={message.id}
+                  sessionId={session.id}
+                  message={message}
+                  head={index === 0 && lastSender(rows) !== "user"}
+                  onRetry={retry}
+                />
+              ))}
+              {working && <TypingRow name={agentName} />}
+            </div>
+          </div>
+          {!following && (
+            <button
+              type="button"
+              onClick={() => scrollToEnd(true)}
+              aria-label="Jump to latest"
+              data-testid="chat-feed-jump"
+              className="absolute bottom-3 right-3 grid place-items-center size-10 rounded-full border border-surface-700 bg-surface-800/95 text-text-primary shadow-lg active:scale-95 cursor-pointer touch-manipulation"
+            >
+              <ArrowDownIcon />
+            </button>
+          )}
+        </div>
+      </MediaViewerContext.Provider>
 
       {hasPendingPermission && pendingTool && feed?.permission && (
         <PermissionBar
@@ -539,6 +554,15 @@ export function ChatFeedView({
         nextAttentionSession={nextAttentionSession}
         onJumpToAttention={onJumpToAttention}
       />
+      {previewMediaPath && (
+        <Suspense fallback={null}>
+          <WebMediaPreviewModal
+            sessionId={session.id}
+            mediaPath={previewMediaPath}
+            onClose={() => setPreviewMediaPath(null)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -603,10 +627,12 @@ const GUTTER = "w-8 shrink-0";
 
 const Row = memo(function Row({
   row,
+  sessionId,
   agentName,
   agentIcon,
 }: {
   row: FeedRow;
+  sessionId: string;
   agentName: string;
   agentIcon: string | null;
 }) {
@@ -641,12 +667,16 @@ const Row = memo(function Row({
           testId={`chat-feed-${row.role}`}
         >
           {isUser ? (
-            <div className="mt-0.5 inline-block max-w-full rounded-2xl rounded-tl-md border border-brand-500/20 bg-brand-600/12 px-3 py-1.5">
-              <MessageText text={row.text} breaks />
+            <div className="min-w-0 max-w-full">
+              <div className="mt-0.5 inline-block max-w-full rounded-2xl rounded-tl-md border border-brand-500/20 bg-brand-600/12 px-3 py-1.5">
+                <MessageText text={row.text} breaks />
+              </div>
+              <InlineMediaGallery sessionId={sessionId} text={row.text} />
             </div>
           ) : (
             <div className="min-w-0 max-w-full">
               <MessageText text={row.text} breaks={false} />
+              <InlineMediaGallery sessionId={sessionId} text={row.text} />
               <div className="mt-1 flex items-center">
                 <CopyMessageButton text={row.text} />
               </div>
@@ -795,10 +825,12 @@ function Activity({ tools }: { tools: FeedTool[] }) {
 }
 
 function PendingRow({
+  sessionId,
   message,
   head,
   onRetry,
 }: {
+  sessionId: string;
   message: PendingMessage;
   head: boolean;
   onRetry: (message: PendingMessage) => void;
@@ -812,6 +844,7 @@ function PendingRow({
       >
         {message.text}
       </div>
+      <InlineMediaGallery sessionId={sessionId} text={message.text} />
       {message.error && (
         <div className="mt-1 flex items-center gap-2 text-xs text-status-error">
           <span className="min-w-0 truncate">Not sent: {message.error}</span>

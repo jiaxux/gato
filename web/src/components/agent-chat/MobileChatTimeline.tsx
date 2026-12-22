@@ -1,5 +1,7 @@
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -30,7 +32,23 @@ import { useIosEdgeSwipeGuard } from "../../hooks/useIosEdgeSwipeGuard";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { getAgentIconUrl } from "../../lib/agentIcons";
 import { writeClipboard } from "../../lib/clipboard";
+import { extractSingleMediaPath } from "../../lib/media";
 import { statusDotClass } from "../../lib/statusDotClass";
+import { InlineMediaGallery } from "../InlineMediaAttachments";
+
+const WebMediaPreviewModal = lazy(() =>
+  import("../WebMediaPreviewModal").then((m) => ({ default: m.WebMediaPreviewModal })),
+);
+
+function resolveMessageMediaSessionId(
+  msg: Pick<ChatMessage, "from_id" | "to_id">,
+  selectedDmPeer: EnrichedPeer | null,
+): string | null {
+  if (msg.from_id && msg.from_id !== "human") return msg.from_id;
+  if (msg.to_id && msg.to_id !== "human") return msg.to_id;
+  if (selectedDmPeer?.id && selectedDmPeer.id !== "human") return selectedDmPeer.id;
+  return null;
+}
 import {
   buildGroupedTimelineEntries,
   formatCompactTime,
@@ -57,19 +75,39 @@ export interface ChatMessageBodyProps {
   body: string;
   onJumpToMessage: (seq: number) => void;
   onMentionClick?: (mention: string) => void;
+  onOpenMedia?: (mediaPath: string) => void;
 }
 
 export const ChatMessageBody = memo(function ChatMessageBody({
   body,
   onJumpToMessage,
   onMentionClick,
+  onOpenMedia,
 }: ChatMessageBodyProps): ReactElement {
   const tokens = useMemo(() => tokenizeMessageBody(body), [body]);
   const nodes: ReactNode[] = tokens.map((tok, index) => {
     switch (tok.kind) {
       case "text":
         return tok.value;
-      case "code":
+      case "code": {
+        const mediaPath = onOpenMedia ? extractSingleMediaPath(tok.value) : null;
+        if (mediaPath && onOpenMedia) {
+          return (
+            <button
+              key={index}
+              type="button"
+              data-chat-token="code"
+              data-media-path={mediaPath}
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpenMedia(mediaPath);
+              }}
+              className="inline-flex items-baseline rounded border border-sky-500/35 bg-sky-500/12 px-1 py-0.5 font-mono text-[0.86em] text-sky-400 underline decoration-sky-400/45 underline-offset-2 active:bg-sky-500/20 cursor-pointer touch-manipulation"
+            >
+              {tok.value}
+            </button>
+          );
+        }
         return (
           <code
             key={index}
@@ -79,6 +117,7 @@ export const ChatMessageBody = memo(function ChatMessageBody({
             {tok.value}
           </code>
         );
+      }
       case "command":
         return (
           <span
@@ -89,7 +128,25 @@ export const ChatMessageBody = memo(function ChatMessageBody({
             {tok.value}
           </span>
         );
-      case "path":
+      case "path": {
+        const mediaPath = onOpenMedia ? extractSingleMediaPath(tok.value) : null;
+        if (mediaPath && onOpenMedia) {
+          return (
+            <button
+              key={index}
+              type="button"
+              data-chat-token="path"
+              data-media-path={mediaPath}
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpenMedia(mediaPath);
+              }}
+              className="inline font-mono text-[0.88em] text-sky-400 underline decoration-sky-400/55 underline-offset-2 active:text-sky-300 cursor-pointer touch-manipulation"
+            >
+              {tok.value}
+            </button>
+          );
+        }
         return (
           <span
             key={index}
@@ -99,6 +156,7 @@ export const ChatMessageBody = memo(function ChatMessageBody({
             {tok.value}
           </span>
         );
+      }
       case "mention":
         return onMentionClick ? (
           <button
@@ -162,6 +220,8 @@ interface MobileMessageRowProps {
   actionsOpen: boolean;
   canJumpToSender: boolean;
   readOnly: boolean;
+  mediaSessionId: string | null;
+  onOpenMedia: (sessionId: string, mediaPath: string) => void;
   onRegisterRef: (seq: number, node: HTMLElement | null) => void;
   onToggleActions: (seq: number) => void;
   onJumpToMessage: (seq: number) => void;
@@ -185,6 +245,8 @@ const MobileMessageRow = memo(function MobileMessageRow({
   actionsOpen,
   canJumpToSender,
   readOnly,
+  mediaSessionId,
+  onOpenMedia,
   onRegisterRef,
   onToggleActions,
   onJumpToMessage,
@@ -238,6 +300,14 @@ const MobileMessageRow = memo(function MobileMessageRow({
       }
     });
   }, [msg.body]);
+
+  const handleOpenRowMedia = useCallback(
+    (mediaPath: string) => {
+      if (!mediaSessionId) return;
+      onOpenMedia(mediaSessionId, mediaPath);
+    },
+    [mediaSessionId, onOpenMedia],
+  );
 
   const recipientLabel = useMemo(() => {
     if (msg.kind === "broadcast") {
@@ -390,8 +460,22 @@ const MobileMessageRow = memo(function MobileMessageRow({
 
         {/* Body with long-message fold */}
         <div className={isLongMessage && !expandedLong ? "relative max-h-[260px] overflow-hidden" : undefined}>
-          <ChatMessageBody body={msg.body} onJumpToMessage={onJumpToMessage} onMentionClick={onMentionClick} />
+          <ChatMessageBody
+            body={msg.body}
+            onJumpToMessage={onJumpToMessage}
+            onMentionClick={onMentionClick}
+            onOpenMedia={mediaSessionId ? handleOpenRowMedia : undefined}
+          />
         </div>
+
+        {mediaSessionId && (
+          <InlineMediaGallery
+            sessionId={mediaSessionId}
+            text={msg.body}
+            excludeMarkdownImages={false}
+            onOpenMedia={handleOpenRowMedia}
+          />
+        )}
 
         {isLongMessage && (
           <button
@@ -590,7 +674,12 @@ export function MobileChatTimeline({
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const [actionsSeq, setActionsSeq] = useState<number | null>(null);
+  const [previewMedia, setPreviewMedia] = useState<{ sessionId: string; mediaPath: string } | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const handleOpenMedia = useCallback((sessionId: string, mediaPath: string) => {
+    setPreviewMedia({ sessionId, mediaPath });
+  }, []);
   useIosEdgeSwipeGuard();
   const { keyboardOpen, viewportHeight } = useMobileKeyboard();
 
@@ -1012,6 +1101,7 @@ export function MobileChatTimeline({
 
               const senderPeer = peersById.get(msg.from_id);
               const canJumpToSender = !isHumanMessage(msg) && liveSessionIds.has(msg.from_id);
+              const mediaSessionId = resolveMessageMediaSessionId(msg, selectedDmPeer);
 
               return (
                 <MobileMessageRow
@@ -1027,6 +1117,8 @@ export function MobileChatTimeline({
                   actionsOpen={actionsSeq === msg.seq}
                   canJumpToSender={canJumpToSender}
                   readOnly={readOnly}
+                  mediaSessionId={mediaSessionId}
+                  onOpenMedia={handleOpenMedia}
                   onRegisterRef={handleRegisterRef}
                   onToggleActions={handleToggleActions}
                   onJumpToMessage={handleJumpToMessage}
@@ -1058,6 +1150,16 @@ export function MobileChatTimeline({
           </button>
         )}
       </div>
+
+      {previewMedia && (
+        <Suspense fallback={null}>
+          <WebMediaPreviewModal
+            sessionId={previewMedia.sessionId}
+            mediaPath={previewMedia.mediaPath}
+            onClose={() => setPreviewMedia(null)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -367,6 +367,131 @@ describe("Track 2: One-handed bottom-anchored sheets, drawer, hub & settings", (
       ).toEqual(["sess-stop-new", "sess-stop-old", "sess-pinned", "sess-a", "sess-b"]);
     });
 
+    it("renders deterministic per-machine remote sections, scopes workspaceOrdering per machine, filters by host, and never reshuffles on activity", () => {
+      const baseSessions = [
+        makeSession({
+          id: "local-a",
+          title: "Local alpha",
+          project_path: "/home/dev/repo",
+          main_repo_path: "/home/dev/repo",
+          branch: "main",
+          status: "Idle",
+          created_at: "2026-04-01T10:00:00Z",
+          last_accessed_at: "2026-04-01T10:00:00Z",
+        }),
+        makeSession({
+          id: "remote::p16::old",
+          title: "P16 older",
+          project_path: "/home/dev/repo",
+          main_repo_path: "/home/dev/repo",
+          branch: "main",
+          status: "Idle",
+          created_at: "2026-04-01T09:00:00Z",
+          last_accessed_at: "2026-04-01T09:00:00Z",
+          remote_machine_host: "p16",
+          remote_machine_label: "p16",
+          remote_session_id: "old",
+        }),
+        makeSession({
+          id: "remote::p16::new",
+          title: "P16 newer",
+          project_path: "/home/dev/other",
+          main_repo_path: "/home/dev/other",
+          branch: "feat/gpu",
+          status: "Running",
+          created_at: "2026-04-01T12:00:00Z",
+          last_accessed_at: "2026-04-01T12:00:00Z",
+          remote_machine_host: "p16",
+          remote_machine_label: "p16",
+          remote_session_id: "new",
+        }),
+        makeSession({
+          id: "remote::alpha-box::s1",
+          title: "Alpha box task",
+          project_path: "/home/dev/repo",
+          main_repo_path: "/home/dev/repo",
+          branch: "main",
+          status: "Idle",
+          created_at: "2026-04-01T08:00:00Z",
+          remote_machine_host: "alpha-box",
+          remote_machine_label: "alpha-box",
+          remote_session_id: "s1",
+        }),
+      ];
+
+      const rowOrder = () =>
+        screen.getAllByTestId("mobile-drawer-session-row").map((el) => el.getAttribute("data-session-id"));
+
+      const { rerender } = render(
+        <MobileSwipeDrawer
+          open
+          onOpenChange={vi.fn()}
+          swipeEnabled
+          sessions={baseSessions}
+          // Local workspaceOrdering for /home/dev/repo::main must NOT pull remote::p16::old ahead of remote::p16::new.
+          workspaceOrdering={["/home/dev/repo::main"]}
+          activeSessionId="local-a"
+          activeTab="home"
+          hubUnreadCount={0}
+          activityBadgeCount={0}
+          onSelectSession={vi.fn()}
+          onSelectTab={vi.fn()}
+          onNewSession={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenSearch={vi.fn()}
+        />,
+      );
+
+      // Remote machine sections are rendered separately in deterministic alphabetical order: alpha-box, then p16.
+      const remoteSections = screen.getAllByTestId("mobile-drawer-remote-section");
+      expect(remoteSections.map((el) => el.getAttribute("data-remote-machine"))).toEqual(["alpha-box", "p16"]);
+
+      // Local first, then alpha-box, then p16 (newest-created ahead of older-created even though older shares local path).
+      expect(rowOrder()).toEqual(["local-a", "remote::alpha-box::s1", "remote::p16::new", "remote::p16::old"]);
+
+      // Compact machine pill renders on remote drawer rows and not on local row.
+      const badges = screen.getAllByTestId("mobile-drawer-remote-badge");
+      expect(badges.map((b) => b.textContent)).toEqual(["alpha-box", "p16", "p16"]);
+
+      // Mutating remote::p16::old to Waiting + unread + chat_unread + freshest last_accessed_at MUST NOT reshuffle sections or rows.
+      const mutated = [
+        baseSessions[0]!,
+        {
+          ...baseSessions[1]!,
+          status: "Waiting" as const,
+          unread: true,
+          chat_unread: 5,
+          urgent: true,
+          last_accessed_at: "2026-04-01T18:00:00Z",
+        },
+        { ...baseSessions[2]!, status: "Idle" as const, last_accessed_at: "2026-04-01T12:00:00Z" },
+        baseSessions[3]!,
+      ];
+      rerender(
+        <MobileSwipeDrawer
+          open
+          onOpenChange={vi.fn()}
+          swipeEnabled
+          sessions={mutated}
+          workspaceOrdering={["/home/dev/repo::main"]}
+          activeSessionId="remote::p16::old"
+          activeTab="home"
+          hubUnreadCount={0}
+          activityBadgeCount={0}
+          onSelectSession={vi.fn()}
+          onSelectTab={vi.fn()}
+          onNewSession={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenSearch={vi.fn()}
+        />,
+      );
+      expect(rowOrder()).toEqual(["local-a", "remote::alpha-box::s1", "remote::p16::new", "remote::p16::old"]);
+
+      // Filtering by remote machine host/label narrows cleanly to p16 rows.
+      fireEvent.change(screen.getByTestId("mobile-drawer-filter"), { target: { value: "p16" } });
+      expect(rowOrder()).toEqual(["remote::p16::new", "remote::p16::old"]);
+    });
+
     it("suppresses iOS left-edge navigation on non-interactive touchstart while keeping interactive controls and body right-swipe working", () => {
       const origWidth = window.innerWidth;
       Object.defineProperty(window, "innerWidth", { value: 390, configurable: true, writable: true });

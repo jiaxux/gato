@@ -49,6 +49,10 @@ interface MockSession {
   urgent?: boolean;
   pinned_at?: string | null;
   chat_unread?: number;
+  ssh_host?: string | null;
+  remote_machine_host?: string;
+  remote_machine_label?: string;
+  remote_session_id?: string;
 }
 
 interface MockChatMessage {
@@ -1923,5 +1927,497 @@ test.describe("One-handed iPhone thumb-zone UX (390x844 + 390x450)", () => {
     });
     await expect(page.getByTestId("mobile-agent-hub")).toBeVisible();
     await expect(page.getByTestId("mobile-bottom-nav")).toBeVisible();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Remote-machine federation (`p16`) + Natural Inline Media (Images, PDF, Video)
+// ---------------------------------------------------------------------------
+
+// Real 320x180 faststart H.264 MP4 clip (1s dark slate frame) so Chrome decodes <video> metadata & duration cleanly.
+const VALID_MP4_BYTES = Buffer.from(
+  "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAANgbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAop0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAUAAAAC0AAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPoAAAQAAABAAAAAAICbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAoAAAAKABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABrW1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAW1zdGJsAAAAqXN0c2QAAAAAAAAAAQAAAJlhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAUAAtABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAM2F2Y0MBZAAM/+EAGmdkAAys2UFBn58BEAAAAwAQAAADAKDxQplgAQAGaOvjyyLAAAAAEHBhc3AAAAABAAAAAQAAABhzdHRzAAAAAAAAAAEAAAAFAAAIAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAOGN0dHMAAAAAAAAABQAAAAEAABAAAAAAAQAAKAAAAAABAAAQAAAAAAEAAAAAAAAAAQAACAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAUAAAABAAAAKHN0c3oAAAAAAAAAAAAAAAUAAAL0AAAAEAAAAA4AAAAOAAAADgAAABRzdGNvAAAAAAAAAAEAAAOQAAAAYnVkdGEAAABabWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAtaWxzdAAAACWpdG9vAAAAHWRhdGEAAAABAAAAAExhdmY1OC4yOS4xMDAAAAAIZnJlZQAAAzZtZGF0AAACrQYF//+p3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE1NSByMjkxNyAwYTg0ZDk4IC0gSC4yNjQvTVBFRy00IEFWQyBjb3JlYyAtIENvcHlsZWZ0IDIwMDMtMjAxOCAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTYgbG9va2FoZWFkX3RocmVhZHM9MSBzbGljZWRfdGhyZWFkcz0wIG5yPTAgZGVjaW1hdGU9MSBpbnRlcmxhY2VkPTAgYmx1cmF5X2NvbXBhdD0wIGNvbnN0cmFpbmVkX2ludHJhPTAgYmZyYW1lcz0zIGJfcHlyYW1pZD0yIGJfYWRhcHQ9MSBiX2JpYXM9MCBkaXJlY3Q9MSB3ZWlnaHRiPTEgb3Blbl9nb3A9MCB3ZWlnaHRwPTIga2V5aW50PTI1MCBrZXlpbnRfbWluPTUgc2NlbmVjdXQ9NDAgaW50cmFfcmVmcmVzaD0wIHJjX2xvb2thaGVhZD00MCByYz1jcmYgbWJ0cmVlPTEgY3JmPTIzLjAgcWNvbXA9MC42MCBxcG1pbj0wIHFwbWF4PTY5IHFwc3RlcD00IGlwX3JhdGlvPTEuNDAgYXE9MToxLjAwAIAAAAA/ZYiEABL//ujJ/MstTSZ00biPOpaccwj0dMOr1HKPkNoxF5REMAAYCKKEjw2yIi9U7A5AAACJg/44tlMlm8aXAAAADEGaJGxD//6plgACBgAAAApBnkJ4gh8AAFTBAAAACgGeYXRD/wAAu4AAAAAKAZ5jakP/AAC7gQ==",
+  "base64",
+);
+
+const VALID_PNG_BYTES = fs.readFileSync(new URL("../public/icon-512.png", import.meta.url));
+
+const VALID_PDF_BYTES = Buffer.from(
+  "%PDF-1.4\n1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] >>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n",
+  "utf8",
+);
+
+const REMOTE_P16_WAITING_ID = "remote::p16::fb44b305731d43a2";
+const REMOTE_P16_IDLE_UNREAD_ID = "remote::p16::cc88dd2211009988";
+const REMOTE_P16_IDLE_ID = "remote::p16::aa99cc1122334455";
+
+interface RemoteMediaMockState {
+  sessions: MockSession[];
+  pasteImageCalls: Array<{ sessionId: string; contentType: string }>;
+  pdfRangeRequests: string[];
+}
+
+async function setupRemoteAndMediaMocks(page: Page): Promise<RemoteMediaMockState> {
+  const base = await setupMobileShellMocks(page);
+  const now = Date.now();
+  const isoAgo = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+
+  const remoteSessions: MockSession[] = [
+    {
+      id: REMOTE_P16_WAITING_ID,
+      title: "Email digest & charts",
+      project_path: "/home/jixing/Code/email",
+      main_repo_path: "/home/jixing/Code/email",
+      group_path: "p16",
+      tool: "claude",
+      status: "Waiting",
+      yolo_mode: false,
+      created_at: isoAgo(120),
+      last_accessed_at: isoAgo(1),
+      last_error: null,
+      branch: "feat/inline-media",
+      is_sandboxed: false,
+      has_terminal: true,
+      profile: "remote:p16",
+      workspace_repos: [],
+      unread: true,
+      remote_machine_host: "p16",
+      remote_machine_label: "p16",
+      remote_session_id: "fb44b305731d43a2",
+    },
+    {
+      id: REMOTE_P16_IDLE_UNREAD_ID,
+      title: "Nightly eval report",
+      project_path: "/home/jixing/Code/evals",
+      main_repo_path: "/home/jixing/Code/evals",
+      group_path: "p16",
+      tool: "claude",
+      status: "Idle",
+      yolo_mode: false,
+      created_at: isoAgo(80),
+      last_accessed_at: isoAgo(6),
+      idle_entered_at: isoAgo(6),
+      last_error: null,
+      branch: "eval/v4",
+      is_sandboxed: false,
+      has_terminal: true,
+      profile: "remote:p16",
+      workspace_repos: [],
+      unread: true,
+      remote_machine_host: "p16",
+      remote_machine_label: "p16",
+      remote_session_id: "cc88dd2211009988",
+    },
+    {
+      id: REMOTE_P16_IDLE_ID,
+      title: "GPU training monitor",
+      // Same repo path as workstation local sessions to verify per-machine separation.
+      project_path: "/home/jixing/Code/agents-of-empire",
+      main_repo_path: "/home/jixing/Code/agents-of-empire",
+      group_path: "p16/gpu",
+      tool: "codex",
+      status: "Idle",
+      yolo_mode: false,
+      created_at: isoAgo(45),
+      last_accessed_at: isoAgo(12),
+      idle_entered_at: isoAgo(12),
+      last_error: null,
+      branch: "exp/cuda-v2",
+      is_sandboxed: false,
+      has_terminal: true,
+      profile: "remote:p16",
+      workspace_repos: [],
+      remote_machine_host: "p16",
+      remote_machine_label: "p16",
+      remote_session_id: "aa99cc1122334455",
+    },
+  ];
+
+  const allSessions: MockSession[] = [...base.sessions.slice(0, 4), ...remoteSessions, ...base.sessions.slice(4)];
+  const mockState: RemoteMediaMockState = {
+    sessions: allSessions,
+    pasteImageCalls: [],
+    pdfRangeRequests: [],
+  };
+
+  const mediaFeedItems = [
+    {
+      kind: "message",
+      role: "user",
+      text: "Share the updated p16 screenshot, architecture PDF, and demo recording.",
+      ts: now - 180_000,
+    },
+    {
+      kind: "message",
+      role: "agent",
+      text: "Artifacts ready on `p16`: `screenshots/ui-preview.png`, `reports/q4-architecture.pdf`, `recordings/demo.mp4` (and missing `missing/ghost-404.png` hides cleanly).",
+      ts: now - 60_000,
+    },
+  ];
+
+  const mediaFiles = [
+    "screenshots/ui-preview.png",
+    "reports/q4-architecture.pdf",
+    "recordings/demo.mp4",
+    "src/main.rs",
+  ];
+
+  await page.route("**/api/sessions", (r) => {
+    if (r.request().method() === "POST") return r.fulfill({ status: 400 });
+    return r.fulfill({ json: { sessions: mockState.sessions, workspace_ordering: [] } });
+  });
+
+  await page.route("**/api/sessions/*/feed*", (r) =>
+    r.fulfill({
+      json: {
+        supported: true,
+        conversation: "conv-remote-media",
+        total: mediaFeedItems.length,
+        start: 0,
+        items: mediaFeedItems,
+        permission: { allow_always: true },
+      },
+    }),
+  );
+
+  await page.route("**/api/sessions/*/acp/files*", (r) => r.fulfill({ json: { files: mediaFiles } }));
+
+  await page.route("**/api/sessions/*/paste-image*", (r) => {
+    const match = r
+      .request()
+      .url()
+      .match(/\/api\/sessions\/([^/?]+)\/paste-image/);
+    const sessionId = match ? decodeURIComponent(match[1]) : "";
+    mockState.pasteImageCalls.push({
+      sessionId,
+      contentType: r.request().headers()["content-type"] ?? "",
+    });
+    return r.fulfill({ json: { path: "/tmp/p16-upload-01.png" } });
+  });
+
+  await page.route("**/api/sessions/*/media*", (r) => {
+    const url = new URL(r.request().url());
+    const mediaPath = url.searchParams.get("path") ?? "";
+    if (mediaPath === "screenshots/ui-preview.png") {
+      return r.fulfill({
+        status: 200,
+        headers: {
+          "Content-Type": "image/png",
+          "Cache-Control": "private, max-age=60",
+        },
+        body: VALID_PNG_BYTES,
+      });
+    }
+    if (mediaPath === "recordings/demo.mp4") {
+      return r.fulfill({
+        status: 200,
+        headers: {
+          "Content-Type": "video/mp4",
+          "Accept-Ranges": "bytes",
+          "Content-Length": String(VALID_MP4_BYTES.length),
+        },
+        body: VALID_MP4_BYTES,
+      });
+    }
+    if (mediaPath === "reports/q4-architecture.pdf") {
+      const range = r.request().headers()["range"];
+      if (range) {
+        mockState.pdfRangeRequests.push(range);
+        return r.fulfill({
+          status: 206,
+          headers: {
+            "Content-Type": "application/pdf",
+            "Accept-Ranges": "bytes",
+            "Content-Range": "bytes 0-0/245760",
+            "Content-Length": "1",
+          },
+          body: VALID_PDF_BYTES.subarray(0, 1),
+        });
+      }
+      return r.fulfill({
+        status: 200,
+        headers: {
+          "Content-Type": "application/pdf",
+          "Accept-Ranges": "bytes",
+          "Content-Length": String(VALID_PDF_BYTES.length),
+        },
+        body: VALID_PDF_BYTES,
+      });
+    }
+    return r.fulfill({ status: 404, body: "Not found" });
+  });
+
+  return mockState;
+}
+
+test.describe("Remote-machine federation (p16) & Natural Inline Media (390x844 iPhone 13)", () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+    colorScheme: "dark",
+  });
+
+  test("Remote p16 collapsible section, Swipe Drawer fixed order, Header <= 390px, and Photo upload enabled", async ({
+    page,
+  }) => {
+    const mockState = await setupRemoteAndMediaMocks(page);
+    await page.goto("/");
+
+    await expect(page.getByTestId("mobile-home-view")).toBeVisible();
+
+    // 1. Remote `p16` badge in Active now + collapsible `p16` remote machine section on Home.
+    const activeRemoteRow = page.locator(
+      `[data-testid="mobile-session-row"][data-session-id="${REMOTE_P16_WAITING_ID}"]`,
+    );
+    await expect(activeRemoteRow).toBeVisible();
+    await expect(activeRemoteRow.getByTestId("mobile-session-remote-badge")).toContainText("p16");
+
+    const remoteSection = page.locator('[data-testid="mobile-home-remote-machine-section"][data-remote-machine="p16"]');
+    await remoteSection.scrollIntoViewIfNeeded();
+    await expect(remoteSection).toBeVisible();
+    await expect(remoteSection.getByTestId("mobile-home-remote-machine-attention")).toHaveText("1");
+    await expect(remoteSection.getByTestId("mobile-session-remote-badge")).toHaveCount(2);
+    await expect(remoteSection.getByTestId("mobile-session-remote-badge").first()).toContainText("p16");
+    await expect(remoteSection.getByText("Nightly eval report")).toBeVisible();
+    await expect(remoteSection.getByText("GPU training monitor")).toBeVisible();
+    await assertNoHorizontalOverflow(page, "Mobile Home with Remote p16 Section");
+    await maybeScreenshot(page, "phone-remote-home.png");
+
+    // Collapsing & re-expanding remote machine section.
+    const toggle = remoteSection.getByTestId("mobile-home-remote-machine-toggle");
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(remoteSection.getByText("Nightly eval report")).toHaveCount(0);
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect(remoteSection.getByText("Nightly eval report")).toBeVisible();
+
+    // 2. Swipe Drawer: fixed-order `p16` section (newest created_at first, independent of Waiting status).
+    await dispatchTouchDrag(page, {
+      from: { x: 10, y: 380 },
+      to: { x: 240, y: 384 },
+      steps: 10,
+    });
+    const drawer = page.getByTestId("mobile-swipe-drawer");
+    await expect(drawer).toBeVisible();
+    const drawerRemoteSection = drawer.locator(
+      '[data-testid="mobile-drawer-remote-section"][data-remote-machine="p16"]',
+    );
+    await expect(drawerRemoteSection).toBeVisible();
+    const drawerRemoteRows = drawerRemoteSection.getByTestId("mobile-drawer-session-row");
+    await expect(drawerRemoteRows).toHaveCount(3);
+    // Fixed deterministic order: GPU training monitor (45m ago) -> Nightly eval (80m ago) -> Email digest (120m ago).
+    await expect(drawerRemoteRows.nth(0)).toHaveAttribute("data-session-id", REMOTE_P16_IDLE_ID);
+    await expect(drawerRemoteRows.nth(1)).toHaveAttribute("data-session-id", REMOTE_P16_IDLE_UNREAD_ID);
+    await expect(drawerRemoteRows.nth(2)).toHaveAttribute("data-session-id", REMOTE_P16_WAITING_ID);
+    await expect(drawerRemoteSection.getByTestId("mobile-drawer-remote-badge").first()).toContainText("p16");
+
+    // Tap federated remote session row -> enters federated channel.
+    await drawerRemoteRows.nth(2).click();
+    await expect(page.getByTestId("mobile-channel-header")).toBeVisible();
+
+    // 3. MobileChannelHeader stays <= 390px with `p16` badge + Diff / Terminal / More unclipped.
+    const headerBadge = page.getByTestId("mobile-header-remote-badge");
+    await expect(headerBadge).toBeVisible();
+    await expect(headerBadge).toContainText("p16");
+
+    const headerBounds = await page.evaluate(() => {
+      const ids = [
+        "mobile-channel-header",
+        "mobile-header-remote-badge",
+        "mobile-header-diff",
+        "mobile-header-mode-toggle",
+        "mobile-header-actions",
+      ];
+      return Object.fromEntries(
+        ids.map((id) => {
+          const el = document.querySelector(`[data-testid="${id}"]`);
+          if (!el) return [id, null];
+          const r = el.getBoundingClientRect();
+          return [id, { left: r.left, right: r.right, width: r.width, height: r.height }];
+        }),
+      );
+    });
+    expect(headerBounds["mobile-channel-header"]!.right).toBeLessThanOrEqual(390);
+    expect(headerBounds["mobile-header-diff"]!.width).toBeGreaterThanOrEqual(38);
+    expect(headerBounds["mobile-header-diff"]!.right).toBeLessThanOrEqual(390);
+    expect(headerBounds["mobile-header-mode-toggle"]!.width).toBeGreaterThanOrEqual(38);
+    expect(headerBounds["mobile-header-mode-toggle"]!.right).toBeLessThanOrEqual(390);
+    expect(headerBounds["mobile-header-actions"]!.width).toBeGreaterThanOrEqual(38);
+    expect(headerBounds["mobile-header-actions"]!.right).toBeLessThanOrEqual(390);
+
+    // 4. `+` Photo upload enabled on federated `remote::p16::...` session.
+    await page.getByTestId("chat-composer-plus").click();
+    const tray = page.getByTestId("chat-composer-action-tray");
+    await expect(tray).toBeVisible();
+    await expect(tray.getByTestId("chat-composer-attach")).toBeVisible();
+    await expect(tray.getByTestId("chat-composer-attach")).toBeEnabled();
+
+    // Upload an image via file input -> proxies to encoded remote session `/paste-image`.
+    await page.locator('input[type="file"][accept="image/*"]').setInputFiles({
+      name: "phone-shot.png",
+      mimeType: "image/png",
+      buffer: VALID_PNG_BYTES,
+    });
+    await expect.poll(() => mockState.pasteImageCalls.length).toBe(1);
+    expect(mockState.pasteImageCalls[0]!.sessionId).toBe(REMOTE_P16_WAITING_ID);
+    const attachmentsBar = page.getByTestId("chat-composer-attachments");
+    await expect(attachmentsBar).toBeVisible();
+    await expect(attachmentsBar).toContainText("phone-shot.png");
+    await expect(attachmentsBar).toContainText("Ready");
+    await expect(page.getByTestId("chat-composer-send")).toBeEnabled();
+
+    // SessionActionsSheet also displays the `p16` remote badge.
+    await page.getByTestId("mobile-header-actions").click();
+    await expect(page.getByTestId("session-actions-remote-badge")).toContainText("p16");
+    await assertNoHorizontalOverflow(page, "Mobile Remote Session Channel + Actions Sheet");
+  });
+
+  test("Natural inline image, video, PDF (Range 0-0), 404 silent hide, WebMediaPreviewModal, and FilesPane media", async ({
+    page,
+  }) => {
+    const mockState = await setupRemoteAndMediaMocks(page);
+    await page.goto(`/session/${encodeURIComponent(REMOTE_P16_WAITING_ID)}`);
+
+    const feed = page.getByTestId("chat-feed");
+    await expect(feed).toBeVisible();
+
+    // 1. Inline image card loads & decodes cleanly.
+    const imageCard = feed
+      .locator('[data-testid="inline-image-card"][data-media-path="screenshots/ui-preview.png"]')
+      .last();
+    await expect(imageCard).toBeVisible();
+    await expect
+      .poll(() => imageCard.locator("img").evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0))
+      .toBe(true);
+
+    // 2. Inline <video controls playsInline> renders natively.
+    const videoCard = feed.locator('[data-testid="inline-video-card"][data-media-path="recordings/demo.mp4"]');
+    await expect(videoCard).toBeVisible();
+    const videoEl = videoCard.locator("video");
+    await expect(videoEl).toBeVisible();
+    const videoAttrs = await videoEl.evaluate((v: HTMLVideoElement) => ({
+      controls: v.controls,
+      playsInline: v.playsInline,
+    }));
+    expect(videoAttrs.controls).toBe(true);
+    expect(videoAttrs.playsInline).toBe(true);
+    await expect.poll(() => videoEl.evaluate((v: HTMLVideoElement) => v.readyState)).toBeGreaterThanOrEqual(1);
+
+    // 3. Inline PDF card sends `Range: bytes=0-0` probe and displays `240 KB`.
+    const pdfCard = feed.locator('[data-testid="inline-pdf-card"][data-media-path="reports/q4-architecture.pdf"]');
+    await expect(pdfCard).toBeVisible();
+    await expect(pdfCard).toContainText("q4-architecture.pdf");
+    await expect(pdfCard).toContainText("240 KB");
+    expect(mockState.pdfRangeRequests).toContain("bytes=0-0");
+
+    // 4. Missing 404 image hides silently with zero broken <img> tags.
+    await expect(feed.locator('[data-media-path="missing/ghost-404.png"]')).toHaveCount(0);
+    const brokenImgs = await feed
+      .locator("img")
+      .evaluateAll((imgs) => imgs.filter((el) => (el as HTMLImageElement).naturalWidth === 0).length);
+    expect(brokenImgs).toBe(0);
+
+    await assertNoHorizontalOverflow(page, "Mobile Federated Chat Feed with Inline Media");
+    await feed.getByTestId("chat-feed-scroller").evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+    await maybeScreenshot(page, "phone-inline-media.png");
+
+    // 5. Tap inline image card -> WebMediaPreviewModal opens with safe-area styling & swipe-down dismiss.
+    await imageCard.click();
+    const modal = page.getByTestId("media-preview-modal");
+    await expect(modal).toBeVisible();
+    await expect(modal).toHaveAttribute("data-no-swipe-drawer", "true");
+    await expect(modal.locator("img")).toBeVisible();
+    await expect(modal.getByTestId("media-preview-actions")).toBeVisible();
+    await expect(modal.getByRole("button", { name: "Zoom in to 2x" })).toBeVisible();
+    await expect(modal.getByRole("link", { name: "Download" })).toBeVisible();
+    await assertNoHorizontalOverflow(page, "Mobile WebMediaPreviewModal Image");
+    await maybeScreenshot(page, "phone-media-modal.png");
+
+    // Swipe down on media stage -> modal dismisses cleanly.
+    const stageBox = await modal.getByTestId("media-preview-stage").boundingBox();
+    expect(stageBox).not.toBeNull();
+    await dispatchTouchDrag(page, {
+      selector: '[data-testid="media-preview-stage"]',
+      from: { x: stageBox!.x + stageBox!.width / 2, y: stageBox!.y + 120 },
+      to: { x: stageBox!.x + stageBox!.width / 2, y: stageBox!.y + 300 },
+      steps: 10,
+    });
+    await expect(modal).toHaveCount(0);
+
+    // 6. Tap inline PDF card -> WebMediaPreviewModal opens with `Open Full PDF` button & iframe.
+    await pdfCard.click();
+    await expect(modal).toBeVisible();
+    await expect(modal.getByRole("link", { name: "Open Full PDF" })).toBeVisible();
+    await expect(modal.locator("iframe")).toBeVisible();
+    await modal.getByRole("button", { name: "Close media preview" }).click();
+    await expect(modal).toHaveCount(0);
+
+    // 7. FilesPane media badges (`IMG`, `PDF`, `VID`) + inline media viewer + 1-tap fullscreen.
+    await page.getByTestId("chat-composer-plus").click();
+    await page.getByTestId("chat-tray-files").click();
+    const filesLayer = page.getByTestId("mobile-files-layer");
+    await expect(filesLayer).toBeVisible();
+    await expect(filesLayer.getByRole("button", { name: /screenshots\/ui-preview\.png/ })).toContainText("IMG");
+    await expect(filesLayer.getByRole("button", { name: /reports\/q4-architecture\.pdf/ })).toContainText("PDF");
+    await expect(filesLayer.getByRole("button", { name: /recordings\/demo\.mp4/ })).toContainText("VID");
+
+    await filesLayer.getByRole("button", { name: /screenshots\/ui-preview\.png/ }).click();
+    const inlineViewer = filesLayer.getByTestId("inline-media-file-viewer");
+    await expect(inlineViewer).toBeVisible();
+    await expect(inlineViewer.locator("img")).toBeVisible();
+    await inlineViewer.getByRole("button", { name: "Open fullscreen preview" }).click();
+    await expect(page.getByTestId("media-preview-modal")).toBeVisible();
+    await page.getByTestId("media-preview-modal").getByRole("button", { name: "Close media preview" }).click();
+    await expect(page.getByTestId("media-preview-modal")).toHaveCount(0);
+    await inlineViewer.getByRole("button", { name: "Back to files" }).click();
+    await expect(filesLayer.getByRole("button", { name: /screenshots\/ui-preview\.png/ })).toBeVisible();
+  });
+});
+
+test.describe("Remote-machine federation (p16) & Natural Inline Media (1280x800 Desktop)", () => {
+  test.use({
+    viewport: { width: 1280, height: 800 },
+    hasTouch: false,
+    isMobile: false,
+    colorScheme: "dark",
+  });
+
+  test("Desktop renders federated p16 session in sidebar and FilesPane inline media preview + modal", async ({
+    page,
+  }) => {
+    await setupRemoteAndMediaMocks(page);
+    await page.goto(`/session/${encodeURIComponent(REMOTE_P16_WAITING_ID)}`);
+
+    // Sidebar displays federated remote session link with encoded route.
+    await expect(page.locator(`a[href="/session/${encodeURIComponent(REMOTE_P16_WAITING_ID)}"]`).first()).toBeVisible();
+
+    // Open Files pane on desktop -> media badges (IMG/PDF/VID) & inline preview + fullscreen modal work cleanly.
+    await page.getByRole("button", { name: "Toggle files pane" }).click();
+    await expect(page.getByRole("button", { name: /screenshots\/ui-preview\.png/ })).toContainText("IMG");
+    await expect(page.getByRole("button", { name: /reports\/q4-architecture\.pdf/ })).toContainText("PDF");
+    await expect(page.getByRole("button", { name: /recordings\/demo\.mp4/ })).toContainText("VID");
+
+    await page.getByRole("button", { name: /screenshots\/ui-preview\.png/ }).click();
+    const inlineViewer = page.getByTestId("inline-media-file-viewer");
+    await expect(inlineViewer).toBeVisible();
+    await expect(inlineViewer.locator("img")).toBeVisible();
+    await inlineViewer.getByRole("button", { name: "Open fullscreen preview" }).click();
+
+    const modal = page.getByTestId("media-preview-modal");
+    await expect(modal).toBeVisible();
+    await expect(modal.locator("img")).toBeVisible();
+    await modal.getByRole("button", { name: "Close media preview" }).click();
+    await expect(modal).toHaveCount(0);
+
+    await inlineViewer.getByRole("button", { name: "Back to files" }).click();
+    await page.getByRole("button", { name: /reports\/q4-architecture\.pdf/ }).click();
+    await expect(inlineViewer).toBeVisible();
+    await expect(inlineViewer.getByRole("link", { name: "Open Full PDF" })).toBeVisible();
+    await assertNoHorizontalOverflow(page, "Desktop Federated Session with Inline Media");
   });
 });

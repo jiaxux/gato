@@ -61,6 +61,7 @@ vi.mock("@assistant-ui/react-markdown", () => ({
 
 import { Markdown } from "./Markdown";
 import { AcpFileRefContext } from "./AcpFileRefContext";
+import { MediaViewerContext } from "../MediaViewerContext";
 
 beforeEach(() => {
   primitiveCalls.length = 0;
@@ -410,6 +411,44 @@ describe("img artifact/local override (#2587)", () => {
       </AcpFileRefContext.Provider>,
     );
     expect(container.querySelector('img[src="https://example.com/x.png"]')).not.toBeNull();
+  });
+
+  it("renders local media images inline via /media with lightbox and inert fallback inside MediaViewerContext", () => {
+    const Img = getImg();
+    const onOpenMedia = vi.fn();
+    const { container } = render(
+      <MediaViewerContext.Provider value={{ sessionId: "sess-1", onOpenMedia }}>
+        <Img src="docs/diagram.png" alt="Diagram" />
+      </MediaViewerContext.Provider>,
+    );
+
+    const img = container.querySelector('img[src="/api/sessions/sess-1/media?path=docs%2Fdiagram.png"]');
+    expect(img).not.toBeNull();
+
+    fireEvent.click(container.querySelector('[data-testid="inline-image-card"]')!);
+    expect(onOpenMedia).toHaveBeenCalledWith("docs/diagram.png", "sess-1");
+
+    // Failed image load falls back to inert text instead of broken img icon.
+    fireEvent.error(img!);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("span.acp-inert-path")?.textContent).toBe("Diagram");
+  });
+
+  it("intercepts local media markdown links to open MediaViewerContext lightbox", () => {
+    render(<Markdown text="x" />);
+    const Anchor = primitiveCalls.at(-1)!.components.a as React.ComponentType<React.ComponentPropsWithoutRef<"a">>;
+    const onOpenMedia = vi.fn();
+    const { container } = render(
+      <MediaViewerContext.Provider value={{ sessionId: "sess-1", onOpenMedia }}>
+        <Anchor href="docs/spec.pdf">View spec</Anchor>
+      </MediaViewerContext.Provider>,
+    );
+    const a = container.querySelector("a")!;
+    expect(a.getAttribute("href")).toBe("/api/sessions/sess-1/media?path=docs%2Fspec.pdf");
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+    fireEvent(a, event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(onOpenMedia).toHaveBeenCalledWith("docs/spec.pdf", "sess-1");
   });
 });
 

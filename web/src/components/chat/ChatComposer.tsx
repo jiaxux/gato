@@ -15,6 +15,7 @@ import { isMobileViewportRootLocked } from "../../hooks/useMobileViewportLock";
 import { pasteImage, sendSessionMessage, startSession } from "../../lib/api";
 import { mobileComposerBottomStyle } from "../../lib/mobileComposerLayout";
 import { isIOS, isStandalone } from "../../lib/platform";
+import { isFederatedRemoteSession } from "../../lib/remoteSession";
 import type { SessionResponse, SessionStatus } from "../../lib/types";
 
 /** Tallest the field grows before it scrolls (tighter while soft keyboard is open). */
@@ -52,7 +53,8 @@ export interface ChatComposerProps {
   lastError?: string | null;
   /** True while the inline permission card is visible (suppresses redundant waiting chips). */
   hasPendingPermission?: boolean;
-  /** Remote SSH sessions do not support host paste-image upload. */
+  /** Raw SSH-tmux sessions do not support host paste-image upload; federated
+   *  remote daemon sessions (`remote::<host>::<id>`) proxy `/paste-image`. */
   isSsh?: boolean;
   /** Flip to the live terminal view. */
   onShowTerminal?: () => void;
@@ -154,6 +156,7 @@ export function ChatComposer({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const coarse = useIsCoarsePointer();
   const { keyboardOpen, keyboardHeight, iosPwaAccessoryOverlap } = useMobileKeyboard();
+  const blockImageUpload = isSsh && !isFederatedRemoteSession({ id: sessionId });
 
   const hasSessionTrayActions = Boolean(
     (canUseDiff && onOpenDiff) ||
@@ -319,24 +322,25 @@ export function ChatComposer({
 
   const handleFileChange = useCallback(
     (event: React.ChangeEvent<HTMLInputElement>) => {
+      if (blockImageUpload) return;
       const files = event.target.files ? Array.from(event.target.files) : [];
       // Reset input so selecting the same image again still triggers onChange.
       event.target.value = "";
       if (files.length > 0) void uploadImages(files);
     },
-    [uploadImages],
+    [blockImageUpload, uploadImages],
   );
 
   const handlePaste = useCallback(
     (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-      if (isSsh) return;
+      if (blockImageUpload) return;
       const files = Array.from(event.clipboardData?.files ?? []).filter((f) => f.type.startsWith("image/"));
       if (files.length > 0) {
         event.preventDefault();
         void uploadImages(files);
       }
     },
-    [isSsh, uploadImages],
+    [blockImageUpload, uploadImages],
   );
 
   // --- submit ---------------------------------------------------------------
@@ -490,7 +494,7 @@ export function ChatComposer({
   // open so typing stays uncluttered and `chat-composer-chips` unmounts cleanly.
   const showNextAttentionChip = !keyboardOpen && Boolean(nextAttentionSession && onJumpToAttention);
   const chipMinH = keyboardOpen ? "min-h-[30px]" : "min-h-[34px]";
-  const showLeftButton = hasSessionTrayActions || !isSsh;
+  const showLeftButton = hasSessionTrayActions || !blockImageUpload;
 
   return (
     <div
@@ -508,7 +512,7 @@ export function ChatComposer({
           className="mobile-thumb-glass mobile-action-tray-enter absolute bottom-full left-3 right-3 mb-2 z-30 rounded-2xl border border-surface-700/80 p-2 shadow-2xl"
         >
           <div className="grid grid-cols-4 gap-1.5">
-            {!isSsh && (
+            {!blockImageUpload && (
               <button
                 type="button"
                 role="menuitem"
@@ -809,7 +813,7 @@ export function ChatComposer({
             <PlusIcon />
           </button>
         ) : (
-          !isSsh && (
+          !blockImageUpload && (
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}

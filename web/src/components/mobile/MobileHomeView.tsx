@@ -13,6 +13,7 @@ import {
   Play,
   Plus,
   Search,
+  Server,
   Settings,
   Sparkles,
   Square,
@@ -21,6 +22,12 @@ import {
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { getAgentDisplayName, getAgentIconUrl } from "../../lib/agentIcons";
 import { formatRelativeTime } from "../../lib/relativeTime";
+import {
+  getRemoteMachineHost,
+  getRemoteMachineLabel,
+  isFederatedRemoteSession,
+  isRawSshSession,
+} from "../../lib/remoteSession";
 import { getStatusDotClass } from "../../lib/session";
 import type { SessionResponse } from "../../lib/types";
 import { MobileSwipeRow, type SwipeRowAction } from "./MobileSwipeRow";
@@ -225,8 +232,10 @@ export const MobileHomeView = memo(function MobileHomeView({
     }
     return buckets.all.filter((s) => {
       const repo = repoBasename(s.main_repo_path || s.project_path);
+      const remoteLabel = getRemoteMachineLabel(s) ?? "";
+      const remoteHost = getRemoteMachineHost(s) ?? "";
       const hay =
-        `${s.title} ${repo} ${s.branch ?? ""} ${s.tool} ${s.group_path} ${s.status} ${s.ssh_host ?? ""}`.toLowerCase();
+        `${s.title} ${repo} ${s.branch ?? ""} ${s.tool} ${s.group_path} ${s.status} ${s.ssh_host ?? ""} ${remoteLabel} ${remoteHost}`.toLowerCase();
       return hay.includes(trimmedQuery);
     });
   }, [buckets, effectiveFilter, trimmedQuery]);
@@ -235,6 +244,10 @@ export const MobileHomeView = memo(function MobileHomeView({
     const pinned: SessionResponse[] = [];
     const activeNow: SessionResponse[] = [];
     const byRepo = new Map<string, { id: string; name: string; sessions: SessionResponse[]; latestMs: number }>();
+    const byRemoteMachine = new Map<
+      string,
+      { id: string; host: string; label: string; sessions: SessionResponse[]; latestMs: number }
+    >();
 
     for (const s of filteredSessions) {
       if (trimmedQuery.length === 0 && effectiveFilter !== "inactive" && (s.pinned_at != null || s.favorited)) {
@@ -247,6 +260,20 @@ export const MobileHomeView = memo(function MobileHomeView({
         isLiveWorkingOrWaiting(s)
       ) {
         activeNow.push(s);
+        continue;
+      }
+      if (isFederatedRemoteSession(s)) {
+        const host = getRemoteMachineHost(s) ?? "remote";
+        const label = getRemoteMachineLabel(s) ?? host;
+        const machineKey = `__remote__::${host}`;
+        let group = byRemoteMachine.get(machineKey);
+        if (!group) {
+          group = { id: machineKey, host, label, sessions: [], latestMs: 0 };
+          byRemoteMachine.set(machineKey, group);
+        }
+        group.sessions.push(s);
+        const ts = buckets.timestamps.get(s.id) ?? 0;
+        if (ts > group.latestMs) group.latestMs = ts;
         continue;
       }
       const repoKey = s.scratch ? "__scratch__" : s.main_repo_path || s.project_path || "__other__";
@@ -264,8 +291,11 @@ export const MobileHomeView = memo(function MobileHomeView({
     const repoGroups = Array.from(byRepo.values()).sort(
       (a, b) => b.latestMs - a.latestMs || a.name.localeCompare(b.name),
     );
+    const remoteMachineGroups = Array.from(byRemoteMachine.values()).sort(
+      (a, b) => b.latestMs - a.latestMs || a.label.localeCompare(b.label) || a.host.localeCompare(b.host),
+    );
 
-    return { pinned, activeNow, repoGroups };
+    return { pinned, activeNow, repoGroups, remoteMachineGroups };
   }, [buckets.timestamps, filteredSessions, effectiveFilter, trimmedQuery]);
 
   const toggleGroup = useCallback((groupId: string) => {
@@ -519,7 +549,7 @@ export const MobileHomeView = memo(function MobileHomeView({
               </section>
             )}
 
-            {/* Repo-grouped sections */}
+            {/* Repo-grouped sections (local) */}
             {sections.repoGroups.map((group) => {
               const collapsed = trimmedQuery.length === 0 && collapsedGroups.has(group.id);
               const groupAttention = group.sessions.filter(hasAttention).length;
@@ -554,6 +584,68 @@ export const MobileHomeView = memo(function MobileHomeView({
                           session={session}
                           isActive={session.id === activeSessionId}
                           showRepoInSubtitle={false}
+                          showQuickStart={effectiveFilter === "inactive"}
+                          readOnly={readOnly}
+                          onSelect={onSelectSession}
+                          onOpenActions={onOpenSessionActions}
+                          onStartSession={onStartSession}
+                          onPinSession={onPinSession}
+                          onToggleUnread={onToggleUnread}
+                          onStopSession={onStopSession}
+                          onArchiveSession={onArchiveSession}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              );
+            })}
+
+            {/* Remote machine-grouped sections (federated remote daemons) */}
+            {sections.remoteMachineGroups.map((group) => {
+              const collapsed = trimmedQuery.length === 0 && collapsedGroups.has(group.id);
+              const groupAttention = group.sessions.filter(hasAttention).length;
+              return (
+                <section
+                  key={group.id}
+                  aria-label={`Remote machine ${group.label}`}
+                  data-testid="mobile-home-remote-machine-section"
+                  data-remote-machine={group.host}
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleGroup(group.id)}
+                    aria-expanded={!collapsed}
+                    data-testid="mobile-home-remote-machine-toggle"
+                    className="mobile-tap flex w-full min-h-[36px] items-center gap-1.5 rounded-lg px-2 py-1 text-left text-xs font-semibold tracking-wide text-text-dim active:bg-surface-850 cursor-pointer"
+                  >
+                    {collapsed ? (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                    <Server className="h-3.5 w-3.5 shrink-0 text-accent-500" aria-hidden="true" />
+                    <span className="truncate flex-1 font-mono text-text-secondary">{group.label}</span>
+                    {groupAttention > 0 && (
+                      <span
+                        data-testid="mobile-home-remote-machine-attention"
+                        className="rounded-full bg-status-waiting/20 px-1.5 py-0.5 text-[10px] font-bold text-status-waiting tabular-nums"
+                      >
+                        {groupAttention}
+                      </span>
+                    )}
+                    <span className="font-mono text-[11px] font-normal text-text-muted tabular-nums">
+                      {group.sessions.length}
+                    </span>
+                  </button>
+                  {!collapsed && (
+                    <div className="mt-0.5 space-y-0.5">
+                      {group.sessions.map((session) => (
+                        <MobileSessionRow
+                          key={session.id}
+                          session={session}
+                          isActive={session.id === activeSessionId}
+                          showRepoInSubtitle
                           showQuickStart={effectiveFilter === "inactive"}
                           readOnly={readOnly}
                           onSelect={onSelectSession}
@@ -725,6 +817,8 @@ const MobileSessionRow = memo(function MobileSessionRow({
   const statusInfo = statusSummary(session);
   const relTime = compactRelative(sessionTimestampMs(session));
   const repoName = repoBasename(session.main_repo_path || session.project_path);
+  const remoteMachineLabel = getRemoteMachineLabel(session);
+  const rawSsh = isRawSshSession(session);
 
   const swipeActions = useMemo<SwipeRowAction[]>(() => {
     const items: SwipeRowAction[] = [];
@@ -850,6 +944,16 @@ const MobileSessionRow = memo(function MobileSessionRow({
               >
                 {session.title}
               </span>
+              {remoteMachineLabel && (
+                <span
+                  data-testid="mobile-session-remote-badge"
+                  title={`Remote machine: ${remoteMachineLabel}`}
+                  className="inline-flex max-w-[5.25rem] shrink-0 items-center gap-0.5 rounded-full border border-accent-500/35 bg-accent-500/12 px-1.5 py-px font-mono text-[10px] font-medium leading-tight text-accent-500"
+                >
+                  <Server className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{remoteMachineLabel}</span>
+                </span>
+              )}
               {chatUnread > 0 && (
                 <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-brand-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-brand-300">
                   <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
@@ -885,8 +989,11 @@ const MobileSessionRow = memo(function MobileSessionRow({
                   </span>
                 </>
               )}
-              {session.ssh_host && (
-                <span className="shrink-0 rounded bg-surface-800 px-1 py-0.2 font-mono text-[10px] text-text-secondary">
+              {rawSsh && session.ssh_host && (
+                <span
+                  data-testid="mobile-session-ssh-badge"
+                  className="shrink-0 rounded bg-surface-800 px-1 py-0.2 font-mono text-[10px] text-text-secondary"
+                >
                   ssh:{session.ssh_host}
                 </span>
               )}

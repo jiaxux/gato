@@ -409,8 +409,21 @@ pub async fn live_terminal_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<LiveObserveQuery>,
+    uri: axum::http::Uri,
 ) -> impl IntoResponse {
     debug!(target: "terminal.ws", session = %id, kind = "live", observe = q.observe, "ws route entered");
+    if let Some((host, remote_id)) = crate::session::parse_remote_session_id(&id) {
+        return super::remote_proxy::proxy_session_ws(
+            ws,
+            &state,
+            host,
+            remote_id,
+            "live-ws",
+            uri.query(),
+            true,
+        )
+        .await;
+    }
     if let Some(resp) = super::api::cityhall_block(&state) {
         return resp;
     }
@@ -465,7 +478,20 @@ pub async fn live_paired_terminal_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<LiveTerminalQuery>,
+    uri: axum::http::Uri,
 ) -> impl IntoResponse {
+    if let Some((host, remote_id)) = crate::session::parse_remote_session_id(&id) {
+        return super::remote_proxy::proxy_session_ws(
+            ws,
+            &state,
+            host,
+            remote_id,
+            "terminal/live-ws",
+            uri.query(),
+            true,
+        )
+        .await;
+    }
     live_shell_ws(
         ws,
         state,
@@ -486,7 +512,20 @@ pub async fn live_container_terminal_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<LiveTerminalQuery>,
+    uri: axum::http::Uri,
 ) -> impl IntoResponse {
+    if let Some((host, remote_id)) = crate::session::parse_remote_session_id(&id) {
+        return super::remote_proxy::proxy_session_ws(
+            ws,
+            &state,
+            host,
+            remote_id,
+            "container-terminal/live-ws",
+            uri.query(),
+            true,
+        )
+        .await;
+    }
     live_shell_ws(
         ws,
         state,

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const mockKeyboardState = vi.hoisted(() => ({
   isMobile: true,
@@ -67,9 +67,12 @@ vi.mock("../../acp/Markdown", () => ({
 
 import { MobileSwipeRow } from "../MobileSwipeRow";
 import { MobileHomeView } from "../MobileHomeView";
+import { MobileChannelHeader } from "../MobileChannelHeader";
 import { MobileActivityView } from "../MobileActivityView";
 import { ChatComposer } from "../../chat/ChatComposer";
+import { SessionActionsSheet } from "../../chat/SessionActionsSheet";
 import { MobileMainPane } from "../../MobileMainPane";
+import * as api from "../../../lib/api";
 import type { SessionResponse } from "../../../lib/types";
 import type { useDiffComments } from "../../../hooks/useDiffComments";
 
@@ -304,6 +307,82 @@ describe("MobileHomeView one-handed thumb dock & swipe triage", () => {
     fireEvent.click(screen.getByTestId("swipe-action-archive"));
     expect(onArchiveSession).toHaveBeenCalledWith(sess);
   });
+
+  it("groups federated remote sessions into collapsible per-machine sections with badges and machine search", () => {
+    const localIdle = makeSession({
+      id: "local-1",
+      title: "Local repo work",
+      status: "Idle",
+      project_path: "/home/jixing/Code/agents-of-empire",
+      main_repo_path: "/home/jixing/Code/agents-of-empire",
+      branch: "main",
+    });
+    const remoteIdle = makeSession({
+      id: "remote::p16::fb44b305731d43a2",
+      title: "Remote trainer",
+      status: "Idle",
+      unread: true,
+      project_path: "/home/jixing/Code/agents-of-empire",
+      main_repo_path: "/home/jixing/Code/agents-of-empire",
+      branch: "feat/gpu",
+      remote_machine_host: "p16",
+      remote_machine_label: "p16",
+      remote_session_id: "fb44b305731d43a2",
+    });
+    const rawSshIdle = makeSession({
+      id: "ssh-1",
+      title: "Legacy ssh box",
+      status: "Idle",
+      project_path: "/home/jixing/Code/other",
+      main_repo_path: "/home/jixing/Code/other",
+      ssh_host: "gpu-box",
+    });
+
+    render(
+      <MobileHomeView
+        sessions={[localIdle, remoteIdle, rawSshIdle]}
+        activeSessionId={null}
+        isOffline={false}
+        onSelectSession={vi.fn()}
+        onOpenSearch={vi.fn()}
+        onNewSession={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenSessionActions={vi.fn()}
+        onStartSession={vi.fn()}
+      />,
+    );
+
+    // Federated remote session sits in its own collapsible per-machine section,
+    // never colliding with the local agents-of-empire repo section.
+    const remoteSection = screen.getByTestId("mobile-home-remote-machine-section");
+    expect(remoteSection.getAttribute("data-remote-machine")).toBe("p16");
+    expect(within(remoteSection).getByText("Remote trainer")).toBeTruthy();
+    expect(within(remoteSection).queryByText("Local repo work")).toBeNull();
+    // Remote machine section shows repo basename in subtitle and attention count.
+    expect(within(remoteSection).getByText("agents-of-empire")).toBeTruthy();
+    expect(within(remoteSection).getByTestId("mobile-home-remote-machine-attention").textContent).toBe("1");
+
+    // Distinct badge pills: federated `p16` vs raw `ssh:gpu-box`.
+    const remoteBadges = within(remoteSection).getAllByTestId("mobile-session-remote-badge");
+    expect(remoteBadges).toHaveLength(1);
+    expect(remoteBadges[0]!.textContent).toBe("p16");
+    expect(within(remoteSection).queryByTestId("mobile-session-ssh-badge")).toBeNull();
+    expect(screen.getByTestId("mobile-session-ssh-badge").textContent).toBe("ssh:gpu-box");
+
+    // Collapsing the remote machine section hides its rows; expanding brings them back.
+    const toggle = within(remoteSection).getByTestId("mobile-home-remote-machine-toggle");
+    fireEvent.click(toggle);
+    expect(within(remoteSection).queryByText("Remote trainer")).toBeNull();
+    fireEvent.click(toggle);
+    expect(within(remoteSection).getByText("Remote trainer")).toBeTruthy();
+
+    // Searching by remote machine label filters to the p16 session.
+    const search = screen.getByTestId("mobile-home-search");
+    fireEvent.change(search, { target: { value: "p16" } });
+    expect(screen.getByText("Remote trainer")).toBeTruthy();
+    expect(screen.queryByText("Local repo work")).toBeNull();
+    expect(screen.queryByText("Legacy ssh box")).toBeNull();
+  });
 });
 
 describe("MobileActivityView thumb Next Waiting pill & swipe triage", () => {
@@ -472,6 +551,146 @@ describe("ChatComposer thumb `+` action tray & Next-Attention hop chip", () => {
     render(<ChatComposer sessionId="s-standalone" placeholder="Reply" onSend={vi.fn()} />);
     expect(screen.queryByTestId("chat-composer-plus")).toBeNull();
     expect(screen.getByTestId("chat-composer-attach")).toBeTruthy();
+  });
+
+  it("enables photo upload and image paste for federated remote sessions while keeping raw SSH sessions blocked", async () => {
+    // Raw SSH-tmux session with isSsh=true hides Photo upload button (both direct and in tray).
+    const { rerender } = render(
+      <ChatComposer
+        sessionId="raw-ssh-1"
+        placeholder="Message Claude"
+        isSsh
+        onSend={vi.fn()}
+        canUseDiff
+        onOpenDiff={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("chat-composer-plus"));
+    expect(screen.queryByTestId("chat-composer-attach")).toBeNull();
+
+    // Federated remote session (`remote::p16::...`) keeps Photo upload enabled even if isSsh=true.
+    rerender(
+      <ChatComposer
+        sessionId="remote::p16::fb44b305731d43a2"
+        placeholder="Message Claude"
+        isSsh
+        onSend={vi.fn()}
+        canUseDiff
+        onOpenDiff={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("chat-composer-attach")).toBeTruthy();
+    // Preserve iOS PWA composer nesting invariant.
+    const textarea = screen.getByTestId("chat-composer-input");
+    expect(textarea.parentElement!.parentElement!.style.paddingBottom).toBeTruthy();
+
+    // Standalone (no tray) also exposes direct attach for federated remote and hides for raw SSH.
+    rerender(<ChatComposer sessionId="raw-ssh-1" placeholder="Reply" isSsh onSend={vi.fn()} />);
+    expect(screen.queryByTestId("chat-composer-attach")).toBeNull();
+
+    rerender(<ChatComposer sessionId="remote::p16::fb44b305731d43a2" placeholder="Reply" isSsh onSend={vi.fn()} />);
+    expect(screen.getByTestId("chat-composer-attach")).toBeTruthy();
+
+    // Image paste is blocked for raw SSH sessions and allowed for federated remote sessions.
+    const pasteSpy = vi.spyOn(api, "pasteImage").mockResolvedValue("/tmp/p16-photo.png");
+    try {
+      const photo = new File([new Uint8Array([1, 2, 3])], "photo.png", { type: "image/png" });
+
+      rerender(<ChatComposer sessionId="raw-ssh-1" placeholder="Reply" isSsh onSend={vi.fn()} />);
+      fireEvent.paste(screen.getByTestId("chat-composer-input"), {
+        clipboardData: { files: [photo] },
+      });
+      expect(pasteSpy).not.toHaveBeenCalled();
+
+      rerender(<ChatComposer sessionId="remote::p16::fb44b305731d43a2" placeholder="Reply" isSsh onSend={vi.fn()} />);
+      fireEvent.paste(screen.getByTestId("chat-composer-input"), {
+        clipboardData: { files: [photo] },
+      });
+      await waitFor(() => {
+        expect(pasteSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId("chat-composer-notice").textContent).toContain("Image attached");
+      });
+      expect(pasteSpy).toHaveBeenCalledWith("remote::p16::fb44b305731d43a2", photo);
+    } finally {
+      pasteSpy.mockRestore();
+    }
+  });
+});
+
+describe("Remote machine badges in MobileChannelHeader & SessionActionsSheet", () => {
+  it("renders compact remote machine badge pill in MobileChannelHeader without pushing out action buttons", () => {
+    const remoteSession = makeSession({
+      id: "remote::p16::fb44b305731d43a2",
+      title: "Very long federated session title that should truncate cleanly",
+      remote_machine_host: "p16",
+      remote_machine_label: "p16",
+      remote_session_id: "fb44b305731d43a2",
+    });
+
+    const { rerender } = render(
+      <MobileChannelHeader
+        session={remoteSession}
+        backBadgeCount={3}
+        rightPanelView="agent"
+        mobileAgentView="chat"
+        diffCount={4}
+        canUseDiff
+        onBack={vi.fn()}
+        onSelectPanel={vi.fn()}
+        onToggleAgentView={vi.fn()}
+        onOpenActions={vi.fn()}
+      />,
+    );
+
+    const header = screen.getByTestId("mobile-channel-header");
+    expect(header.className).toContain("overflow-hidden");
+    const badge = within(header).getByTestId("mobile-header-remote-badge");
+    expect(badge.textContent).toBe("p16");
+    // All right-hand action buttons stay mounted and intact.
+    expect(within(header).getByTestId("mobile-header-diff")).toBeTruthy();
+    expect(within(header).getByTestId("mobile-header-mode-toggle")).toBeTruthy();
+    expect(within(header).getByTestId("mobile-header-actions")).toBeTruthy();
+
+    // Local session does not render the remote badge.
+    rerender(
+      <MobileChannelHeader
+        session={makeSession({ id: "local-1", title: "Local work" })}
+        backBadgeCount={0}
+        rightPanelView="agent"
+        mobileAgentView="chat"
+        diffCount={0}
+        canUseDiff
+        onBack={vi.fn()}
+        onSelectPanel={vi.fn()}
+        onToggleAgentView={vi.fn()}
+        onOpenActions={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("mobile-header-remote-badge")).toBeNull();
+  });
+
+  it("renders remote machine badge pill in SessionActionsSheet header for federated sessions only", () => {
+    const remoteSession = makeSession({
+      id: "remote::p16::fb44b305731d43a2",
+      title: "GPU benchmark",
+      remote_machine_host: "p16",
+      remote_machine_label: "p16",
+    });
+
+    const { rerender } = render(
+      <SessionActionsSheet open onClose={vi.fn()} session={remoteSession} onOpenDiff={vi.fn()} />,
+    );
+    expect(screen.getByTestId("session-actions-remote-badge").textContent).toBe("p16");
+
+    rerender(
+      <SessionActionsSheet
+        open
+        onClose={vi.fn()}
+        session={makeSession({ id: "local-1", title: "Local" })}
+        onOpenDiff={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("session-actions-remote-badge")).toBeNull();
   });
 });
 

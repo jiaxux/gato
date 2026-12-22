@@ -45,6 +45,16 @@ export interface SessionResponse {
   /** True when this Remote SSH session wraps its remote process in
    *  `tmux -L gato`, omitted when false or local. */
   ssh_remote_tmux?: boolean;
+  /** Configured remote machine host key for sessions federated from a remote
+   *  `gato serve` daemon (e.g. `p16` or `ubuntu@gpu:2222`). Omitted for local
+   *  and raw SSH-tmux sessions. */
+  remote_machine_host?: string;
+  /** Display label for the remote machine hosting this federated session
+   *  (e.g. `p16`). Omitted for local and raw SSH-tmux sessions. */
+  remote_machine_label?: string;
+  /** Original unprefixed session ID on the remote `gato serve` daemon
+   *  (e.g. `fb44b305731d43a2`). Omitted for local and raw SSH-tmux sessions. */
+  remote_session_id?: string;
   /** True when the session was created in scratch mode (`aoe add
    *  --scratch` or the wizard toggle). The `project_path` points
    *  at an auto-provisioned directory under `<app_dir>/scratch/<id>/`,

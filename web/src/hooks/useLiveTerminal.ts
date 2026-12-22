@@ -228,6 +228,7 @@ export function useLiveTerminal(
       return;
     }
 
+    const encodedSessionId = encodeURIComponent(sessionId);
     let disposed = false;
     // Coalesce bursty WebSocket frames to at most one React reconciliation per
     // display refresh (120Hz ProMotion / 60Hz) using leading + trailing rAF
@@ -292,7 +293,7 @@ export function useLiveTerminal(
       // per-session suffix under `/sessions/<id>/`.
       const baseUrl = wsPath.startsWith("/")
         ? `${proto}//${location.host}${wsPath}`
-        : `${proto}//${location.host}/sessions/${sessionId}/${wsPath}`;
+        : `${proto}//${location.host}/sessions/${encodedSessionId}/${wsPath}`;
       const url = observeRef.current ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}observe=1` : baseUrl;
       const token = getToken();
       let bindingSecret: string | null = null;

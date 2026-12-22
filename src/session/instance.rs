@@ -868,6 +868,49 @@ pub fn is_safe_remote_session_id(id: &str) -> bool {
         && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// Parse a composite remote session ID (`remote::<machine_host>::<remote_id>`)
+/// into `(machine_host, remote_id)`.
+///
+/// Rejects empty hosts, leading `-` flags, path separators, control/whitespace
+/// characters, nested `remote::` IDs, and any `remote_id` failing
+/// [`is_safe_remote_session_id`]. Uses `rsplit_once("::")` so hosts containing
+/// a single `:` (e.g. `ubuntu@gpu:2222`) or bracketed IPv6 (`[::1]:2222`) split
+/// cleanly on the final `::` delimiter.
+pub fn parse_remote_session_id(id: &str) -> Option<(&str, &str)> {
+    let rest = id.strip_prefix(REMOTE_SESSION_ID_PREFIX)?;
+    let (host, remote_id) = rest.rsplit_once("::")?;
+    let host_trimmed = host.trim();
+    if host_trimmed.is_empty()
+        || host_trimmed != host
+        || host.len() > 256
+        || host.starts_with('-')
+        || host.contains('/')
+        || host.contains('\\')
+        || host.contains("..")
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    // Reject nested `remote::a::remote::b::id` (double `::` inside host unless
+    // it is a bracketed IPv6 literal like `[::1]` or `[fe80::1]:2222`).
+    if host.contains("::") {
+        let bare = match host.rsplit_once('@') {
+            Some((_, after_at)) => after_at,
+            None => host,
+        };
+        if !(bare.starts_with('[') && bare.contains(']')) {
+            return None;
+        }
+    }
+    if remote_id.starts_with(REMOTE_SESSION_ID_PREFIX)
+        || remote_id.contains("::")
+        || !is_safe_remote_session_id(remote_id)
+    {
+        return None;
+    }
+    Some((host, remote_id))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -18161,6 +18204,37 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         assert!(!is_safe_remote_session_id("a/b"));
         assert!(!is_safe_remote_session_id("a\\b"));
         assert!(!is_safe_remote_session_id("id\nwhoami"));
+
+        assert_eq!(
+            parse_remote_session_id("remote::p16::fb44b305731d43a2"),
+            Some(("p16", "fb44b305731d43a2"))
+        );
+        assert_eq!(
+            parse_remote_session_id("remote::ubuntu@gpu-box:2222::sess_01-abc.2"),
+            Some(("ubuntu@gpu-box:2222", "sess_01-abc.2"))
+        );
+        assert_eq!(
+            parse_remote_session_id("remote::[::1]:2222::sess1"),
+            Some(("[::1]:2222", "sess1"))
+        );
+        assert_eq!(
+            parse_remote_session_id("remote::user@[fe80::1]:2222::sess1"),
+            Some(("user@[fe80::1]:2222", "sess1"))
+        );
+        assert_eq!(parse_remote_session_id("local-id"), None);
+        assert_eq!(parse_remote_session_id("remote::"), None);
+        assert_eq!(parse_remote_session_id("remote::::abc"), None);
+        assert_eq!(parse_remote_session_id("remote::p16::"), None);
+        assert_eq!(
+            parse_remote_session_id("remote::p16::remote::ws::fb44"),
+            None
+        );
+        assert_eq!(parse_remote_session_id("remote::p16::../etc"), None);
+        assert_eq!(parse_remote_session_id("remote::p16::a/b"), None);
+        assert_eq!(parse_remote_session_id("remote::p16::-flag"), None);
+        assert_eq!(parse_remote_session_id("remote::-oProxy=1::abc"), None);
+        assert_eq!(parse_remote_session_id("remote::p16/evil::abc"), None);
+        assert_eq!(parse_remote_session_id("remote::p16 ::abc"), None);
 
         let mut inst = Instance::new("email", "/home/jixing/Desktop");
         assert!(!inst.is_remote_daemon_session());

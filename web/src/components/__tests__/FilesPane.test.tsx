@@ -110,4 +110,47 @@ describe("FilesPane", () => {
       expect(document.activeElement).toBe(screen.getByRole("button", { name: "docs/plan.md" }));
     });
   });
+
+  it("shows IMG/PDF/VID badges on media rows and opens InlineMediaFileViewer with fullscreen and focus restore", async () => {
+    let blobSeq = 0;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => `blob:files-${++blobSeq}`);
+    URL.revokeObjectURL = vi.fn();
+    try {
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(new Blob(["img"], { type: "image/png" }), { status: 200 }),
+      );
+      const getFileSpy = vi.spyOn(api, "getSessionFile");
+
+      filesMock.files = ["docs/plan.md", "assets/logo.png", "docs/spec.pdf", "clips/demo.mp4"];
+      render(<FilesPane sessionId="s1" />);
+
+      expect(screen.getByText("IMG")).toBeTruthy();
+      expect(screen.getByText("PDF")).toBeTruthy();
+      expect(screen.getByText("VID")).toBeTruthy();
+
+      // Tapping a media file opens InlineMediaFileViewer instead of FileContentViewer.
+      fireEvent.click(screen.getByRole("button", { name: "assets/logo.png" }));
+      expect(getFileSpy).not.toHaveBeenCalled();
+
+      const img = (await screen.findByAltText("logo.png")) as HTMLImageElement;
+      expect(img.src).toBe("blob:files-1");
+
+      // 1-tap fullscreen opens WebMediaPreviewModal.
+      fireEvent.click(screen.getByRole("button", { name: "Open fullscreen preview" }));
+      expect(await screen.findByRole("dialog", { name: "Preview logo.png" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Close media preview" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+      // Back restores focus to the opened media row.
+      fireEvent.click(screen.getByRole("button", { name: "Back to files" }));
+      await waitFor(() => {
+        expect(document.activeElement).toBe(screen.getByRole("button", { name: "assets/logo.png" }));
+      });
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
 });

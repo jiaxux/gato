@@ -105,6 +105,14 @@ describe("useLiveTerminal observer mode", () => {
     expect(sockets[2]!.url).toMatch(/\/sessions\/s1\/live-ws$/);
   });
 
+  it("percent-encodes composite federated remote session IDs in the WebSocket URL", () => {
+    renderHook(() => useLiveTerminal("remote::p16::fb44b305731d43a2", "live-ws", undefined, { observe: true }));
+    expect(sockets[0]!.url).toMatch(/\/sessions\/remote%3A%3Ap16%3A%3Afb44b305731d43a2\/live-ws\?observe=1$/);
+
+    renderHook(() => useLiveTerminal("remote::ubuntu@p16:2222::abc123", "live-ws"));
+    expect(sockets[1]!.url).toMatch(/\/sessions\/remote%3A%3Aubuntu%40p16%3A2222%3A%3Aabc123\/live-ws$/);
+  });
+
   it("sends observe:true on open instead of claim_if_vacant or resize, and caches sendResize without emitting", () => {
     const { result } = renderHook(() => useLiveTerminal("s1", "live-ws", undefined, { observe: true }));
     const ws = sockets[0]!;

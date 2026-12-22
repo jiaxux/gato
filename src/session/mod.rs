@@ -95,11 +95,12 @@ pub(crate) use instance::{
     PassiveStatusPatch, ResumeIntent, SidWrite, NEWER_GENERATION_BUSY_REASON,
 };
 pub use instance::{
-    is_safe_remote_session_id, is_valid_session_color, make_remote_session_id, EnsureReadyError,
-    EnsureReadyOutcome, Instance, LaunchSidOutcome, LifecycleOperation, LifecycleReservation,
-    LifecycleReservationError, PluginCreateIdempotency, RemoteSessionOrigin, SandboxInfo,
-    SessionBucket, StartOutcome, Status, TerminalInfo, View, WorkspaceInfo, WorkspaceRepo,
-    WorktreeInfo, REMOTE_SESSION_ID_PREFIX, SESSION_COLORS, TMUX_SESSION_GONE_ERROR,
+    is_safe_remote_session_id, is_valid_session_color, make_remote_session_id,
+    parse_remote_session_id, EnsureReadyError, EnsureReadyOutcome, Instance, LaunchSidOutcome,
+    LifecycleOperation, LifecycleReservation, LifecycleReservationError, PluginCreateIdempotency,
+    RemoteSessionOrigin, SandboxInfo, SessionBucket, StartOutcome, Status, TerminalInfo, View,
+    WorkspaceInfo, WorkspaceRepo, WorktreeInfo, REMOTE_SESSION_ID_PREFIX, SESSION_COLORS,
+    TMUX_SESSION_GONE_ERROR,
 };
 pub use ssh::{SshInfo, DEFAULT_REMOTE_PATH, REMOTE_SSH_TOOLS, SSH_SHELL_TOOL};
 pub(crate) use storage::acquire_session_identity_lock;

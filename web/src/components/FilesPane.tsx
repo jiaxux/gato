@@ -1,10 +1,26 @@
 import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import { detectMediaKind, isMediaPath, type MediaKind } from "../lib/media";
 import { useFilesIndex } from "./acp/useFilesIndex";
+import { InlineMediaFileViewer } from "./InlineMediaAttachments";
 
 const FileContentViewer = lazy(() =>
   import("./diff/FileContentViewer").then((m) => ({ default: m.FileContentViewer })),
 );
+const WebMediaPreviewModal = lazy(() =>
+  import("./WebMediaPreviewModal").then((m) => ({ default: m.WebMediaPreviewModal })),
+);
+
+function rowMediaBadge(kind: MediaKind): { label: string; className: string } {
+  switch (kind) {
+    case "image":
+      return { label: "IMG", className: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" };
+    case "pdf":
+      return { label: "PDF", className: "bg-amber-500/15 text-amber-300 border-amber-500/30" };
+    case "video":
+      return { label: "VID", className: "bg-sky-500/15 text-sky-300 border-sky-500/30" };
+  }
+}
 
 interface Props {
   sessionId: string | null;
@@ -13,14 +29,15 @@ interface Props {
 /**
  * Browse the files under a session's project_path and view them (#3088).
  * Backed by `GET /api/sessions/:id/acp/files` (git-agnostic, so non-git scratch
- * sessions list their files too); selecting a file opens it in
- * {@link FileContentViewer}, which renders Markdown and confines reads server
- * side. A flat, filterable list (ponytail: add a tree if it gets unwieldy).
+ * sessions list their files too); selecting a media file opens it inline in
+ * {@link InlineMediaFileViewer} (with 1-tap fullscreen lightbox), while other
+ * files open in {@link FileContentViewer}.
  */
 export function FilesPane({ sessionId }: Props) {
   const { files, loading, error, reload } = useFilesIndex(sessionId ?? "");
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
+  const [fullscreenMediaPath, setFullscreenMediaPath] = useState<string | null>(null);
   // Row nodes by path, so closing the viewer can return focus to the row the
   // user opened instead of dumping them at the top of the pane.
   const rowRefs = useRef(new Map<string, HTMLButtonElement>());
@@ -34,6 +51,7 @@ export function FilesPane({ sessionId }: Props) {
   // The list is unmounted while the viewer is open, so flush the state change
   // first: the row has to exist again before it can take focus.
   const handleBack = (path: string) => {
+    setFullscreenMediaPath(null);
     flushSync(() => setSelected(null));
     rowRefs.current.get(path)?.focus();
   };
@@ -47,6 +65,27 @@ export function FilesPane({ sessionId }: Props) {
   }
 
   if (selected) {
+    if (isMediaPath(selected)) {
+      return (
+        <>
+          <InlineMediaFileViewer
+            sessionId={sessionId}
+            filePath={selected}
+            onBack={() => handleBack(selected)}
+            onOpenFullscreen={() => setFullscreenMediaPath(selected)}
+          />
+          {fullscreenMediaPath && (
+            <Suspense fallback={null}>
+              <WebMediaPreviewModal
+                sessionId={sessionId}
+                mediaPath={fullscreenMediaPath}
+                onClose={() => setFullscreenMediaPath(null)}
+              />
+            </Suspense>
+          )}
+        </>
+      );
+    }
     return (
       <Suspense fallback={null}>
         <FileContentViewer sessionId={sessionId} filePath={selected} onBack={() => handleBack(selected)} />
@@ -86,21 +125,34 @@ export function FilesPane({ sessionId }: Props) {
             {files.length === 0 ? "No files in this session" : "No matching files"}
           </div>
         ) : (
-          shown.map((f) => (
-            <button
-              key={f}
-              type="button"
-              ref={(el) => {
-                if (el) rowRefs.current.set(f, el);
-                else rowRefs.current.delete(f);
-              }}
-              onClick={() => setSelected(f)}
-              className="w-full text-left px-3 py-1 font-mono text-[12px] text-text-secondary hover:bg-surface-800 hover:text-text-primary truncate cursor-pointer"
-              title={f}
-            >
-              {f}
-            </button>
-          ))
+          shown.map((f) => {
+            const mediaKind = detectMediaKind(f);
+            const badge = mediaKind ? rowMediaBadge(mediaKind) : null;
+            return (
+              <button
+                key={f}
+                type="button"
+                ref={(el) => {
+                  if (el) rowRefs.current.set(f, el);
+                  else rowRefs.current.delete(f);
+                }}
+                onClick={() => setSelected(f)}
+                className="w-full text-left px-3 py-1 font-mono text-[12px] text-text-secondary hover:bg-surface-800 hover:text-text-primary flex items-center gap-2 cursor-pointer"
+                title={f}
+              >
+                <span className="truncate flex-1 min-w-0">{f}</span>
+                {badge && (
+                  <span
+                    aria-hidden="true"
+                    data-testid="files-pane-media-badge"
+                    className={`shrink-0 rounded border px-1 py-0 text-[9px] font-semibold leading-4 tracking-wide ${badge.className}`}
+                  >
+                    {badge.label}
+                  </span>
+                )}
+              </button>
+            );
+          })
         )}
       </div>
     </div>

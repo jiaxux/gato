@@ -1,11 +1,12 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Bell, GitBranch, Home, MessageSquare, Pin, Plus, Search, Settings, Sparkles, X } from "lucide-react";
+import { Bell, GitBranch, Home, MessageSquare, Pin, Plus, Search, Server, Settings, Sparkles, X } from "lucide-react";
 import { shouldSuppressIosEdgeSwipe, useIosEdgeSwipeGuard } from "../../hooks/useIosEdgeSwipeGuard";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { isMobileViewportRootLocked } from "../../hooks/useMobileViewportLock";
 import { getAgentDisplayName, getAgentIconUrl } from "../../lib/agentIcons";
 import { mobileComposerBottomStyle } from "../../lib/mobileComposerLayout";
 import { isIOS, isStandalone } from "../../lib/platform";
+import { getRemoteMachineHost, getRemoteMachineLabel, isFederatedRemoteSession } from "../../lib/remoteSession";
 import { getStatusDotClass } from "../../lib/session";
 import type { SessionResponse } from "../../lib/types";
 import type { MobileTab } from "./MobileBottomNav";
@@ -42,7 +43,14 @@ const OPEN_SNAP_PROGRESS = 0.32;
 const CLOSE_SNAP_PROGRESS = 0.72;
 const SNAP_VELOCITY_PX_MS = 0.45;
 
+interface DrawerRemoteMachineSection {
+  host: string;
+  label: string;
+  sessions: SessionResponse[];
+}
+
 const EMPTY_SESSION_LIST: SessionResponse[] = [];
+const EMPTY_REMOTE_SECTIONS: DrawerRemoteMachineSection[] = [];
 
 function repoBasename(path: string | null | undefined): string {
   if (!path) return "Workspace";
@@ -53,7 +61,9 @@ function repoBasename(path: string | null | undefined): string {
 
 function workspaceIdForSession(s: SessionResponse): string {
   const repoPath = (s.main_repo_path || s.project_path).replace(/\/+$/, "");
-  return s.branch ? `${repoPath}::${s.branch}` : `${repoPath}::__session__::${s.id}`;
+  const base = s.branch ? `${repoPath}::${s.branch}` : `${repoPath}::__session__::${s.id}`;
+  const remoteHost = getRemoteMachineHost(s);
+  return remoteHost ? `remote::${remoteHost}::${base}` : base;
 }
 
 function createdAtMs(s: SessionResponse): number {
@@ -374,25 +384,32 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
     };
   }, [swipeEnabled, open]);
 
-  const { activeList, inactiveList } = useMemo(() => {
+  const { localActiveList, remoteActiveSections, inactiveList } = useMemo(() => {
     // Skip O(N log N) filtering & timestamp parsing while the drawer is closed
     // so 3s fleet polls cost zero work offscreen.
     if (!open) {
-      return { activeList: EMPTY_SESSION_LIST, inactiveList: EMPTY_SESSION_LIST };
+      return {
+        localActiveList: EMPTY_SESSION_LIST,
+        remoteActiveSections: EMPTY_REMOTE_SECTIONS,
+        inactiveList: EMPTY_SESSION_LIST,
+      };
     }
     const q = filter.trim().toLowerCase();
     const workspaceRankMap =
       workspaceOrdering && workspaceOrdering.length > 0
         ? new Map(workspaceOrdering.map((id, idx) => [id, idx] as const))
         : null;
-    const active: SortableDrawerSession[] = [];
+    const localActive: SortableDrawerSession[] = [];
+    const remoteActiveByHost = new Map<string, { host: string; label: string; entries: SortableDrawerSession[] }>();
     const inactive: SortableDrawerSession[] = [];
 
     for (const s of sessions) {
       if (isSunk(s)) continue;
       if (q) {
+        const remoteLabel = getRemoteMachineLabel(s) ?? "";
+        const remoteHost = getRemoteMachineHost(s) ?? "";
         const hay =
-          `${s.title} ${repoBasename(s.main_repo_path || s.project_path)} ${s.branch ?? ""} ${s.tool}`.toLowerCase();
+          `${s.title} ${repoBasename(s.main_repo_path || s.project_path)} ${s.branch ?? ""} ${s.tool} ${s.ssh_host ?? ""} ${remoteLabel} ${remoteHost}`.toLowerCase();
         if (!hay.includes(q)) continue;
       }
       const entry: SortableDrawerSession = {
@@ -403,15 +420,36 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
       };
       if (s.status === "Stopped" || s.status === "Error") {
         inactive.push(entry);
+      } else if (isFederatedRemoteSession(s)) {
+        const host = getRemoteMachineHost(s) ?? "remote";
+        const label = getRemoteMachineLabel(s) ?? host;
+        let group = remoteActiveByHost.get(host);
+        if (!group) {
+          group = { host, label, entries: [] };
+          remoteActiveByHost.set(host, group);
+        }
+        group.entries.push(entry);
       } else {
-        active.push(entry);
+        localActive.push(entry);
       }
     }
 
-    active.sort(compareDrawerSessions);
+    localActive.sort(compareDrawerSessions);
     inactive.sort(compareDrawerSessions);
+    const remoteSections: DrawerRemoteMachineSection[] = Array.from(remoteActiveByHost.values())
+      .sort((a, b) => a.label.localeCompare(b.label) || a.host.localeCompare(b.host))
+      .map((group) => {
+        group.entries.sort(compareDrawerSessions);
+        return {
+          host: group.host,
+          label: group.label,
+          sessions: group.entries.map((entry) => entry.session),
+        };
+      });
+
     return {
-      activeList: active.map((entry) => entry.session),
+      localActiveList: localActive.map((entry) => entry.session),
+      remoteActiveSections: remoteSections,
       inactiveList: inactive.map((entry) => entry.session),
     };
   }, [open, sessions, filter, workspaceOrdering]);
@@ -551,13 +589,13 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
               </div>
             )}
 
-            {activeList.length > 0 && (
+            {localActiveList.length > 0 && (
               <div>
                 <div className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-text-dim">
-                  Active channels · {activeList.length}
+                  Active channels · {localActiveList.length}
                 </div>
                 <div className="space-y-0.5">
-                  {activeList.map((s) => (
+                  {localActiveList.map((s) => (
                     <DrawerSessionRow
                       key={s.id}
                       session={s}
@@ -569,7 +607,28 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
               </div>
             )}
 
-            {activeList.length === 0 && inactiveList.length === 0 && (
+            {remoteActiveSections.map((section) => (
+              <div key={section.host} data-testid="mobile-drawer-remote-section" data-remote-machine={section.host}>
+                <div className="flex items-center gap-1.5 px-2 py-1 text-[10.5px] font-semibold tracking-wider text-text-dim">
+                  <Server className="h-3 w-3 shrink-0 text-accent-500" aria-hidden="true" />
+                  <span className="truncate font-mono text-text-secondary">{section.label}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="shrink-0 font-mono tabular-nums">{section.sessions.length}</span>
+                </div>
+                <div className="space-y-0.5">
+                  {section.sessions.map((s) => (
+                    <DrawerSessionRow
+                      key={s.id}
+                      session={s}
+                      selected={s.id === activeSessionId}
+                      onSelect={handlePickSession}
+                    />
+                  ))}
+                </div>
+              </div>
+            ))}
+
+            {localActiveList.length === 0 && remoteActiveSections.length === 0 && inactiveList.length === 0 && (
               <p className="px-3 py-8 text-center text-xs text-text-dim">No matching channels.</p>
             )}
           </div>
@@ -731,6 +790,7 @@ const DrawerSessionRow = memo(function DrawerSessionRow({
   const isWorking = session.status === "Running" || session.status === "Starting";
   const isUnread = session.unread === true;
   const chatUnread = session.chat_unread ?? 0;
+  const remoteMachineLabel = getRemoteMachineLabel(session);
 
   return (
     <button
@@ -776,6 +836,15 @@ const DrawerSessionRow = memo(function DrawerSessionRow({
           >
             {session.title}
           </span>
+          {remoteMachineLabel && (
+            <span
+              data-testid="mobile-drawer-remote-badge"
+              title={`Remote machine: ${remoteMachineLabel}`}
+              className="inline-flex max-w-[4.75rem] shrink-0 items-center rounded-full border border-accent-500/35 bg-accent-500/12 px-1.5 py-px font-mono text-[9.5px] font-medium leading-tight text-accent-500"
+            >
+              <span className="truncate">{remoteMachineLabel}</span>
+            </span>
+          )}
         </span>
         <span className="flex items-center gap-1 truncate text-[11px] text-text-dim">
           <span className="truncate">{repoBasename(session.main_repo_path || session.project_path)}</span>

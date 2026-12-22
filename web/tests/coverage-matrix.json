@@ -3711,6 +3711,22 @@
         "web/src/components/agent-chat/MobileThreadSheet.tsx",
         "web/src/components/chat/SessionActionsSheet.tsx"
       ]
+    },
+    {
+      "id": "media.inline-attachments",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/lib/__tests__/media.test.ts",
+        "src/components/__tests__/InlineMediaAttachments.test.tsx",
+        "src/components/__tests__/WebMediaPreviewModal.test.tsx"
+      ],
+      "components": [
+        "web/src/lib/media.ts",
+        "web/src/components/MediaViewerContext.tsx",
+        "web/src/components/InlineMediaAttachments.tsx",
+        "web/src/components/WebMediaPreviewModal.tsx"
+      ]
     }
   ]
 }

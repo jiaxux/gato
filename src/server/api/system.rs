@@ -1429,6 +1429,11 @@ pub struct ServerAbout {
     pub web_build_id: Option<&'static str>,
     /// Read-only runtime state of the daemon's sleep-inhibit reconciler.
     pub sleep_inhibit: SleepInhibitStatus,
+    /// Ephemeral per-process UUID generated at daemon startup. Used by
+    /// federated remote-machine supervisors to detect and abort self-loops
+    /// (e.g. an SSH alias or synced `remote-machines.json` pointing back to
+    /// this same daemon).
+    pub server_instance_id: String,
 }
 
 pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> {
@@ -1477,6 +1482,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         },
         web_build_id: crate::server::web_build_id(),
         sleep_inhibit,
+        server_instance_id: state.server_instance_id.clone(),
     })
 }
 
