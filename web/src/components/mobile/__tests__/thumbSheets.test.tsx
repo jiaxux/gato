@@ -127,11 +127,57 @@ describe("Track 2: One-handed bottom-anchored sheets, drawer, hub & settings", (
       const dock = screen.getByTestId("mobile-drawer-thumb-dock");
       expect(dock.contains(screen.getByTestId("mobile-drawer-filter"))).toBe(true);
       expect(dock.contains(screen.getByTestId("mobile-drawer-new-session"))).toBe(true);
+      const chatsTile = screen.getByTestId("mobile-drawer-nav-hub");
+      expect(dock.contains(chatsTile)).toBe(true);
+      expect(chatsTile.textContent).toContain("Chats");
+      expect(chatsTile.getAttribute("aria-label")).toBe("Chats, 2 unread");
       expect(screen.getByTestId("mobile-swipe-drawer-close")).toBeTruthy();
 
       fireEvent.click(screen.getByTestId("mobile-drawer-new-session"));
       expect(onOpenChange).toHaveBeenCalledWith(false);
       expect(onNewSession).toHaveBeenCalledOnce();
+    });
+
+    it("makes the ✦ N pill on drawer rows directly tappable to open that agent's chats without opening the session", () => {
+      const onOpenChange = vi.fn();
+      const onSelectSession = vi.fn();
+      const onOpenAgentChat = vi.fn();
+      const sessions = [
+        makeSession({ id: "vr-1", title: "vision-racing", chat_unread: 2, created_at: "2026-04-01T12:00:00Z" }),
+        makeSession({ id: "vr-2", title: "clean-agent", chat_unread: 0, created_at: "2026-04-01T11:00:00Z" }),
+      ];
+
+      render(
+        <MobileSwipeDrawer
+          open
+          onOpenChange={onOpenChange}
+          swipeEnabled
+          sessions={sessions}
+          activeSessionId="vr-2"
+          activeTab="home"
+          hubUnreadCount={2}
+          activityBadgeCount={0}
+          onSelectSession={onSelectSession}
+          onSelectTab={vi.fn()}
+          onOpenAgentChat={onOpenAgentChat}
+          onNewSession={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenSearch={vi.fn()}
+        />,
+      );
+
+      const pills = screen.getAllByTestId("mobile-drawer-chat-pill");
+      expect(pills).toHaveLength(1);
+      expect(pills[0]!.textContent).toBe("2");
+
+      fireEvent.click(pills[0]!);
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+      expect(onOpenAgentChat).toHaveBeenCalledWith("vr-1");
+      expect(onSelectSession).not.toHaveBeenCalled();
+
+      // Tapping the rest of the row opens the session normally.
+      fireEvent.click(screen.getByText("vision-racing"));
+      expect(onSelectSession).toHaveBeenCalledWith("vr-1");
     });
 
     it("hides nav tiles and footer action row while soft keyboard is raised for filtering", () => {

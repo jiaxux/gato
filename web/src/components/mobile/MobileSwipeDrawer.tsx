@@ -28,6 +28,7 @@ export interface MobileSwipeDrawerProps {
   readOnly?: boolean;
   onSelectSession: (sessionId: string) => void;
   onSelectTab: (tab: MobileTab) => void;
+  onOpenAgentChat?: (sessionId: string) => void;
   onNewSession: () => void;
   onOpenSettings: () => void;
   onOpenSearch: () => void;
@@ -154,6 +155,7 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
   readOnly = false,
   onSelectSession,
   onSelectTab,
+  onOpenAgentChat,
   onNewSession,
   onOpenSettings,
   onOpenSearch,
@@ -472,6 +474,17 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
     [onOpenChange, onSelectTab],
   );
 
+  const handlePickAgentChat = useMemo(
+    () =>
+      onOpenAgentChat
+        ? (id: string) => {
+            onOpenChange(false);
+            onOpenAgentChat(id);
+          }
+        : undefined,
+    [onOpenChange, onOpenAgentChat],
+  );
+
   const handleListTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length !== 1) return;
     listTouchStartYRef.current = e.touches[0]?.clientY ?? null;
@@ -582,6 +595,7 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
                         session={s}
                         selected={s.id === activeSessionId}
                         onSelect={handlePickSession}
+                        onOpenAgentChat={handlePickAgentChat}
                       />
                     ))}
                   </div>
@@ -601,6 +615,7 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
                       session={s}
                       selected={s.id === activeSessionId}
                       onSelect={handlePickSession}
+                      onOpenAgentChat={handlePickAgentChat}
                     />
                   ))}
                 </div>
@@ -622,6 +637,7 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
                       session={s}
                       selected={s.id === activeSessionId}
                       onSelect={handlePickSession}
+                      onOpenAgentChat={handlePickAgentChat}
                     />
                   ))}
                 </div>
@@ -676,7 +692,9 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
               {showHub && (
                 <DrawerNavTile
                   icon={<MessageSquare className="h-4 w-4" aria-hidden="true" />}
-                  label="Hub"
+                  label="Chats"
+                  ariaLabel={hubUnreadCount > 0 ? `Chats, ${hubUnreadCount} unread` : "Agent Chats"}
+                  testId="mobile-drawer-nav-hub"
                   badge={hubUnreadCount}
                   active={!activeSessionId && activeTab === "hub"}
                   onClick={() => handlePickTab("hub")}
@@ -743,12 +761,16 @@ export const MobileSwipeDrawer = memo(function MobileSwipeDrawer({
 function DrawerNavTile({
   icon,
   label,
+  ariaLabel,
+  testId,
   badge = 0,
   active,
   onClick,
 }: {
   icon: React.ReactNode;
   label: string;
+  ariaLabel?: string;
+  testId?: string;
   badge?: number;
   active: boolean;
   onClick: () => void;
@@ -757,6 +779,8 @@ function DrawerNavTile({
     <button
       type="button"
       onClick={onClick}
+      aria-label={ariaLabel}
+      data-testid={testId}
       className={`mobile-tap relative flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-xl px-2 py-1.5 text-[11px] font-medium transition-colors active:scale-95 cursor-pointer ${
         active
           ? "bg-brand-600/18 text-brand-300 ring-1 ring-brand-500/40"
@@ -778,10 +802,12 @@ const DrawerSessionRow = memo(function DrawerSessionRow({
   session,
   selected,
   onSelect,
+  onOpenAgentChat,
 }: {
   session: SessionResponse;
   selected: boolean;
   onSelect: (id: string) => void;
+  onOpenAgentChat?: (id: string) => void;
 }) {
   const icon = getAgentIconUrl(session.tool);
   const name = getAgentDisplayName(session.tool) ?? session.tool;
@@ -793,77 +819,98 @@ const DrawerSessionRow = memo(function DrawerSessionRow({
   const remoteMachineLabel = getRemoteMachineLabel(session);
 
   return (
-    <button
-      type="button"
-      onClick={() => onSelect(session.id)}
+    <div
       data-testid="mobile-drawer-session-row"
       data-session-id={session.id}
-      className={`mobile-tap flex w-full min-h-[48px] items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition-colors active:scale-[0.99] cursor-pointer ${
+      className={`flex w-full items-center gap-1 rounded-xl transition-colors ${
         selected ? "bg-brand-600/15 ring-1 ring-brand-500/35" : "active:bg-surface-850"
       }`}
     >
-      <span className="relative shrink-0">
-        {icon ? (
-          <img
-            src={icon}
-            alt=""
-            className="size-8 rounded-lg bg-surface-800 object-contain p-1 ring-1 ring-surface-700/60"
-          />
-        ) : (
-          <span
-            aria-hidden="true"
-            className="grid size-8 place-items-center rounded-lg bg-surface-800 text-xs font-bold text-text-primary"
-          >
-            {name.slice(0, 1).toUpperCase()}
-          </span>
-        )}
-        <span
-          aria-hidden="true"
-          className={`absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full ring-2 ring-surface-900 ${dotClass} ${
-            isWaiting || isWorking ? "motion-safe:animate-pulse" : ""
-          }`}
-        />
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-1">
-          {(session.pinned_at != null || session.favorited) && (
-            <Pin className="h-2.5 w-2.5 shrink-0 -rotate-45 text-brand-400" aria-hidden="true" />
-          )}
-          <span
-            className={`truncate text-[14px] leading-snug ${
-              isUnread || isWaiting ? "font-bold text-text-bright" : "font-medium text-text-primary"
-            }`}
-          >
-            {session.title}
-          </span>
-          {remoteMachineLabel && (
+      <button
+        type="button"
+        onClick={() => onSelect(session.id)}
+        className="mobile-tap flex min-h-[48px] min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left active:scale-[0.99] cursor-pointer"
+      >
+        <span className="relative shrink-0">
+          {icon ? (
+            <img
+              src={icon}
+              alt=""
+              className="size-8 rounded-lg bg-surface-800 object-contain p-1 ring-1 ring-surface-700/60"
+            />
+          ) : (
             <span
-              data-testid="mobile-drawer-remote-badge"
-              title={`Remote machine: ${remoteMachineLabel}`}
-              className="inline-flex max-w-[4.75rem] shrink-0 items-center rounded-full border border-accent-500/35 bg-accent-500/12 px-1.5 py-px font-mono text-[9.5px] font-medium leading-tight text-accent-500"
+              aria-hidden="true"
+              className="grid size-8 place-items-center rounded-lg bg-surface-800 text-xs font-bold text-text-primary"
             >
-              <span className="truncate">{remoteMachineLabel}</span>
+              {name.slice(0, 1).toUpperCase()}
             </span>
           )}
+          <span
+            aria-hidden="true"
+            className={`absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full ring-2 ring-surface-900 ${dotClass} ${
+              isWaiting || isWorking ? "motion-safe:animate-pulse" : ""
+            }`}
+          />
         </span>
-        <span className="flex items-center gap-1 truncate text-[11px] text-text-dim">
-          <span className="truncate">{repoBasename(session.main_repo_path || session.project_path)}</span>
-          {session.branch && (
-            <>
-              <span aria-hidden="true">·</span>
-              <GitBranch className="h-2.5 w-2.5 shrink-0 opacity-70" aria-hidden="true" />
-              <span className="truncate font-mono">{session.branch}</span>
-            </>
-          )}
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-1">
+            {(session.pinned_at != null || session.favorited) && (
+              <Pin className="h-2.5 w-2.5 shrink-0 -rotate-45 text-brand-400" aria-hidden="true" />
+            )}
+            <span
+              className={`truncate text-[14px] leading-snug ${
+                isUnread || isWaiting ? "font-bold text-text-bright" : "font-medium text-text-primary"
+              }`}
+            >
+              {session.title}
+            </span>
+            {remoteMachineLabel && (
+              <span
+                data-testid="mobile-drawer-remote-badge"
+                title={`Remote machine: ${remoteMachineLabel}`}
+                className="inline-flex max-w-[4.75rem] shrink-0 items-center rounded-full border border-accent-500/35 bg-accent-500/12 px-1.5 py-px font-mono text-[9.5px] font-medium leading-tight text-accent-500"
+              >
+                <span className="truncate">{remoteMachineLabel}</span>
+              </span>
+            )}
+          </span>
+          <span className="flex items-center gap-1 truncate text-[11px] text-text-dim">
+            <span className="truncate">{repoBasename(session.main_repo_path || session.project_path)}</span>
+            {session.branch && (
+              <>
+                <span aria-hidden="true">·</span>
+                <GitBranch className="h-2.5 w-2.5 shrink-0 opacity-70" aria-hidden="true" />
+                <span className="truncate font-mono">{session.branch}</span>
+              </>
+            )}
+          </span>
         </span>
-      </span>
-      {chatUnread > 0 && (
-        <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-brand-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-brand-300">
-          <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
-          {chatUnread}
-        </span>
+        {chatUnread > 0 && !onOpenAgentChat && (
+          <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-status-waiting/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-status-waiting ring-1 ring-status-waiting/35 tabular-nums">
+            <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
+            {chatUnread > 99 ? "99+" : chatUnread}
+          </span>
+        )}
+        {isUnread && !isWaiting && (
+          <span className="size-2 shrink-0 rounded-full bg-status-unread" aria-label="Unread" />
+        )}
+      </button>
+      {chatUnread > 0 && onOpenAgentChat && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenAgentChat(session.id);
+          }}
+          aria-label={`Open agent chat for ${session.title}, ${chatUnread} unread`}
+          data-testid="mobile-drawer-chat-pill"
+          className="mobile-tap mr-1 inline-flex min-h-[34px] min-w-[36px] shrink-0 items-center justify-center gap-0.5 rounded-full bg-status-waiting/15 px-2 font-mono text-[11px] font-bold text-status-waiting ring-1 ring-status-waiting/40 active:bg-status-waiting/25 active:scale-95 tabular-nums cursor-pointer"
+        >
+          <Sparkles className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+          <span>{chatUnread > 99 ? "99+" : chatUnread}</span>
+        </button>
       )}
-      {isUnread && !isWaiting && <span className="size-2 shrink-0 rounded-full bg-status-unread" aria-label="Unread" />}
-    </button>
+    </div>
   );
 });

@@ -69,6 +69,8 @@ export interface MobileMainPaneProps {
   diffCount?: number;
   onOpenSessionActions?: () => void;
   onOpenDrawer?: () => void;
+  chatUnreadCount?: number;
+  onOpenAgentChat?: () => void;
   nextAttentionSession?: NextAttentionTarget | null;
   onJumpToAttention?: () => void;
 }
@@ -124,6 +126,8 @@ export const MobileMainPane = memo(function MobileMainPane({
   diffCount,
   onOpenSessionActions,
   onOpenDrawer,
+  chatUnreadCount,
+  onOpenAgentChat,
   nextAttentionSession,
   onJumpToAttention,
 }: MobileMainPaneProps) {
@@ -234,6 +238,8 @@ export const MobileMainPane = memo(function MobileMainPane({
               onOpenPairedTerminal={handleOpenPaired}
               onOpenSessionActions={onOpenSessionActions}
               onOpenChannels={onOpenDrawer}
+              chatUnreadCount={chatUnreadCount ?? activeSession?.chat_unread ?? 0}
+              onOpenAgentChat={onOpenAgentChat}
               nextAttentionSession={nextAttentionSession}
               onJumpToAttention={onJumpToAttention}
             />

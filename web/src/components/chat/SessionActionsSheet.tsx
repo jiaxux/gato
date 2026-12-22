@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useRef } from "react";
 import type { ReactNode } from "react";
-import { Server } from "lucide-react";
+import { MessageSquare, Server } from "lucide-react";
 
 import { getAgentDisplayName, getAgentIconUrl } from "../../lib/agentIcons";
 import { getRemoteMachineLabel } from "../../lib/remoteSession";
@@ -22,6 +22,7 @@ export interface SessionActionsSheetProps {
   onOpenDiff?: (session: SessionResponse) => void;
   onOpenFiles?: (session: SessionResponse) => void;
   onOpenPairedTerminal?: (session: SessionResponse) => void;
+  onOpenAgentChat?: (session: SessionResponse) => void;
   onDelete?: (session: SessionResponse) => void | Promise<void>;
 }
 
@@ -84,6 +85,7 @@ export const SessionActionsSheet = memo(function SessionActionsSheet({
   onOpenDiff,
   onOpenFiles,
   onOpenPairedTerminal,
+  onOpenAgentChat,
   onDelete,
 }: SessionActionsSheetProps) {
   const sheetRef = useRef<HTMLDivElement | null>(null);
@@ -156,6 +158,7 @@ export const SessionActionsSheet = memo(function SessionActionsSheet({
   const isPinned = Boolean(session.pinned_at);
   const isArchived = Boolean(session.archived_at);
   const isUnread = Boolean(session.unread);
+  const chatUnread = session.chat_unread ?? 0;
   const agentName = getAgentDisplayName(session.tool) ?? session.tool;
   const agentIcon = getAgentIconUrl(session.tool);
   const repoLabel = projectBasename(session.main_repo_path ?? session.project_path);
@@ -167,7 +170,7 @@ export const SessionActionsSheet = memo(function SessionActionsSheet({
     void fn(session);
   };
 
-  const hasNavActions = Boolean(onOpenTerminal || onOpenDiff || onOpenFiles || onOpenPairedTerminal);
+  const hasNavActions = Boolean(onOpenAgentChat || onOpenTerminal || onOpenDiff || onOpenFiles || onOpenPairedTerminal);
   const showStart = isDead && Boolean(onStart);
   const showRestart = Boolean(onRestart) && (!isDead || !onStart);
   const showStop = !isDead && Boolean(onStop);
@@ -263,6 +266,20 @@ export const SessionActionsSheet = memo(function SessionActionsSheet({
         >
           {hasNavActions && (
             <ActionGroup>
+              {onOpenAgentChat && (
+                <ActionRow
+                  icon={<MessageSquare className="h-[18px] w-[18px]" aria-hidden="true" />}
+                  label="Agent Chat"
+                  hint={
+                    chatUnread > 0
+                      ? `${chatUnread} unread peer ${chatUnread === 1 ? "message" : "messages"}`
+                      : "1-to-1 agent conversations"
+                  }
+                  badge={chatUnread}
+                  testId="session-action-agent-chat"
+                  onClick={() => runAction(onOpenAgentChat)}
+                />
+              )}
               {onOpenTerminal && (
                 <ActionRow
                   icon={<TerminalIcon />}
@@ -396,6 +413,7 @@ function ActionRow({
   icon,
   label,
   hint,
+  badge,
   tone = "default",
   testId,
   onClick,
@@ -403,6 +421,7 @@ function ActionRow({
   icon: ReactNode;
   label: string;
   hint?: string;
+  badge?: number;
   tone?: "default" | "brand" | "danger";
   testId: string;
   onClick: () => void;
@@ -428,6 +447,14 @@ function ActionRow({
         <span className="block text-[15px] font-medium leading-snug">{label}</span>
         {hint && <span className="block text-xs text-text-dim leading-tight">{hint}</span>}
       </span>
+      {badge != null && badge > 0 && (
+        <span
+          data-testid={`${testId}-badge`}
+          className="inline-flex h-[22px] min-w-[22px] shrink-0 items-center justify-center rounded-full bg-status-waiting px-1.5 font-mono text-[11px] font-bold text-surface-950 tabular-nums"
+        >
+          {badge > 99 ? "99+" : badge}
+        </span>
+      )}
     </button>
   );
 }

@@ -51,6 +51,7 @@ export interface MobileHomeViewProps {
   onToggleUnread?: (session: SessionResponse) => void;
   onStopSession?: (session: SessionResponse) => void;
   onArchiveSession?: (session: SessionResponse) => void;
+  onOpenAgentChat?: (sessionId: string) => void;
 }
 
 function repoBasename(path: string | null | undefined): string {
@@ -162,6 +163,7 @@ export const MobileHomeView = memo(function MobileHomeView({
   onToggleUnread,
   onStopSession,
   onArchiveSession,
+  onOpenAgentChat,
 }: MobileHomeViewProps) {
   const [userFilter, setUserFilter] = useState<MobileHomeFilter | null>(null);
   const [query, setQuery] = useState("");
@@ -517,6 +519,7 @@ export const MobileHomeView = memo(function MobileHomeView({
                       onToggleUnread={onToggleUnread}
                       onStopSession={onStopSession}
                       onArchiveSession={onArchiveSession}
+                      onOpenAgentChat={onOpenAgentChat}
                     />
                   ))}
                 </div>
@@ -543,6 +546,7 @@ export const MobileHomeView = memo(function MobileHomeView({
                       onToggleUnread={onToggleUnread}
                       onStopSession={onStopSession}
                       onArchiveSession={onArchiveSession}
+                      onOpenAgentChat={onOpenAgentChat}
                     />
                   ))}
                 </div>
@@ -593,6 +597,7 @@ export const MobileHomeView = memo(function MobileHomeView({
                           onToggleUnread={onToggleUnread}
                           onStopSession={onStopSession}
                           onArchiveSession={onArchiveSession}
+                          onOpenAgentChat={onOpenAgentChat}
                         />
                       ))}
                     </div>
@@ -655,6 +660,7 @@ export const MobileHomeView = memo(function MobileHomeView({
                           onToggleUnread={onToggleUnread}
                           onStopSession={onStopSession}
                           onArchiveSession={onArchiveSession}
+                          onOpenAgentChat={onOpenAgentChat}
                         />
                       ))}
                     </div>
@@ -791,6 +797,7 @@ const MobileSessionRow = memo(function MobileSessionRow({
   onToggleUnread,
   onStopSession,
   onArchiveSession,
+  onOpenAgentChat,
 }: {
   session: SessionResponse;
   isActive: boolean;
@@ -804,6 +811,7 @@ const MobileSessionRow = memo(function MobileSessionRow({
   onToggleUnread?: (session: SessionResponse) => void;
   onStopSession?: (session: SessionResponse) => void;
   onArchiveSession?: (session: SessionResponse) => void;
+  onOpenAgentChat?: (sessionId: string) => void;
 }) {
   const agentName = getAgentDisplayName(session.tool) ?? session.tool;
   const agentIcon = getAgentIconUrl(session.tool);
@@ -954,10 +962,10 @@ const MobileSessionRow = memo(function MobileSessionRow({
                   <span className="truncate">{remoteMachineLabel}</span>
                 </span>
               )}
-              {chatUnread > 0 && (
-                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-brand-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-brand-300">
+              {chatUnread > 0 && !onOpenAgentChat && (
+                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-status-waiting/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-status-waiting ring-1 ring-status-waiting/35 tabular-nums">
                   <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
-                  {chatUnread}
+                  {chatUnread > 99 ? "99+" : chatUnread}
                 </span>
               )}
               {isUnread && !isWaiting && (
@@ -1000,6 +1008,22 @@ const MobileSessionRow = memo(function MobileSessionRow({
             </span>
           </span>
         </button>
+
+        {chatUnread > 0 && onOpenAgentChat && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenAgentChat(session.id);
+            }}
+            aria-label={`Open agent chat for ${session.title}, ${chatUnread} unread`}
+            data-testid="mobile-session-chat-pill"
+            className="mobile-tap inline-flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center gap-0.5 rounded-full bg-status-waiting/15 px-2 font-mono text-[11px] font-bold text-status-waiting ring-1 ring-status-waiting/40 active:bg-status-waiting/25 active:scale-95 tabular-nums cursor-pointer"
+          >
+            <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>{chatUnread > 99 ? "99+" : chatUnread}</span>
+          </button>
+        )}
 
         {showQuickStart && !readOnly && (session.status === "Stopped" || session.status === "Error") && (
           <button

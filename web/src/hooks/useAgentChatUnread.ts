@@ -41,7 +41,8 @@ export function useAgentChatUnread(enabled = true): UseAgentChatUnreadResult {
         setReadSeqByChannel((prev) => {
           let changed = false;
           const next: Record<string, number> = { ...prev };
-          for (const [key, seq] of Object.entries(detail)) {
+          for (const [rawKey, seq] of Object.entries(detail)) {
+            const key = normalizeChannelKey(rawKey);
             if (seq > (next[key] ?? 0)) {
               next[key] = seq;
               changed = true;

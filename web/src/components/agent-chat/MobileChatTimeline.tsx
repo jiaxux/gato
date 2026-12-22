@@ -43,10 +43,12 @@ const WebMediaPreviewModal = lazy(() =>
 function resolveMessageMediaSessionId(
   msg: Pick<ChatMessage, "from_id" | "to_id">,
   selectedDmPeer: EnrichedPeer | null,
+  selectedPairPeers?: { peerA: PairParticipant; peerB: PairParticipant } | null,
 ): string | null {
   if (msg.from_id && msg.from_id !== "human") return msg.from_id;
   if (msg.to_id && msg.to_id !== "human") return msg.to_id;
   if (selectedDmPeer?.id && selectedDmPeer.id !== "human") return selectedDmPeer.id;
+  if (selectedPairPeers?.peerA.id && selectedPairPeers.peerA.id !== "human") return selectedPairPeers.peerA.id;
   return null;
 }
 import {
@@ -65,7 +67,14 @@ import {
   tokenizeMessageBody,
   type TouchScrollDismissState,
 } from "./helpers";
-import type { ChannelSelection, DisplayChatMessage, EnrichedPeer, GroupChannelSummary, ThreadIndex } from "./types";
+import type {
+  ChannelSelection,
+  DisplayChatMessage,
+  EnrichedPeer,
+  GroupChannelSummary,
+  PairParticipant,
+  ThreadIndex,
+} from "./types";
 
 const LONG_MESSAGE_LINE_THRESHOLD = 14;
 const LONG_MESSAGE_CHAR_THRESHOLD = 1400;
@@ -412,7 +421,7 @@ const MobileMessageRow = memo(function MobileMessageRow({
               </span>
             )}
 
-            {badge && msg.kind !== "reply" && (
+            {badge && (
               <span className={`rounded-full px-1.5 py-[1px] font-mono text-[10px] leading-tight ${badge.className}`}>
                 {badge.label}
               </span>
@@ -607,6 +616,7 @@ const MobileMessageRow = memo(function MobileMessageRow({
 export interface MobileChatTimelineProps {
   channel: ChannelSelection;
   selectedDmPeer: EnrichedPeer | null;
+  selectedPairPeers?: { peerA: PairParticipant; peerB: PairParticipant } | null;
   selectedGroup: GroupChannelSummary | null;
   activePeerCount: number;
   otherUnreadCount: number;
@@ -633,6 +643,7 @@ export interface MobileChatTimelineProps {
 export function MobileChatTimeline({
   channel,
   selectedDmPeer,
+  selectedPairPeers = null,
   selectedGroup,
   activePeerCount,
   otherUnreadCount,
@@ -675,6 +686,7 @@ export function MobileChatTimeline({
   const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const [actionsSeq, setActionsSeq] = useState<number | null>(null);
   const [previewMedia, setPreviewMedia] = useState<{ sessionId: string; mediaPath: string } | null>(null);
+  const [pairJumpBarOpen, setPairJumpBarOpen] = useState(false);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const handleOpenMedia = useCallback((sessionId: string, mediaPath: string) => {
@@ -887,6 +899,16 @@ export function MobileChatTimeline({
 
   const dmIconUrl = selectedDmPeer ? getAgentIconUrl(selectedDmPeer.tool) : null;
   const dmCanJump = selectedDmPeer ? liveSessionIds.has(selectedDmPeer.id) : false;
+  const pairPeerA = selectedPairPeers?.peerA ?? null;
+  const pairPeerB = selectedPairPeers?.peerB ?? null;
+  const pairIconA = pairPeerA ? getAgentIconUrl(pairPeerA.tool) : null;
+  const pairIconB = pairPeerB ? getAgentIconUrl(pairPeerB.tool) : null;
+  const livePairPeers = useMemo(() => {
+    const list: PairParticipant[] = [];
+    if (pairPeerA && liveSessionIds.has(pairPeerA.id)) list.push(pairPeerA);
+    if (pairPeerB && liveSessionIds.has(pairPeerB.id)) list.push(pairPeerB);
+    return list;
+  }, [liveSessionIds, pairPeerA, pairPeerB]);
   const showRecipientPill = channel.kind !== "dm";
 
   return (
@@ -899,7 +921,7 @@ export function MobileChatTimeline({
       onTouchCancel={handleEdgeTouchEnd}
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
-      {/* Single crisp 52px Slack-style Channel Header */}
+      {/* Single crisp 52px Channel / Pair / DM Header */}
       <header
         data-testid="mobile-hub-channel-header"
         className="flex h-[52px] shrink-0 items-center gap-1.5 border-b border-surface-700/60 bg-surface-900 px-1.5"
@@ -907,21 +929,80 @@ export function MobileChatTimeline({
         <button
           type="button"
           onClick={onBack}
-          aria-label="Back to Hub"
+          aria-label="Back to Agent Chat"
           data-testid="mobile-hub-back"
-          className="relative flex h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl text-text-secondary active:bg-surface-800 cursor-pointer touch-manipulation"
+          className="inline-flex h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-0.5 rounded-xl px-1.5 text-text-secondary active:bg-surface-800 cursor-pointer touch-manipulation"
         >
-          <ChevronLeft className="h-5 w-5" />
+          <ChevronLeft className="h-5 w-5 shrink-0" />
           {otherUnreadCount > 0 && (
-            <span className="absolute top-1.5 right-1 min-w-[16px] rounded-full bg-brand-500 px-1 text-center font-mono text-[10px] font-bold leading-4 text-text-on-brand tabular-nums">
+            <span
+              data-testid="mobile-hub-back-unread"
+              className="min-w-[18px] h-[18px] rounded-full bg-brand-500 px-1 text-center font-mono text-[10px] font-bold leading-[18px] text-text-on-brand tabular-nums"
+            >
               {otherUnreadCount > 99 ? "99+" : otherUnreadCount}
             </span>
           )}
         </button>
 
-        {/* Channel / DM Identity */}
+        {/* Channel / Pair / DM Identity */}
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          {channel.kind === "dm" && selectedDmPeer ? (
+          {channel.kind === "pair" && pairPeerA && pairPeerB ? (
+            <>
+              <span className="relative h-8 w-10 shrink-0" aria-hidden="true">
+                <span className="absolute top-0 left-0 flex h-6 w-6 items-center justify-center rounded-lg border border-surface-700/80 bg-surface-850">
+                  {pairIconA ? (
+                    <img src={pairIconA} alt="" className="h-3.5 w-3.5 rounded-sm object-contain" />
+                  ) : (
+                    <span className="font-mono text-[10px] font-bold text-text-secondary">
+                      {senderInitial(pairPeerA.title, pairPeerA.tool, pairPeerA.id)}
+                    </span>
+                  )}
+                  <span
+                    style={{ width: 8, height: 8 }}
+                    className={`absolute -right-0.5 -bottom-0.5 rounded-full ring-1 ring-surface-900 ${statusDotClass(pairPeerA.status)} ${
+                      isWorkingStatus(pairPeerA.status) ? "animate-pulse" : ""
+                    }`}
+                  />
+                </span>
+                <span className="absolute right-0 bottom-0 flex h-6 w-6 items-center justify-center rounded-lg border border-surface-700/80 bg-surface-850 ring-2 ring-surface-900">
+                  {pairIconB ? (
+                    <img src={pairIconB} alt="" className="h-3.5 w-3.5 rounded-sm object-contain" />
+                  ) : (
+                    <span className="font-mono text-[10px] font-bold text-text-secondary">
+                      {senderInitial(pairPeerB.title, pairPeerB.tool, pairPeerB.id)}
+                    </span>
+                  )}
+                  <span
+                    style={{ width: 8, height: 8 }}
+                    className={`absolute -right-0.5 -bottom-0.5 rounded-full ring-1 ring-surface-900 ${statusDotClass(pairPeerB.status)} ${
+                      isWorkingStatus(pairPeerB.status) ? "animate-pulse" : ""
+                    }`}
+                  />
+                </span>
+              </span>
+              <div className="min-w-0 flex-1">
+                <h2
+                  data-testid="mobile-hub-pair-title"
+                  title={`${pairPeerA.title} ↔ ${pairPeerB.title}`}
+                  className="flex min-w-0 items-center gap-1 text-[14.5px] font-semibold leading-tight text-text-bright"
+                >
+                  <span className="min-w-0 truncate">{pairPeerA.title}</span>
+                  <span aria-hidden="true" className="shrink-0 text-brand-400">
+                    ↔
+                  </span>
+                  <span className="min-w-0 truncate">{pairPeerB.title}</span>
+                </h2>
+                <p className="truncate text-xs leading-tight text-text-dim">
+                  {messages.length} {messages.length === 1 ? "message" : "messages"}
+                  {livePairPeers.length === 2
+                    ? " · both live"
+                    : livePairPeers.length === 1
+                      ? ` · ${livePairPeers[0]!.title} live`
+                      : " · history"}
+                </p>
+              </div>
+            </>
+          ) : channel.kind === "dm" && selectedDmPeer ? (
             <>
               <span className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-surface-700/70 bg-surface-850">
                 {dmIconUrl ? (
@@ -942,7 +1023,7 @@ export function MobileChatTimeline({
                   {selectedDmPeer.title}
                 </h2>
                 <p className="truncate text-xs leading-tight text-text-dim">
-                  {selectedDmPeer.tool}
+                  {selectedDmPeer.tool || "agent"}
                   {selectedDmPeer.branch ? ` · ${selectedDmPeer.branch}` : ` · ${selectedDmPeer.status}`}
                 </p>
               </div>
@@ -980,6 +1061,29 @@ export function MobileChatTimeline({
 
         {/* Trailing Actions */}
         <div className="flex shrink-0 items-center gap-0.5">
+          {channel.kind === "pair" && livePairPeers.length > 0 && onJumpToSession && (
+            <button
+              type="button"
+              onClick={() => {
+                if (livePairPeers.length === 1) {
+                  onJumpToSession(livePairPeers[0]!.id);
+                } else {
+                  setPairJumpBarOpen((prev) => !prev);
+                }
+              }}
+              aria-label={
+                livePairPeers.length === 1 ? `Open session ${livePairPeers[0]!.title}` : "Jump to agent session"
+              }
+              aria-expanded={livePairPeers.length > 1 ? pairJumpBarOpen : undefined}
+              title={livePairPeers.length === 1 ? `Jump to ${livePairPeers[0]!.title}` : "Open either agent session"}
+              data-testid={livePairPeers.length === 1 ? "mobile-hub-jump-session" : "mobile-hub-pair-jump-trigger"}
+              className={`grid h-[44px] w-[44px] place-items-center rounded-xl transition-colors cursor-pointer touch-manipulation ${
+                pairJumpBarOpen ? "bg-brand-600/20 text-brand-400" : "text-brand-400 active:bg-surface-800"
+              }`}
+            >
+              <ExternalLink className="h-4.5 w-4.5" />
+            </button>
+          )}
           {channel.kind === "dm" && selectedDmPeer && dmCanJump && onJumpToSession && (
             <button
               type="button"
@@ -1013,6 +1117,35 @@ export function MobileChatTimeline({
           )}
         </div>
       </header>
+
+      {/* Expandable 1-tap Jump-to-Session Strip for Pair Conversations */}
+      {channel.kind === "pair" && pairJumpBarOpen && livePairPeers.length > 1 && onJumpToSession && (
+        <div
+          data-testid="mobile-hub-pair-jump-bar"
+          className="flex shrink-0 items-center gap-2 border-b border-surface-700/60 bg-surface-850/90 px-3 py-2"
+        >
+          <span className="shrink-0 font-mono text-[11px] text-text-dim">Open:</span>
+          {livePairPeers.map((peer) => {
+            const icon = getAgentIconUrl(peer.tool);
+            return (
+              <button
+                key={peer.id}
+                type="button"
+                onClick={() => {
+                  setPairJumpBarOpen(false);
+                  onJumpToSession(peer.id);
+                }}
+                data-testid={`mobile-hub-jump-${peer.id}`}
+                className="inline-flex min-h-[38px] min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl border border-surface-700 bg-surface-900 px-2.5 py-1.5 text-xs font-medium text-text-bright active:bg-surface-800 cursor-pointer touch-manipulation"
+              >
+                {icon && <img src={icon} alt="" className="h-3.5 w-3.5 shrink-0 rounded-sm object-contain" />}
+                <span className="truncate">{peer.title}</span>
+                <ExternalLink className="h-3 w-3 shrink-0 text-brand-400" aria-hidden="true" />
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {loadError && (
         <div className="shrink-0 border-b border-status-error/30 bg-status-error/10 px-4 py-2 text-xs text-status-error">
@@ -1050,19 +1183,27 @@ export function MobileChatTimeline({
           ) : entries.length === 0 ? (
             <div className="px-6 py-16 text-center space-y-2">
               <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-surface-850 border border-surface-700/70 text-brand-400">
-                {channel.kind === "dm" ? <MessageSquare className="h-6 w-6" /> : <Hash className="h-6 w-6" />}
+                {channel.kind === "dm" || channel.kind === "pair" ? (
+                  <MessageSquare className="h-6 w-6" />
+                ) : (
+                  <Hash className="h-6 w-6" />
+                )}
               </div>
               <p className="text-sm font-medium text-text-primary">
-                {channel.kind === "dm" && selectedDmPeer
-                  ? `Start a conversation with ${selectedDmPeer.title}`
-                  : channel.kind === "group"
-                    ? `No messages in #${channel.groupName} yet`
-                    : "No agent chat messages yet"}
+                {channel.kind === "pair" && pairPeerA && pairPeerB
+                  ? `${pairPeerA.title} ↔ ${pairPeerB.title}`
+                  : channel.kind === "dm" && selectedDmPeer
+                    ? `Start a conversation with ${selectedDmPeer.title}`
+                    : channel.kind === "group"
+                      ? `No messages in #${channel.groupName} yet`
+                      : "No agent chat messages yet"}
               </p>
               <p className="text-xs text-text-dim">
-                {channel.kind === "dm"
-                  ? "Ask a question or send a note below — the agent will receive it directly."
-                  : "Broadcast to all peers or type @name to message a specific agent."}
+                {channel.kind === "pair"
+                  ? "Pick either agent above the composer to message them directly."
+                  : channel.kind === "dm"
+                    ? "Ask a question or send a note below — the agent will receive it directly."
+                    : "Broadcast to all peers or type @name to message a specific agent."}
               </p>
             </div>
           ) : (
@@ -1101,7 +1242,7 @@ export function MobileChatTimeline({
 
               const senderPeer = peersById.get(msg.from_id);
               const canJumpToSender = !isHumanMessage(msg) && liveSessionIds.has(msg.from_id);
-              const mediaSessionId = resolveMessageMediaSessionId(msg, selectedDmPeer);
+              const mediaSessionId = resolveMessageMediaSessionId(msg, selectedDmPeer, selectedPairPeers);
 
               return (
                 <MobileMessageRow

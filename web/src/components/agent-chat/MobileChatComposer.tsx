@@ -30,6 +30,13 @@ import type {
 const MAX_TEXTAREA_HEIGHT_PX = 136;
 const MAX_TEXTAREA_HEIGHT_KEYBOARD_PX = 96;
 
+export interface MobileChatComposerPairTarget {
+  id: string;
+  title: string;
+  tool?: string;
+  status?: string;
+}
+
 export interface MobileChatComposerProps {
   draft: string;
   onDraftChange: (next: string) => void;
@@ -49,6 +56,9 @@ export interface MobileChatComposerProps {
   readOnly?: boolean;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   inSheet?: boolean;
+  pairTargets?: MobileChatComposerPairTarget[];
+  selectedPairTargetId?: string | null;
+  onSelectPairTarget?: (peerId: string) => void;
 }
 
 export function MobileChatComposer({
@@ -70,6 +80,9 @@ export function MobileChatComposer({
   readOnly = false,
   textareaRef: externalRef,
   inSheet = false,
+  pairTargets,
+  selectedPairTargetId,
+  onSelectPairTarget,
 }: MobileChatComposerProps): ReactElement {
   const internalRef = useRef<HTMLTextAreaElement>(null);
   const textareaRef = externalRef ?? internalRef;
@@ -219,6 +232,15 @@ export function MobileChatComposer({
     if (replyContext) {
       return `Reply to #${replyContext.seq} (${replyContext.fromTitle})…`;
     }
+    if (selectedChannel.kind === "pair") {
+      const targetName =
+        route.mode === "direct"
+          ? route.targets[0]?.title
+          : (pairTargets?.find((t) => t.id === selectedPairTargetId)?.title ??
+            pairTargets?.[0]?.title ??
+            selectedChannel.peerA);
+      return composerKind === "ask" ? `Ask ${targetName}…` : `Message ${targetName}…`;
+    }
     if (selectedChannel.kind === "dm") {
       const targetName = route.mode === "direct" ? route.targets[0]?.title : selectedChannel.peerId;
       return composerKind === "ask" ? `Ask ${targetName}…` : `Message ${targetName}…`;
@@ -227,7 +249,15 @@ export function MobileChatComposer({
       return `Message #${selectedChannel.groupName} or @mention…`;
     }
     return "Message #all-agents or @mention…";
-  }, [composerKind, inSheet, replyContext, route, selectedChannel]);
+  }, [composerKind, inSheet, pairTargets, replyContext, route, selectedChannel, selectedPairTargetId]);
+
+  const showPairTargetSwitcher =
+    !inSheet &&
+    !replyContext &&
+    selectedChannel.kind === "pair" &&
+    Boolean(onSelectPairTarget) &&
+    Array.isArray(pairTargets) &&
+    pairTargets.length === 2;
 
   const effectiveAccessoryOverlap =
     iosPwaAccessoryOverlap ?? (keyboardOpen && isIOS() && isStandalone() && keyboardHeight === 0);
@@ -294,7 +324,8 @@ export function MobileChatComposer({
                     )}
                     {cand.status && (
                       <span
-                        className={`absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-1 ring-surface-850 ${statusDotClass(cand.status)}`}
+                        style={{ width: 6, height: 6 }}
+                        className={`absolute -right-0.5 -bottom-0.5 rounded-full ring-1 ring-surface-850 ${statusDotClass(cand.status)}`}
                       />
                     )}
                   </span>
@@ -310,77 +341,141 @@ export function MobileChatComposer({
         </div>
       )}
 
-      {/* Context / Routing / Feedback strip */}
-      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
-        {replyContext && !inSheet ? (
+      {/* Context / Pair Target Switcher / Routing / Feedback strip */}
+      {showPairTargetSwitcher && pairTargets && onSelectPairTarget ? (
+        <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
           <div
-            data-testid="mobile-reply-context-pill"
-            className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full bg-status-running/15 px-2.5 py-1 font-mono text-[11px] text-status-running ring-1 ring-status-running/30"
+            role="group"
+            aria-label="Send message to agent"
+            data-testid="mobile-pair-target-switcher"
+            className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
           >
-            <span className="shrink-0 font-semibold">↳ Reply #{replyContext.seq}</span>
-            <span className="truncate text-text-primary">@{replyContext.fromTitle}</span>
-            <button
-              type="button"
-              onClick={onClearReply}
-              aria-label="Clear reply"
-              className="ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full hover:bg-status-running/20 cursor-pointer touch-manipulation"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          </div>
-        ) : !inSheet ? (
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5" data-testid="mobile-composer-route">
-            {route.mode === "direct" ? (
-              <>
-                <span className="inline-flex items-center gap-1 rounded-full bg-brand-600/15 px-2 py-0.5 font-mono text-[11px] font-medium text-brand-400 ring-1 ring-brand-500/30">
-                  <span aria-hidden="true">→</span>
-                  <span className="max-w-[180px] truncate">{route.targets.map((t) => `@${t.title}`).join(", ")}</span>
-                </span>
-                {route.autoRoutedFromMention && (
-                  <button
-                    type="button"
-                    onClick={() => onForceBroadcastChange(true)}
-                    className="rounded-full px-2 py-0.5 font-mono text-[10.5px] text-text-muted active:bg-surface-800 cursor-pointer touch-manipulation"
-                  >
-                    @all instead
-                  </button>
-                )}
-              </>
-            ) : route.mode === "broadcast" ? (
-              <>
-                <span className="inline-flex items-center gap-1 rounded-full bg-brand-600/15 px-2 py-0.5 font-mono text-[11px] font-medium text-brand-400 ring-1 ring-brand-500/30">
-                  <Radio className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  <span>
-                    {route.groupName ? `Broadcast #${route.groupName}` : `Broadcast @all (${activePeerCount} active)`}
+            <span className="shrink-0 font-mono text-[11px] text-text-dim">To:</span>
+            {pairTargets.map((target) => {
+              const active =
+                route.mode === "direct" && !route.autoRoutedFromMention
+                  ? route.targets[0]?.id === target.id
+                  : (selectedPairTargetId ?? pairTargets[0]?.id) === target.id;
+              const iconUrl = target.tool ? getAgentIconUrl(target.tool) : null;
+              return (
+                <button
+                  key={target.id}
+                  type="button"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    if (forceBroadcast) onForceBroadcastChange(false);
+                    onSelectPairTarget(target.id);
+                  }}
+                  aria-pressed={active}
+                  data-testid={`mobile-pair-target-${target.id}`}
+                  className={`inline-flex min-h-[32px] min-w-0 max-w-[46%] shrink items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors active:scale-95 cursor-pointer touch-manipulation ${
+                    active
+                      ? "border-brand-500/60 bg-brand-600/20 font-semibold text-text-bright"
+                      : "border-surface-700/80 bg-surface-850 text-text-secondary active:bg-surface-800"
+                  }`}
+                >
+                  <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                    {iconUrl ? (
+                      <img src={iconUrl} alt="" className="h-3.5 w-3.5 rounded-sm object-contain" />
+                    ) : (
+                      <AtSign className="h-3.5 w-3.5 text-brand-400" />
+                    )}
                   </span>
-                </span>
-                {forceBroadcast && (
-                  <button
-                    type="button"
-                    onClick={() => onForceBroadcastChange(false)}
-                    className="rounded-full px-2 py-0.5 font-mono text-[10.5px] text-text-muted active:bg-surface-800 cursor-pointer touch-manipulation"
-                  >
-                    Auto-route @
-                  </button>
-                )}
-              </>
-            ) : null}
+                  <span className="truncate">{target.title}</span>
+                  {target.status && (
+                    <span
+                      aria-hidden="true"
+                      style={{ width: 6, height: 6 }}
+                      className={`shrink-0 rounded-full ${statusDotClass(target.status)}`}
+                    />
+                  )}
+                </button>
+              );
+            })}
           </div>
-        ) : (
-          <span className="font-mono text-[11px] text-text-dim">Replying in thread #{replyContext?.seq ?? ""}</span>
-        )}
+          {feedback && (
+            <span
+              role={feedback.tone === "error" ? "alert" : "status"}
+              className={`max-w-[110px] shrink-0 truncate font-mono text-[11px] ${
+                feedback.tone === "error" ? "text-status-error" : "text-status-running"
+              }`}
+            >
+              {feedback.text}
+            </span>
+          )}
+        </div>
+      ) : (
+        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+          {replyContext && !inSheet ? (
+            <div
+              data-testid="mobile-reply-context-pill"
+              className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full bg-status-running/15 px-2.5 py-1 font-mono text-[11px] text-status-running ring-1 ring-status-running/30"
+            >
+              <span className="shrink-0 font-semibold">↳ Reply #{replyContext.seq}</span>
+              <span className="truncate text-text-primary">@{replyContext.fromTitle}</span>
+              <button
+                type="button"
+                onClick={onClearReply}
+                aria-label="Clear reply"
+                className="ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full hover:bg-status-running/20 cursor-pointer touch-manipulation"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          ) : !inSheet ? (
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5" data-testid="mobile-composer-route">
+              {route.mode === "direct" ? (
+                <>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-brand-600/15 px-2 py-0.5 font-mono text-[11px] font-medium text-brand-400 ring-1 ring-brand-500/30">
+                    <span aria-hidden="true">→</span>
+                    <span className="max-w-[180px] truncate">{route.targets.map((t) => `@${t.title}`).join(", ")}</span>
+                  </span>
+                  {route.autoRoutedFromMention && (
+                    <button
+                      type="button"
+                      onClick={() => onForceBroadcastChange(true)}
+                      className="rounded-full px-2 py-0.5 font-mono text-[10.5px] text-text-muted active:bg-surface-800 cursor-pointer touch-manipulation"
+                    >
+                      @all instead
+                    </button>
+                  )}
+                </>
+              ) : route.mode === "broadcast" ? (
+                <>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-brand-600/15 px-2 py-0.5 font-mono text-[11px] font-medium text-brand-400 ring-1 ring-brand-500/30">
+                    <Radio className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span>
+                      {route.groupName ? `Broadcast #${route.groupName}` : `Broadcast @all (${activePeerCount} active)`}
+                    </span>
+                  </span>
+                  {forceBroadcast && (
+                    <button
+                      type="button"
+                      onClick={() => onForceBroadcastChange(false)}
+                      className="rounded-full px-2 py-0.5 font-mono text-[10.5px] text-text-muted active:bg-surface-800 cursor-pointer touch-manipulation"
+                    >
+                      Auto-route @
+                    </button>
+                  )}
+                </>
+              ) : null}
+            </div>
+          ) : (
+            <span className="font-mono text-[11px] text-text-dim">Replying in thread #{replyContext?.seq ?? ""}</span>
+          )}
 
-        {feedback && (
-          <span
-            role={feedback.tone === "error" ? "alert" : "status"}
-            className={`truncate font-mono text-[11px] ${
-              feedback.tone === "error" ? "text-status-error" : "text-status-running"
-            }`}
-          >
-            {feedback.text}
-          </span>
-        )}
-      </div>
+          {feedback && (
+            <span
+              role={feedback.tone === "error" ? "alert" : "status"}
+              className={`truncate font-mono text-[11px] ${
+                feedback.tone === "error" ? "text-status-error" : "text-status-running"
+              }`}
+            >
+              {feedback.text}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Main 16px Composer Card */}
       <div className="rounded-2xl border border-surface-600/90 bg-surface-850 transition-colors focus-within:border-brand-500">

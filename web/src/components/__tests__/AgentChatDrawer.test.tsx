@@ -853,10 +853,52 @@ describe("AgentChatDrawer", () => {
     expect(queryByText("Which API port are you using?")).toBeNull();
 
     // Now the earlier send to peer-backend resolves: it must NOT appear in peer-frontend's feed.
-    resolveSend(jsonResponse({ ok: true, message: backendOnlySent, delivery: { delivered: true, woke_waiter: false } }));
+    resolveSend(
+      jsonResponse({ ok: true, message: backendOnlySent, delivery: { delivered: true, woke_waiter: false } }),
+    );
     await waitFor(() => {
       expect(queryByText(/Sent #99/)).toBeTruthy();
     });
     expect(queryByText("Backend-only inflight message")).toBeNull();
+  });
+
+  it("passes focusedSessionId to MobileAgentHub on narrow viewports to auto-open that session's peer chat", async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    try {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("/api/chat/peers")) {
+          return jsonResponse({ profile: "main", peers: PEERS });
+        }
+        return jsonResponse({ profile: "main", messages: INITIAL_MESSAGES, latest_seq: 2 });
+      });
+
+      const { getByTestId } = render(<AgentChatDrawer onClose={vi.fn()} focusedSessionId="peer-backend" />);
+
+      const backdrop = getByTestId("agent-chat-backdrop");
+      expect(backdrop.className).toContain("inset-x-0");
+      expect(backdrop.className).not.toContain("inset-0");
+      expect(backdrop.style.top).toBe("var(--mobile-vv-top, 0px)");
+      expect(backdrop.style.height).toBe("var(--mobile-vv-height, 100%)");
+
+      await waitFor(() => {
+        expect(getByTestId("mobile-agent-hub-channel")).toBeTruthy();
+        expect(getByTestId("mobile-hub-pair-title").textContent).toContain("backend");
+        expect(getByTestId("mobile-hub-pair-title").textContent).toContain("frontend");
+      });
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 });

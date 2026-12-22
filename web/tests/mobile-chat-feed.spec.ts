@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { test, expect } from "./helpers/mockedTest";
 import { devices, type Page } from "@playwright/test";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
@@ -9,7 +10,19 @@ import { mockTerminalApis } from "./helpers/terminal-mocks";
 // Mocked (not live): what is asserted is client-side layout, polling and
 // touch-sized controls. The feed endpoint itself is covered by the Rust tests
 // in `src/session/feed.rs`.
-test.use({ ...devices["iPhone 13"] });
+const SYSTEM_CHROME_PATH = "/usr/bin/google-chrome";
+const { defaultBrowserType: _unusedBrowserType, ...iphone13 } = devices["iPhone 13"];
+test.use({
+  ...iphone13,
+  ...(fs.existsSync(SYSTEM_CHROME_PATH)
+    ? {
+        launchOptions: {
+          executablePath: SYSTEM_CHROME_PATH,
+          args: ["--disable-gpu", "--disable-dev-shm-usage"],
+        },
+      }
+    : {}),
+});
 
 type Item = Record<string, unknown>;
 

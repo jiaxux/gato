@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { ChevronLeft, FileDiff, MessageSquare, MoreHorizontal, Server, Terminal } from "lucide-react";
+import { ChevronLeft, FileDiff, MessageSquare, MoreHorizontal, Server, Sparkles, Terminal } from "lucide-react";
 import { getAgentDisplayName, getAgentIconUrl } from "../../lib/agentIcons";
 import { getRemoteMachineLabel } from "../../lib/remoteSession";
 import { getStatusDotClass } from "../../lib/session";
@@ -19,6 +19,7 @@ export interface MobileChannelHeaderProps {
   onSelectPanel: (view: RightPanelView) => void;
   onToggleAgentView: () => void;
   onOpenActions: () => void;
+  onOpenAgentChat?: () => void;
 }
 
 function repoBasename(path: string | null | undefined): string {
@@ -72,6 +73,7 @@ export const MobileChannelHeader = memo(function MobileChannelHeader({
   onSelectPanel,
   onToggleAgentView,
   onOpenActions,
+  onOpenAgentChat,
 }: MobileChannelHeaderProps) {
   const agentName = getAgentDisplayName(session.tool) ?? session.tool;
   const agentIcon = getAgentIconUrl(session.tool);
@@ -84,6 +86,7 @@ export const MobileChannelHeader = memo(function MobileChannelHeader({
   const isStructured = session.view === "structured";
   const isDiffActive = rightPanelView === "diff";
   const isTerminalActive = rightPanelView === "agent" && !isStructured && mobileAgentView === "terminal";
+  const chatUnread = session.chat_unread ?? 0;
 
   const handleBackClick = () => {
     if (rightPanelView !== "agent") {
@@ -169,26 +172,39 @@ export const MobileChannelHeader = memo(function MobileChannelHeader({
               </span>
             )}
           </span>
-          <span className="flex min-w-0 items-center gap-1 overflow-hidden text-[11.5px] leading-tight text-text-dim">
+          <span className="block min-w-0 truncate text-[11.5px] leading-tight text-text-dim">
             <span
-              className={`shrink-0 ${isWaiting ? "text-status-waiting font-medium" : isWorking ? "text-status-running" : ""}`}
+              className={isWaiting ? "text-status-waiting font-medium" : isWorking ? "text-status-running" : undefined}
             >
               {statusText(session, agentName, isOffline)}
             </span>
             {branchOrRepo && (
               <>
-                <span aria-hidden="true" className="shrink-0">
-                  ·
-                </span>
-                <span className="min-w-0 truncate font-mono text-[11px]">{branchOrRepo}</span>
+                <span aria-hidden="true"> · </span>
+                <span className="font-mono text-[11px]">{branchOrRepo}</span>
               </>
             )}
           </span>
         </span>
       </button>
 
-      {/* Right actions: Diff pill, Chat/Terminal 1-tap toggle, More sheet */}
+      {/* Right actions: Agent Chat unread pill, Diff pill, Chat/Terminal 1-tap toggle, More sheet */}
       <div className="flex shrink-0 items-center gap-0.5">
+        {chatUnread > 0 && onOpenAgentChat && (
+          <button
+            type="button"
+            onClick={onOpenAgentChat}
+            aria-label={`Agent chat, ${chatUnread} unread`}
+            data-testid="mobile-header-agent-chat"
+            className="group mobile-tap inline-flex min-h-[44px] min-w-[38px] shrink-0 items-center justify-center rounded-xl px-0.5 active:scale-95 cursor-pointer"
+          >
+            <span className="inline-flex h-[26px] items-center gap-1 rounded-full bg-status-waiting/15 px-2 font-mono text-[11px] font-bold text-status-waiting ring-1 ring-status-waiting/40 tabular-nums transition-colors group-active:bg-status-waiting/25">
+              <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>{chatUnread > 99 ? "99+" : chatUnread}</span>
+            </span>
+          </button>
+        )}
+
         {canUseDiff && (
           <button
             type="button"

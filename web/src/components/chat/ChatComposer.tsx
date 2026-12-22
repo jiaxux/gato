@@ -4,6 +4,7 @@ import {
   FolderTree,
   Image as ImageLucideIcon,
   Layers,
+  MessageSquare,
   MoreHorizontal,
   SquareTerminal,
   Terminal,
@@ -80,6 +81,10 @@ export interface ChatComposerProps {
   onOpenSessionActions?: () => void;
   /** Open the channels swipe drawer from the thumb `+` action tray. */
   onOpenChannels?: () => void;
+  /** Unread peer-to-peer chat count for this session (shown on the Agent Chat tile in the `+` tray). */
+  chatUnreadCount?: number;
+  /** Open Agent Chat focused on this session from the thumb `+` action tray. */
+  onOpenAgentChat?: () => void;
   /** Next waiting/unread session for one-thumb hopping without reaching top-left. */
   nextAttentionSession?: NextAttentionTarget | null;
   /** Jump to `nextAttentionSession`. */
@@ -146,6 +151,8 @@ export function ChatComposer({
   onOpenPairedTerminal,
   onOpenSessionActions,
   onOpenChannels,
+  chatUnreadCount = 0,
+  onOpenAgentChat,
   nextAttentionSession = null,
   onJumpToAttention,
 }: ChatComposerProps) {
@@ -162,6 +169,7 @@ export function ChatComposer({
     (canUseDiff && onOpenDiff) ||
     (canUseDiff && onOpenFiles) ||
     (canUseTerminal && onOpenPairedTerminal) ||
+    onOpenAgentChat ||
     onOpenSessionActions ||
     onOpenChannels,
   );
@@ -525,6 +533,26 @@ export function ChatComposer({
                 <span>Photo</span>
               </button>
             )}
+            {onOpenAgentChat && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => runTrayAction(onOpenAgentChat)}
+                data-testid="chat-tray-agent-chat"
+                className="mobile-tap relative flex min-h-[54px] flex-col items-center justify-center gap-1 rounded-xl bg-surface-800/80 px-1.5 py-2 text-[11px] font-medium text-text-primary active:bg-surface-700 active:scale-95 cursor-pointer"
+              >
+                <MessageSquare className="h-[18px] w-[18px] text-status-waiting" aria-hidden="true" />
+                <span className="whitespace-nowrap">Agent Chat</span>
+                {chatUnreadCount > 0 && (
+                  <span
+                    data-testid="chat-tray-agent-chat-badge"
+                    className="absolute right-1.5 top-1 inline-flex min-w-[16px] items-center justify-center rounded-full bg-status-waiting px-1 text-[10px] font-bold leading-4 text-surface-950 tabular-nums"
+                  >
+                    {chatUnreadCount > 99 ? "99+" : chatUnreadCount}
+                  </span>
+                )}
+              </button>
+            )}
             {canUseDiff && onOpenDiff && (
               <button
                 type="button"
@@ -804,13 +832,20 @@ export function ChatComposer({
             aria-haspopup="menu"
             title="Quick actions"
             data-testid="chat-composer-plus"
-            className={`mb-0.5 grid size-9 shrink-0 place-items-center rounded-full active:scale-90 transition-[background-color,color,transform] duration-150 cursor-pointer touch-manipulation ${
+            className={`relative mb-0.5 grid size-9 shrink-0 place-items-center rounded-full active:scale-90 transition-[background-color,color,transform] duration-150 cursor-pointer touch-manipulation ${
               trayOpen
                 ? "rotate-45 bg-brand-600 text-text-on-brand"
                 : "bg-surface-800 text-text-secondary active:bg-surface-700"
             }`}
           >
             <PlusIcon />
+            {chatUnreadCount > 0 && !trayOpen && (
+              <span
+                aria-hidden="true"
+                data-testid="chat-composer-plus-unread-dot"
+                className="absolute right-0.5 top-0.5 size-2 rounded-full bg-status-waiting ring-2 ring-surface-850"
+              />
+            )}
           </button>
         ) : (
           !blockImageUpload && (

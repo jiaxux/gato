@@ -785,6 +785,8 @@ function AppContent({
   const [showHelp, setShowHelp] = useState(false);
   const [showFleet, setShowFleet] = useState(false);
   const [showAgentChat, setShowAgentChat] = useState(false);
+  const [agentChatFocusSessionId, setAgentChatFocusSessionId] = useState<string | null>(null);
+  const [mobileChatFocusSessionId, setMobileChatFocusSessionId] = useState<string | null>(null);
   const [askAgentSeed, setAskAgentSeed] = useState<AskAgentSessionSeed | null>(null);
   const tipsAutoPoppedRef = useRef(false);
   // Pending `requestAnimationFrame` id for the tips auto-pop, cancelled only on
@@ -822,7 +824,9 @@ function AppContent({
   // client; the capability flags gate the terminal/diff panes, project
   // management, the wizard, and settings from one place. See #7.
   const caps = useMemo(() => getClientCapabilities(serverAbout), [serverAbout]);
-  const hubUnread = useAgentChatUnread(singlePane && !caps.cityhall && !(mobileTab === "hub" && !activeSessionId));
+  const hubUnread = useAgentChatUnread(
+    singlePane && !caps.cityhall && !(mobileTab === "hub" && !activeSessionId) && !showAgentChat,
+  );
   const resolvedActionSheetSession = useMemo(
     () => (actionSheetSession ? (sessions.find((s) => s.id === actionSheetSession.id) ?? actionSheetSession) : null),
     [actionSheetSession, sessions],
@@ -1072,6 +1076,7 @@ function AppContent({
           setMobileDrawerOpen(false);
           setActionSheetSession(null);
           setMobileHubInChannel(false);
+          setMobileChatFocusSessionId(null);
         }
       }
     },
@@ -1596,6 +1601,7 @@ function AppContent({
   const handleSelectMobileTab = useCallback(
     (tab: MobileTab) => {
       setMobileTab(tab);
+      setMobileChatFocusSessionId(null);
       if (tab !== "hub") setMobileHubInChannel(false);
       setMobileDrawerOpen(false);
       if (activeSessionId) {
@@ -1604,6 +1610,36 @@ function AppContent({
       }
     },
     [activeSessionId, navigate],
+  );
+
+  const handleClearMobileChatFocus = useCallback(() => {
+    setMobileChatFocusSessionId(null);
+  }, []);
+
+  const handleCloseAgentChat = useCallback(() => {
+    setShowAgentChat(false);
+    setAgentChatFocusSessionId(null);
+  }, []);
+
+  const openMobileAgentChatForSession = useCallback(
+    (sessionId?: string, mode: "auto" | "drawer" | "tab" = "auto") => {
+      if (caps.cityhall) return;
+      setActionSheetSession(null);
+      setMobileDrawerOpen(false);
+      const useDrawer = mode === "drawer" || (mode === "auto" && Boolean(activeWorkspace && activeSession));
+      if (useDrawer) {
+        setAgentChatFocusSessionId(sessionId ?? activeSession?.id ?? null);
+        setShowAgentChat(true);
+        return;
+      }
+      setMobileChatFocusSessionId(sessionId ?? null);
+      setMobileTab("hub");
+      if (activeSessionId) {
+        navigate("/");
+        setSelectedFile(null);
+      }
+    },
+    [caps.cityhall, activeWorkspace, activeSession, activeSessionId, navigate],
   );
 
   const handleStartSessionBySession = useCallback(
@@ -1929,7 +1965,7 @@ function AppContent({
             return;
           }
           if (showAgentChat) {
-            setShowAgentChat(false);
+            handleCloseAgentChat();
             return;
           }
           if (showFleet) {
@@ -1988,6 +2024,7 @@ function AppContent({
         actionSheetSession,
         mobileDrawerOpen,
         showAgentChat,
+        handleCloseAgentChat,
         snoozeTargetId,
         sendDialogOpen,
         switchViewTarget,
@@ -2035,8 +2072,27 @@ function AppContent({
   );
 
   const handleOpenAgentChat = useMemo(
-    () => (caps.cityhall ? undefined : () => setShowAgentChat(true)),
+    () =>
+      caps.cityhall
+        ? undefined
+        : () => {
+            setAgentChatFocusSessionId(null);
+            setShowAgentChat(true);
+          },
     [caps.cityhall],
+  );
+  const handleOpenActiveSessionAgentChat = useMemo(
+    () =>
+      !caps.cityhall && activeSession ? () => openMobileAgentChatForSession(activeSession.id, "drawer") : undefined,
+    [caps.cityhall, activeSession, openMobileAgentChatForSession],
+  );
+  const handleOpenMobileRowAgentChat = useMemo(
+    () => (caps.cityhall ? undefined : (sessionId: string) => openMobileAgentChatForSession(sessionId, "tab")),
+    [caps.cityhall, openMobileAgentChatForSession],
+  );
+  const handleOpenActionSheetAgentChat = useMemo(
+    () => (caps.cityhall ? undefined : (session: SessionResponse) => openMobileAgentChatForSession(session.id, "auto")),
+    [caps.cityhall, openMobileAgentChatForSession],
   );
   const handleAskAgent = useMemo(
     () =>
@@ -2119,9 +2175,12 @@ function AppContent({
               <MobileAgentHub
                 sessions={sessions}
                 selectedSessionId={activeSessionId}
+                focusSessionId={mobileChatFocusSessionId}
+                onClearFocusSession={handleClearMobileChatFocus}
                 onJumpToSession={handleSelectSession}
                 onChannelOpenChange={setMobileHubInChannel}
                 unreadState={hubUnread}
+                readOnly={!!serverAbout?.read_only}
               />
             </Suspense>
           );
@@ -2159,6 +2218,7 @@ function AppContent({
             onToggleUnread={handleToggleUnreadBySession}
             onStopSession={serverAbout?.read_only ? undefined : handleStopSessionBySession}
             onArchiveSession={serverAbout?.read_only ? undefined : handleArchiveSessionBySession}
+            onOpenAgentChat={handleOpenMobileRowAgentChat}
           />
         );
       }
@@ -2226,6 +2286,8 @@ function AppContent({
           diffCount={diffFiles.length}
           onOpenSessionActions={handleOpenActiveSessionActions}
           onOpenDrawer={handleOpenMobileDrawer}
+          chatUnreadCount={activeSession?.chat_unread ?? 0}
+          onOpenAgentChat={handleOpenActiveSessionAgentChat}
           nextAttentionSession={nextAttentionSession}
           onJumpToAttention={handleMobileJumpToAttention}
         />
@@ -2697,6 +2759,7 @@ function AppContent({
                 onSelectPanel={setRightPanelView}
                 onToggleAgentView={handleToggleMobileAgentView}
                 onOpenActions={() => setActionSheetSession(activeSession)}
+                onOpenAgentChat={handleOpenActiveSessionAgentChat}
               />
             </CollapsibleRegion>
           )
@@ -2799,6 +2862,7 @@ function AppContent({
             readOnly={!!serverAbout?.read_only}
             onSelectSession={handleSelectSession}
             onSelectTab={handleSelectMobileTab}
+            onOpenAgentChat={handleOpenMobileRowAgentChat}
             onNewSession={handleNewSession}
             onOpenSettings={handleOpenSettings}
             onOpenSearch={handleOpenPalette}
@@ -2821,6 +2885,7 @@ function AppContent({
               onOpenDiff={caps.canUseDiff ? (s) => handleOpenPanelForSession(s, "diff") : undefined}
               onOpenFiles={caps.canUseDiff ? (s) => handleOpenPanelForSession(s, "files") : undefined}
               onOpenPairedTerminal={caps.canUseTerminal ? (s) => handleOpenPanelForSession(s, "paired") : undefined}
+              onOpenAgentChat={handleOpenActionSheetAgentChat}
               onDelete={serverAbout?.read_only ? undefined : handleDeleteSessionBySession}
             />
           </Suspense>
@@ -2875,8 +2940,12 @@ function AppContent({
         {showAgentChat && (
           <Suspense fallback={null}>
             <AgentChatDrawer
-              onClose={() => setShowAgentChat(false)}
+              onClose={handleCloseAgentChat}
               activeSessionId={activeSessionId}
+              focusedSessionId={agentChatFocusSessionId}
+              sessions={sessions}
+              onJumpToSession={handleSelectSession}
+              unreadState={singlePane ? hubUnread : undefined}
               readOnly={!!serverAbout?.read_only}
             />
           </Suspense>
@@ -2891,7 +2960,7 @@ function AppContent({
                 handleOpenAgentChat
                   ? () => {
                       setAskAgentSeed(null);
-                      setShowAgentChat(true);
+                      handleOpenAgentChat();
                     }
                   : undefined
               }

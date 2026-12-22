@@ -428,6 +428,76 @@ function buildRealisticFixtures() {
       body: "Ready for Playwright verification at 390x844 and 1280x800 — ping if any gesture threshold feels off.",
       delivered: true,
     },
+    {
+      seq: 10,
+      ts: isoAgo(18),
+      from_id: "arch-vision-racing",
+      from_title: "vision-racing",
+      from_tool: "antigravity",
+      to_id: "arch-vision-paper",
+      to_group: null,
+      to_title: "vision-racing-paper",
+      reply_to: null,
+      kind: "ask",
+      body: "What is the current status of the vision racing paper?",
+      delivered: true,
+    },
+    {
+      seq: 11,
+      ts: isoAgo(15),
+      from_id: "arch-vision-paper",
+      from_title: "vision-racing-paper",
+      from_tool: "antigravity",
+      to_id: "arch-vision-racing",
+      to_group: null,
+      to_title: "vision-racing",
+      reply_to: 10,
+      kind: "reply",
+      body: "Status summary: 9 pages READY, 0 LaTeX warnings.",
+      delivered: true,
+    },
+    {
+      seq: 12,
+      ts: isoAgo(4),
+      from_id: "human",
+      from_title: "You",
+      from_tool: "tui",
+      to_id: "sess-waiting-1",
+      to_group: null,
+      to_title: "Auth middleware fix",
+      reply_to: null,
+      kind: "message",
+      body: "[chat with PWA touch drawer polish] confirm header width with the unread badge on 390px",
+      delivered: true,
+    },
+    {
+      seq: 13,
+      ts: isoAgo(2),
+      from_id: "sess-waiting-1",
+      from_title: "Auth middleware fix",
+      from_tool: "claude",
+      to_id: "sess-running-1",
+      to_group: null,
+      to_title: "PWA touch drawer polish",
+      reply_to: null,
+      kind: "ask",
+      body: "Can you confirm the amber unread pill fits inside 390px beside Diff, Terminal, and More?",
+      delivered: true,
+    },
+    {
+      seq: 14,
+      ts: isoAgo(1),
+      from_id: "sess-running-1",
+      from_title: "PWA touch drawer polish",
+      from_tool: "claude",
+      to_id: "sess-waiting-1",
+      to_group: null,
+      to_title: "Auth middleware fix",
+      reply_to: 13,
+      kind: "reply",
+      body: "Confirmed on 390x844 — total header width stays <= 390px with zero clipping or overlap.",
+      delivered: true,
+    },
   ];
 
   const diffFiles = [
@@ -487,6 +557,13 @@ interface MockServerState {
   sessions: MockSession[];
   startedIds: string[];
   sentMessages: Array<{ sessionId: string; message: string }>;
+  sentChatPayloads: Array<{
+    to?: string;
+    group?: string;
+    body?: string;
+    kind?: string;
+    reply_to?: number;
+  }>;
 }
 
 async function setupMobileShellMocks(page: Page): Promise<MockServerState> {
@@ -495,6 +572,7 @@ async function setupMobileShellMocks(page: Page): Promise<MockServerState> {
     sessions: fixtures.sessions,
     startedIds: [],
     sentMessages: [],
+    sentChatPayloads: [],
   };
   const chatMessages = [...fixtures.chatMessages];
 
@@ -652,16 +730,19 @@ async function setupMobileShellMocks(page: Page): Promise<MockServerState> {
       kind?: string;
       reply_to?: number;
     };
+    state.sentChatPayloads.push(body);
     const nextSeq = chatMessages.reduce((max, m) => (m.seq > max ? m.seq : max), 0) + 1;
+    const toId = body.to && !body.to.startsWith("@") ? body.to : null;
+    const targetSession = toId ? state.sessions.find((s) => s.id === toId) : null;
     const created: MockChatMessage = {
       seq: nextSeq,
       ts: new Date().toISOString(),
       from_id: "human",
       from_title: "You",
       from_tool: "web",
-      to_id: body.to && !body.to.startsWith("@") ? body.to : null,
+      to_id: toId,
       to_group: body.group ?? null,
-      to_title: body.group ? `#${body.group}` : body.to || "#all-agents",
+      to_title: body.group ? `#${body.group}` : targetSession?.title || body.to || "#all-agents",
       reply_to: body.reply_to ?? null,
       kind: (body.kind as MockChatMessage["kind"]) ?? "message",
       body: body.body ?? "",
@@ -840,14 +921,27 @@ test.describe("Mobile Slack-like PWA shell (390x844 iPhone 13)", () => {
     await assertNoHorizontalOverflow(page, "Mobile Activity");
     await maybeScreenshot(page, "activity.png");
 
-    // Switch to Hub tab: 4-tab bar visible on directory, hidden when drilled into a channel.
+    // Switch to Chats tab: 4-tab bar visible on directory, defaults to 1-to-1 Chats (no #all-agents clutter).
+    await expect(page.getByTestId("mobile-tab-hub")).toContainText("Chats");
     await page.getByTestId("mobile-tab-hub").click();
     await expect(page.getByTestId("mobile-agent-hub")).toBeVisible();
-    await expect(page.getByTestId("mobile-hub-channel-all")).toBeVisible();
-    await expect(page.getByTestId("mobile-hub-toggle-inactive")).toContainText("Offline & Error (56)");
+    await expect(page.getByTestId("mobile-hub-tab-chats")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("mobile-hub-pair-pair:sess-running-1:sess-waiting-1")).toBeVisible();
+    await expect(page.getByTestId("mobile-hub-pair-pair:arch-vision-paper:arch-vision-racing")).toBeVisible();
+    await expect(page.getByTestId("mobile-hub-channel-all")).toHaveCount(0);
+    await expect(page.getByTestId("mobile-hub-group-mobile-redesign")).toHaveCount(0);
     await expect(bottomNav).toBeVisible();
-    await assertNoHorizontalOverflow(page, "Mobile Hub directory");
+    await assertNoHorizontalOverflow(page, "Mobile Chats directory");
     await maybeScreenshot(page, "agent-hub.png");
+
+    // Agents tab shows individual peers + collapsed Offline & Error (56).
+    await page.getByTestId("mobile-hub-tab-agents").click();
+    await expect(page.getByTestId("mobile-hub-toggle-inactive")).toContainText("Offline & Error (56)");
+
+    // Channels tab reveals #all-agents and group channels on demand.
+    await page.getByTestId("mobile-hub-tab-channels").click();
+    await expect(page.getByTestId("mobile-hub-channel-all")).toBeVisible();
+    await expect(page.getByTestId("mobile-hub-group-mobile-redesign")).toBeVisible();
 
     // Drill into #all-agents -> bottom bar hides, scroll-to-dismiss keyboard works in MobileChatTimeline!
     await page.getByTestId("mobile-hub-channel-all").click();
@@ -957,17 +1051,26 @@ test.describe("Mobile Slack-like PWA shell (390x844 iPhone 13)", () => {
     expect(headerBox!.height).toBeLessThanOrEqual(60);
     expect(headerBox!.width).toBeLessThanOrEqual(390);
 
-    // Every interactive control in MobileChannelHeader must fit strictly inside the 390px viewport.
-    for (const testId of [
+    // Every interactive control in MobileChannelHeader (including amber ✦ N pill) must fit strictly inside 390px with zero overlap.
+    const headerControlIds = [
       "mobile-channel-back",
+      "mobile-header-agent-chat",
       "mobile-header-diff",
       "mobile-header-mode-toggle",
       "mobile-header-actions",
-    ]) {
+    ];
+    const headerBoxes: Array<{ id: string; x: number; width: number }> = [];
+    for (const testId of headerControlIds) {
       const box = await page.getByTestId(testId).boundingBox();
       expect(box, `${testId} should have a bounding box`).not.toBeNull();
       expect(box!.x, `${testId} left edge inside viewport`).toBeGreaterThanOrEqual(0);
       expect(box!.x + box!.width, `${testId} right edge inside 390px viewport`).toBeLessThanOrEqual(390);
+      headerBoxes.push({ id: testId, x: box!.x, width: box!.width });
+    }
+    for (let i = 0; i < headerBoxes.length - 1; i++) {
+      const cur = headerBoxes[i]!;
+      const next = headerBoxes[i + 1]!;
+      expect(cur.x + cur.width, `${cur.id} must not overlap ${next.id}`).toBeLessThanOrEqual(next.x + 1);
     }
 
     // Zero horizontal overflow even with wide code blocks and markdown tables.
@@ -1195,13 +1298,13 @@ test.describe("iOS Standalone Home Screen PWA (390x844 resting + 390x450 keyboar
     await assertNoHorizontalOverflow(page, "iOS Standalone Resting Home");
     await maybeScreenshot(page, "ios-home.png");
 
-    // 2. Resting Hub: NO pb-24 (96px) dead void above bottom nav; directory meets bottom nav flush.
+    // 2. Resting Chats directory: meets bottom nav flush (pb-20 clears floating + New Chat FAB on Chats tab; <=20px on Channels/Agents tabs without FAB).
     await page.getByTestId("mobile-tab-hub").click();
     await expect(page.getByTestId("mobile-agent-hub")).toBeVisible();
     const hubDir = page.getByTestId("mobile-hub-directory");
     await expect(hubDir).toBeVisible();
-    const hubDirPadBottom = await hubDir.evaluate((el) => Number.parseFloat(getComputedStyle(el).paddingBottom));
-    expect(hubDirPadBottom, "Hub directory must not keep legacy pb-24 (96px) dead void").toBeLessThanOrEqual(20);
+    const chatsDirPadBottom = await hubDir.evaluate((el) => Number.parseFloat(getComputedStyle(el).paddingBottom));
+    expect(chatsDirPadBottom, "Chats directory must not keep legacy pb-24 (96px) dead void").toBeLessThanOrEqual(84);
     await expect
       .poll(async () => {
         const dirBox = await hubDir.boundingBox();
@@ -1213,8 +1316,15 @@ test.describe("iOS Standalone Home Screen PWA (390x844 resting + 390x450 keyboar
     const hubNavBox = await bottomNav.boundingBox();
     expect(hubNavBox).not.toBeNull();
     expect(Math.abs(hubNavBox!.y + hubNavBox!.height - 844)).toBeLessThanOrEqual(1);
-    await assertNoHorizontalOverflow(page, "iOS Standalone Resting Hub");
+    await assertNoHorizontalOverflow(page, "iOS Standalone Resting Chats");
     await maybeScreenshot(page, "ios-hub.png");
+
+    // Tabs without floating FAB (Channels) keep snug <= 20px bottom padding.
+    await page.getByTestId("mobile-hub-tab-channels").click();
+    const channelsDirPadBottom = await hubDir.evaluate((el) => Number.parseFloat(getComputedStyle(el).paddingBottom));
+    expect(channelsDirPadBottom, "Channels directory without FAB must have <=20px bottom padding").toBeLessThanOrEqual(
+      20,
+    );
 
     // 3. Resting Activity: bottom nav flush at y = 844, activity list meets nav flush.
     await page.getByTestId("mobile-tab-activity").click();
@@ -1401,6 +1511,7 @@ test.describe("iOS Standalone Home Screen PWA (390x844 resting + 390x450 keyboar
     await page.getByTestId("mobile-channel-back").click();
     await expect(page.getByTestId("mobile-home-view")).toBeVisible();
     await page.getByTestId("mobile-tab-hub").click();
+    await page.getByTestId("mobile-hub-tab-channels").click();
     await expect(page.getByTestId("mobile-hub-channel-all")).toBeVisible();
     await page.getByTestId("mobile-hub-channel-all").click();
     await expect(page.getByTestId("mobile-agent-hub-channel")).toBeVisible();
@@ -1544,6 +1655,7 @@ test.describe("iOS Standalone Home Screen PWA (390x844 resting + 390x450 keyboar
     await page.getByTestId("mobile-channel-back").click();
     await expect(page.getByTestId("mobile-home-view")).toBeVisible();
     await page.getByTestId("mobile-tab-hub").click();
+    await page.getByTestId("mobile-hub-tab-channels").click();
     await page.getByTestId("mobile-hub-channel-all").click();
     const hubInput = page.getByTestId("mobile-chat-input");
     await expect(hubInput).toBeVisible();
@@ -1894,6 +2006,7 @@ test.describe("One-handed iPhone thumb-zone UX (390x844 + 390x450)", () => {
 
     // 3. Hub channel: MobileThreadSheet swipe-down dismiss + MobileChatTimeline left-edge swipe-right back.
     await page.getByTestId("mobile-tab-hub").click();
+    await page.getByTestId("mobile-hub-tab-channels").click();
     await expect(page.getByTestId("mobile-hub-channel-all")).toBeVisible();
     await page.getByTestId("mobile-hub-channel-all").click();
     await expect(page.getByTestId("mobile-agent-hub-channel")).toBeVisible();
@@ -2419,5 +2532,278 @@ test.describe("Remote-machine federation (p16) & Natural Inline Media (1280x800 
     await expect(inlineViewer).toBeVisible();
     await expect(inlineViewer.getByRole("link", { name: "Open Full PDF" })).toBeVisible();
     await assertNoHorizontalOverflow(page, "Desktop Federated Session with Inline Media");
+  });
+});
+
+test.describe("Agent-to-Agent Chats UX & 1-tap Session Entry (390x844 iOS Standalone PWA)", () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+    colorScheme: "dark",
+    userAgent: IOS_STANDALONE_UA,
+  });
+
+  test("Chats naming, 1-to-1 pair directory & timeline, + New Chat picker, in-session entry points, and Home/Drawer ✦ N direct jump", async ({
+    page,
+  }) => {
+    await installIosStandalonePwaEmulation(page);
+    const state = await setupMobileShellMocks(page);
+    await page.goto("/");
+
+    // 1. Bottom nav, Activity, and Swipe Drawer use `Chats` (never `Hub`).
+    const bottomNav = page.getByTestId("mobile-bottom-nav");
+    await expect(bottomNav).toBeVisible();
+    const chatsTabBtn = page.getByTestId("mobile-tab-hub");
+    await expect(chatsTabBtn).toContainText("Chats");
+    await expect(chatsTabBtn).not.toContainText("Hub");
+
+    await page.getByTestId("mobile-tab-activity").click();
+    const activityView = page.getByTestId("mobile-activity-view");
+    await expect(activityView).toBeVisible();
+    await expect(activityView.getByRole("tab", { name: /Chats/ })).toBeVisible();
+    await expect(activityView.getByText("Agent Chats", { exact: true })).toBeVisible();
+    await expect(activityView.getByRole("button", { name: "Open Chats ›" })).toBeVisible();
+
+    // Open Swipe Drawer and confirm nav tile says `Chats`.
+    await page.getByTestId("mobile-tab-home").click();
+    await expect(page.getByTestId("mobile-home-view")).toBeVisible();
+    const swipeDrawer = page.getByTestId("mobile-swipe-drawer");
+    await dispatchTouchDrag(page, {
+      from: { x: 20, y: 420 },
+      to: { x: 260, y: 424 },
+      steps: 10,
+    });
+    await expect(swipeDrawer).toHaveAttribute("data-open", "true");
+    await expect(swipeDrawer.getByTestId("mobile-drawer-nav-hub")).toContainText("Chats");
+    await expect(swipeDrawer.getByTestId("mobile-drawer-nav-hub")).not.toContainText("Hub");
+    await page.getByTestId("mobile-swipe-drawer-backdrop").click({ position: { x: 360, y: 420 }, force: true });
+    await expect(swipeDrawer).toHaveAttribute("data-open", "false");
+
+    // 2. Default `Chats` tab shows 1-to-1 PeerA ↔ PeerB pairs (live + archived/offline) and hides #all-agents / #group.
+    await chatsTabBtn.click();
+    await expect(page.getByTestId("mobile-agent-hub")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Agent Chat" })).toBeVisible();
+    await expect(page.getByTestId("mobile-hub-tab-chats")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("mobile-hub-tab-agents")).toHaveAttribute("aria-selected", "false");
+    await expect(page.getByTestId("mobile-hub-tab-channels")).toHaveAttribute("aria-selected", "false");
+
+    const livePairRow = page.getByTestId("mobile-hub-pair-pair:sess-running-1:sess-waiting-1");
+    const archivedPairRow = page.getByTestId("mobile-hub-pair-pair:arch-vision-paper:arch-vision-racing");
+    await expect(livePairRow).toBeVisible();
+    await expect(archivedPairRow).toBeVisible();
+    await expect(livePairRow).toContainText("Auth middleware fix");
+    await expect(livePairRow).toContainText("PWA touch drawer polish");
+    await expect(livePairRow).toContainText("↔");
+    // Archived/offline pair preserves real peer titles (not raw IDs) and renders overlapping dual avatars.
+    await expect(archivedPairRow).toContainText("vision-racing");
+    await expect(archivedPairRow).toContainText("vision-racing-paper");
+    await expect(archivedPairRow).toContainText("9 pages READY");
+    expect(await livePairRow.locator("img").count()).toBe(2);
+
+    // Zero broadcast/group channel clutter on default Chats tab.
+    await expect(page.getByTestId("mobile-hub-channel-all")).toHaveCount(0);
+    await expect(page.getByTestId("mobile-hub-group-mobile-redesign")).toHaveCount(0);
+
+    // `+ New Chat` bottom-right thumb button sits in thumb zone.
+    const newChatBtn = page.getByTestId("mobile-hub-new-chat");
+    await expect(newChatBtn).toBeVisible();
+    const newChatBox = await newChatBtn.boundingBox();
+    expect(newChatBox).not.toBeNull();
+    expect(newChatBox!.x).toBeGreaterThan(200);
+    expect(newChatBox!.y).toBeGreaterThan(680);
+
+    await assertNoHorizontalOverflow(page, "Agent Chat Default Directory (390x844)");
+    await maybeScreenshot(page, "chats-directory.png");
+
+    // Channels tab reveals #all-agents and #mobile-redesign only on demand.
+    await page.getByTestId("mobile-hub-tab-channels").click();
+    await expect(page.getByTestId("mobile-hub-channel-all")).toBeVisible();
+    await expect(page.getByTestId("mobile-hub-group-mobile-redesign")).toBeVisible();
+    await page.getByTestId("mobile-hub-tab-chats").click();
+
+    // 3. Tap live pair -> opens pair timeline with dual-avatar header, 1-tap jump-to-session bar, and 2-pill composer switcher.
+    await livePairRow.click();
+    await expect(page.getByTestId("mobile-agent-hub-channel")).toBeVisible();
+    await expect(bottomNav).toHaveCount(0);
+    const pairTitle = page.getByTestId("mobile-hub-pair-title");
+    await expect(pairTitle).toBeVisible();
+    await expect(pairTitle).toContainText("Auth middleware fix");
+    await expect(pairTitle).toContainText("PWA touch drawer polish");
+    await expect(page.getByTestId("mobile-chat-message-13")).toBeVisible();
+    await expect(page.getByTestId("mobile-chat-message-14")).toBeVisible();
+    await expect(page.getByTestId("mobile-chat-message-10")).toHaveCount(0);
+
+    // Expand 1-tap jump-to-session bar for live pair participants.
+    await page.getByTestId("mobile-hub-pair-jump-trigger").click();
+    const jumpBar = page.getByTestId("mobile-hub-pair-jump-bar");
+    await expect(jumpBar).toBeVisible();
+    await expect(jumpBar.getByTestId("mobile-hub-jump-sess-waiting-1")).toBeVisible();
+    await expect(jumpBar.getByTestId("mobile-hub-jump-sess-running-1")).toBeVisible();
+
+    // Verify 2-pill `To: PeerA | PeerB` target switcher above 16px composer.
+    const targetSwitcher = page.getByTestId("mobile-pair-target-switcher");
+    await expect(targetSwitcher).toBeVisible();
+    const pillWaiting = page.getByTestId("mobile-pair-target-sess-waiting-1");
+    const pillRunning = page.getByTestId("mobile-pair-target-sess-running-1");
+    await expect(pillWaiting).toBeVisible();
+    await expect(pillRunning).toBeVisible();
+
+    await assertNoHorizontalOverflow(page, "Agent Chat Pair Timeline (390x844)");
+    await maybeScreenshot(page, "chats-pair-timeline.png");
+
+    // Toggle composer target to PeerB (`sess-running-1`), send, and confirm routing.
+    await pillRunning.click();
+    await expect(pillRunning).toHaveAttribute("aria-pressed", "true");
+    await page.getByTestId("mobile-chat-input").fill("Double-check safe-area padding on standalone PWA.");
+    await page.getByTestId("mobile-chat-send").click();
+    await expect.poll(() => state.sentChatPayloads.length).toBe(1);
+    expect(state.sentChatPayloads[0]).toMatchObject({
+      to: "sess-running-1",
+      body: "Double-check safe-area padding on standalone PWA.",
+    });
+    await expect(page.getByText("Double-check safe-area padding on standalone PWA.")).toBeVisible();
+
+    // Toggle composer target to PeerA (`sess-waiting-1`), send, and confirm routing.
+    await pillWaiting.click();
+    await expect(pillWaiting).toHaveAttribute("aria-pressed", "true");
+    await page.getByTestId("mobile-chat-input").fill("Please re-run auth unit tests.");
+    await page.getByTestId("mobile-chat-send").click();
+    await expect.poll(() => state.sentChatPayloads.length).toBe(2);
+    expect(state.sentChatPayloads[1]).toMatchObject({
+      to: "sess-waiting-1",
+      body: "Please re-run auth unit tests.",
+    });
+
+    // Back to directory and test `+ New Chat` bottom sheet (Direct Chat + Agent Pair).
+    await page.getByTestId("mobile-hub-back").click();
+    await expect(page.getByTestId("mobile-agent-hub")).toBeVisible();
+    await page.getByTestId("mobile-hub-new-chat").click();
+    const newChatSheet = page.getByTestId("mobile-hub-new-chat-sheet");
+    await expect(newChatSheet).toBeVisible();
+    await expect(newChatSheet.getByTestId("mobile-hub-new-chat-mode-dm")).toHaveAttribute("aria-pressed", "true");
+    await expect(newChatSheet.getByTestId("mobile-hub-new-chat-mode-pair")).toBeVisible();
+
+    // Create a new Agent Pair via bottom sheet.
+    await newChatSheet.getByTestId("mobile-hub-new-chat-mode-pair").click();
+    await newChatSheet.getByTestId("mobile-hub-picker-agent-sess-running-2").click();
+    await newChatSheet.getByTestId("mobile-hub-picker-agent-sess-waiting-2").click();
+    await expect(page.getByTestId("mobile-agent-hub-channel")).toBeVisible();
+    await expect(page.getByTestId("mobile-hub-pair-title")).toContainText("Index migration worker");
+    await expect(page.getByTestId("mobile-hub-pair-title")).toContainText("Review API rate limits");
+    await page.getByTestId("mobile-hub-back").click();
+
+    // Open Direct Chat via `+ New Chat` sheet.
+    await page.getByTestId("mobile-hub-new-chat").click();
+    await page.getByTestId("mobile-hub-picker-agent-sess-running-2").click();
+    await expect(page.getByTestId("mobile-agent-hub-channel")).toBeVisible();
+    await expect(page.getByTestId("mobile-hub-channel-header")).toContainText("Index migration worker");
+    await page.getByTestId("mobile-hub-back").click();
+
+    // 4. Inside an active session (`sess-waiting-1`):
+    //    - Header amber `✦ 2` pill fits strictly in <=390px without clipping/overlap of Diff / Terminal / ⋯
+    //    - `+` tray shows `Agent Chat` tile with unread badge `2`
+    //    - `SessionActionsSheet` (`⋯`) shows `Agent Chat` row with unread badge `2`
+    //    - Tapping any of them opens AgentChatDrawer auto-drilled into that agent's conversation & closing returns cleanly.
+    await page.goto("/session/sess-waiting-1");
+    await expect(page.getByTestId("mobile-channel-header")).toBeVisible();
+    await expect(page.getByTestId("chat-feed")).toBeVisible();
+
+    const headerPill = page.getByTestId("mobile-header-agent-chat");
+    await expect(headerPill).toBeVisible();
+    await expect(headerPill).toContainText("2");
+
+    const headerElBox = await page.getByTestId("mobile-channel-header").boundingBox();
+    expect(headerElBox).not.toBeNull();
+    expect(headerElBox!.width).toBeLessThanOrEqual(390);
+    const rightControlIds = [
+      "mobile-header-agent-chat",
+      "mobile-header-diff",
+      "mobile-header-mode-toggle",
+      "mobile-header-actions",
+    ];
+    const rightBoxes: Array<{ id: string; x: number; width: number }> = [];
+    for (const id of rightControlIds) {
+      const box = await page.getByTestId(id).boundingBox();
+      expect(box, `${id} should render cleanly`).not.toBeNull();
+      expect(box!.x).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+      rightBoxes.push({ id, x: box!.x, width: box!.width });
+    }
+    for (let i = 0; i < rightBoxes.length - 1; i++) {
+      expect(rightBoxes[i]!.x + rightBoxes[i]!.width).toBeLessThanOrEqual(rightBoxes[i + 1]!.x + 1);
+    }
+
+    // Expand `+` thumb action tray and verify `Agent Chat` tile + unread badge `2`.
+    await page.getByTestId("chat-composer-plus").click();
+    const tray = page.getByTestId("chat-composer-action-tray");
+    await expect(tray).toBeVisible();
+    await expect(tray.getByTestId("chat-tray-agent-chat")).toBeVisible();
+    await expect(tray.getByTestId("chat-tray-agent-chat-badge")).toHaveText("2");
+    await assertNoHorizontalOverflow(page, "Session Header Pill + Expanded Action Tray (390x844)");
+    await maybeScreenshot(page, "chats-session-header-tray.png");
+
+    // Tap `Agent Chat` tile in `+` tray -> opens AgentChatDrawer auto-drilled into `sess-waiting-1`'s pair chat.
+    await tray.getByTestId("chat-tray-agent-chat").click();
+    const chatDrawer = page.getByTestId("agent-chat-drawer");
+    await expect(chatDrawer).toBeVisible();
+    await expect(chatDrawer.getByTestId("mobile-agent-hub-channel")).toBeVisible();
+    await expect(chatDrawer.getByTestId("mobile-hub-pair-title")).toContainText("Auth middleware fix");
+    await chatDrawer.getByRole("button", { name: "Close Agent Chat" }).click();
+    await expect(chatDrawer).toHaveCount(0);
+    await expect(page.getByTestId("chat-feed")).toBeVisible();
+    expect(page.url()).toContain("/session/sess-waiting-1");
+
+    // Tap header `✦ 2` pill -> opens AgentChatDrawer auto-drilled -> close returns cleanly to `/session/sess-waiting-1`.
+    await headerPill.click();
+    await expect(chatDrawer).toBeVisible();
+    await expect(chatDrawer.getByTestId("mobile-hub-pair-title")).toContainText("Auth middleware fix");
+    await chatDrawer.getByRole("button", { name: "Close Agent Chat" }).click();
+    await expect(chatDrawer).toHaveCount(0);
+    await expect(page.getByTestId("chat-feed")).toBeVisible();
+
+    // Open `SessionActionsSheet` (`⋯`) -> `Agent Chat` row with unread badge `2` -> opens drawer -> close returns cleanly.
+    await page.getByTestId("mobile-header-actions").click();
+    const actionsSheet = page.getByTestId("session-actions-sheet");
+    await expect(actionsSheet).toBeVisible();
+    await expect(actionsSheet.getByTestId("session-action-agent-chat")).toBeVisible();
+    await expect(actionsSheet.getByTestId("session-action-agent-chat-badge")).toHaveText("2");
+    await actionsSheet.getByTestId("session-action-agent-chat").click();
+    await expect(chatDrawer).toBeVisible();
+    await expect(chatDrawer.getByTestId("mobile-hub-pair-title")).toContainText("Auth middleware fix");
+    await chatDrawer.getByRole("button", { name: "Close Agent Chat" }).click();
+    await expect(chatDrawer).toHaveCount(0);
+    await expect(page.getByTestId("chat-feed")).toBeVisible();
+
+    // 5. Direct 1-tap `✦ N` pill jump from Home row & Swipe Drawer row (WITHOUT opening session feed/terminal).
+    await page.getByTestId("mobile-channel-back").click();
+    await expect(page.getByTestId("mobile-home-view")).toBeVisible();
+    const homeRow = page.locator('[data-testid="mobile-session-row"][data-session-id="sess-waiting-1"]');
+    await expect(homeRow.getByTestId("mobile-session-chat-pill")).toContainText("2");
+    await homeRow.getByTestId("mobile-session-chat-pill").click();
+    await expect(page.getByTestId("mobile-agent-hub-channel")).toBeVisible();
+    await expect(page.getByTestId("mobile-hub-pair-title")).toContainText("Auth middleware fix");
+    await expect(page.getByTestId("chat-feed")).toHaveCount(0);
+    expect(new URL(page.url()).pathname).toBe("/");
+
+    // Return to Home, swipe open drawer, tap `✦ 1` on `sess-running-1` -> drawer closes & jumps straight to conversation.
+    await page.getByTestId("mobile-hub-back").click();
+    await page.getByTestId("mobile-tab-home").click();
+    await expect(page.getByTestId("mobile-home-view")).toBeVisible();
+    await dispatchTouchDrag(page, {
+      from: { x: 20, y: 420 },
+      to: { x: 260, y: 424 },
+      steps: 10,
+    });
+    await expect(swipeDrawer).toHaveAttribute("data-open", "true");
+    const drawerRow = swipeDrawer.locator(
+      '[data-testid="mobile-drawer-session-row"][data-session-id="sess-running-1"]',
+    );
+    await expect(drawerRow.getByTestId("mobile-drawer-chat-pill")).toContainText("1");
+    await drawerRow.getByTestId("mobile-drawer-chat-pill").click();
+    await expect(swipeDrawer).toHaveAttribute("data-open", "false");
+    await expect(page.getByTestId("mobile-agent-hub-channel")).toBeVisible();
+    await expect(page.getByTestId("mobile-hub-pair-title")).toContainText("PWA touch drawer polish");
+    await expect(page.getByTestId("chat-feed")).toHaveCount(0);
   });
 });

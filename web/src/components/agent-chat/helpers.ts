@@ -6,10 +6,13 @@ import type {
   ChannelUnreadComputation,
   ChatBodyToken,
   ComposerRoute,
+  DirectConversationItem,
   DisplayChatMessage,
   EnrichedPeer,
   GroupChannelSummary,
   MentionCandidate,
+  PairConversationSummary,
+  PairParticipant,
   ReplyContext,
   ThreadIndex,
   TimelineFeedEntry,
@@ -31,6 +34,26 @@ export function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]):
   return sorted.length > MAX_RETAINED_MESSAGES ? sorted.slice(-MAX_RETAINED_MESSAGES) : sorted;
 }
 
+export function canonicalPairIds(peerA: string, peerB: string): [string, string] {
+  return peerA <= peerB ? [peerA, peerB] : [peerB, peerA];
+}
+
+export function pairKeyFor(peerA: string, peerB: string): string {
+  const [a, b] = canonicalPairIds(peerA, peerB);
+  return `pair:${a}:${b}`;
+}
+
+export function parsePairKey(channelKey: string): [string, string] | null {
+  if (!channelKey.startsWith("pair:")) return null;
+  const rest = channelKey.slice("pair:".length);
+  // Split on single `:` so federated session IDs using `::` (e.g. `remote::p16::abc`) stay intact.
+  const parts = rest.split(/(?<!:):(?!:)/);
+  if (parts.length !== 2) return null;
+  const [a, b] = parts;
+  if (!a || !b) return null;
+  return canonicalPairIds(a, b);
+}
+
 export function channelKeyFor(channel: ChannelSelection): string {
   switch (channel.kind) {
     case "all":
@@ -39,19 +62,30 @@ export function channelKeyFor(channel: ChannelSelection): string {
       return `dm:${channel.peerId}`;
     case "group":
       return `group:${channel.groupName}`;
+    case "pair":
+      return pairKeyFor(channel.peerA, channel.peerB);
   }
 }
 
 export function normalizeChannelKey(channelId: string): string {
   const trimmed = channelId.trim();
-  if (!trimmed || trimmed === "all" || trimmed === "#all-agents" || trimmed === "@all") {
+  if (!trimmed || trimmed === "all" || trimmed === "#all-agents" || trimmed === "@all" || trimmed === "channel:all") {
     return "all";
+  }
+  if (trimmed.startsWith("pair:")) {
+    const parsed = parsePairKey(trimmed);
+    return parsed ? pairKeyFor(parsed[0], parsed[1]) : trimmed;
   }
   if (trimmed.startsWith("dm:") || trimmed.startsWith("group:")) {
     return trimmed;
   }
+  if (trimmed.startsWith("channel:")) {
+    const name = trimmed.slice("channel:".length).replace(/^#/, "");
+    return !name || name === "all" || name === "all-agents" ? "all" : `group:${name}`;
+  }
   if (trimmed.startsWith("#")) {
-    return `group:${trimmed.slice(1)}`;
+    const name = trimmed.slice(1);
+    return !name || name === "all-agents" ? "all" : `group:${name}`;
   }
   return `dm:${trimmed}`;
 }
@@ -65,7 +99,8 @@ export function loadReadSeqByChannel(): Record<string, number> {
     const out: Record<string, number> = {};
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
       if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
-        out[k] = Math.floor(v);
+        const normalized = normalizeChannelKey(k);
+        out[normalized] = Math.max(out[normalized] ?? 0, Math.floor(v));
       }
     }
     return out;
@@ -661,10 +696,22 @@ export function resolveComposerRoute(params: {
   peers: EnrichedPeer[];
   replyContext: ReplyContext | null;
   replyTargetId: string | null;
+  pairTargetId?: string | null;
+  pairParticipants?: Array<{ id: string; title: string; tool?: string }>;
   composerKind: "ask" | "message";
   forceBroadcast: boolean;
 }): ComposerRoute {
-  const { selectedChannel, draft, peers, replyContext, replyTargetId, composerKind, forceBroadcast } = params;
+  const {
+    selectedChannel,
+    draft,
+    peers,
+    replyContext,
+    replyTargetId,
+    pairTargetId,
+    pairParticipants,
+    composerKind,
+    forceBroadcast,
+  } = params;
 
   if (replyContext) {
     const targetPeer = replyTargetId ? peers.find((p) => p.id === replyTargetId) : undefined;
@@ -679,6 +726,42 @@ export function resolveComposerRoute(params: {
   }
 
   const parsed = extractMentionedPeers(draft, peers);
+
+  if (selectedChannel.kind === "pair") {
+    if (forceBroadcast) {
+      return { mode: "broadcast", label: "#all-agents" };
+    }
+    if (!parsed.mentionsAll && parsed.matchedPeers.length > 0) {
+      return {
+        mode: "direct",
+        targets: parsed.matchedPeers.map((p) => ({
+          id: p.id,
+          title: p.title,
+          tool: p.tool,
+        })),
+        kind: composerKind,
+        autoRoutedFromMention: true,
+      };
+    }
+    const targetId =
+      pairTargetId === selectedChannel.peerA || pairTargetId === selectedChannel.peerB
+        ? pairTargetId
+        : selectedChannel.peerA;
+    const peerMatch = peers.find((p) => p.id === targetId);
+    const participantMatch = pairParticipants?.find((p) => p.id === targetId);
+    return {
+      mode: "direct",
+      targets: [
+        {
+          id: targetId,
+          title: peerMatch?.title ?? participantMatch?.title ?? targetId,
+          tool: peerMatch?.tool ?? participantMatch?.tool,
+        },
+      ],
+      kind: composerKind,
+      autoRoutedFromMention: false,
+    };
+  }
 
   if (selectedChannel.kind === "dm") {
     const dmPeer = peers.find((p) => p.id === selectedChannel.peerId);
@@ -743,8 +826,307 @@ export function resolveComposerRoute(params: {
 }
 
 // ============================================================================
-// Channel Filtering, Message Grouping & Human Unread Tracking
+// Pair Conversation Attribution, Filtering, Grouping & Unread Tracking
 // ============================================================================
+
+const CHAT_WITH_PREFIX_RE = /^\s*\[chat with\s+([^\]]+)\]/i;
+
+interface PeerMessageFallbackMeta {
+  title: string;
+  tool: string;
+}
+
+export function collectPeerMetadataFromMessages(
+  messages: readonly ChatMessage[],
+): Map<string, PeerMessageFallbackMeta> {
+  const meta = new Map<string, PeerMessageFallbackMeta>();
+  for (const msg of messages) {
+    if (msg.from_id && msg.from_id !== "human") {
+      const prev = meta.get(msg.from_id);
+      meta.set(msg.from_id, {
+        title: msg.from_title || prev?.title || msg.from_id,
+        tool: msg.from_tool || prev?.tool || "",
+      });
+    }
+    if (msg.to_id && msg.to_id !== "human") {
+      const prev = meta.get(msg.to_id);
+      const cleanToTitle = msg.to_title && !msg.to_title.startsWith("#") ? msg.to_title : "";
+      meta.set(msg.to_id, {
+        title: prev?.title || cleanToTitle || msg.to_id,
+        tool: prev?.tool || "",
+      });
+    }
+  }
+  return meta;
+}
+
+export function buildPairParticipant(
+  peerId: string,
+  peersById: ReadonlyMap<string, EnrichedPeer>,
+  msgMetaById: ReadonlyMap<string, PeerMessageFallbackMeta>,
+  liveSessionIds?: ReadonlySet<string>,
+): PairParticipant {
+  const peer = peersById.get(peerId);
+  if (peer) {
+    return {
+      id: peer.id,
+      title: peer.title || peer.id,
+      tool: peer.tool,
+      status: peer.status,
+      isLiveSession: liveSessionIds ? liveSessionIds.has(peer.id) : peer.isLiveSession,
+    };
+  }
+  const fallback = msgMetaById.get(peerId);
+  return {
+    id: peerId,
+    title: fallback?.title || peerId,
+    tool: fallback?.tool || "",
+    status: "inactive",
+    isLiveSession: liveSessionIds ? liveSessionIds.has(peerId) : false,
+  };
+}
+
+function buildPeerLookupByName(messages: readonly ChatMessage[], peers: readonly EnrichedPeer[]): Map<string, string> {
+  const lookup = new Map<string, string>();
+  const register = (id: string, title: string) => {
+    if (!id || id === "human") return;
+    lookup.set(id.toLowerCase(), id);
+    const trimmed = title.trim();
+    if (trimmed) {
+      lookup.set(trimmed.toLowerCase(), id);
+      const handle = peerHandleFor({ id, title: trimmed }).toLowerCase();
+      lookup.set(handle, id);
+    }
+  };
+  for (const p of peers) register(p.id, p.title);
+  for (const msg of messages) {
+    if (msg.from_id && msg.from_id !== "human") register(msg.from_id, msg.from_title);
+    if (msg.to_id && msg.to_id !== "human") register(msg.to_id, msg.to_title);
+  }
+  return lookup;
+}
+
+function matchChatWithTargetId(body: string, peerLookup: ReadonlyMap<string, string>): string | null {
+  const match = CHAT_WITH_PREFIX_RE.exec(body);
+  if (!match) return null;
+  const raw = match[1]?.trim().toLowerCase();
+  if (!raw) return null;
+  return peerLookup.get(raw) ?? peerLookup.get(raw.replace(/\s+/g, "-")) ?? null;
+}
+
+/**
+ * Maps each message seq (and optimistic clientId key) to its canonical agent-to-agent
+ * pair `[minId, maxId]` when the message is:
+ *  1. Direct agent ↔ agent (`from_id !== human`, `to_id !== human`, non-broadcast),
+ *  2. A human `[chat with <peer>]` kickoff prompt addressed to an agent, or
+ *  3. A reply chained onto a message already belonging to a pair.
+ */
+export function buildMessagePairIndex(
+  messages: readonly DisplayChatMessage[],
+  peers: readonly EnrichedPeer[] = [],
+): Map<string, [string, string]> {
+  const pairByKey = new Map<string, [string, string]>();
+  const bySeq = new Map<number, DisplayChatMessage>();
+  const peerLookup = buildPeerLookupByName(messages, peers);
+
+  const keyForMsg = (m: DisplayChatMessage) => (m.seq > 0 ? `seq:${m.seq}` : `opt:${m.clientId ?? m.seq}`);
+
+  for (const msg of messages) {
+    if (msg.seq > 0) bySeq.set(msg.seq, msg);
+  }
+
+  // Pass 1: Direct agent-to-agent messages and `[chat with <peer>]` human prompts.
+  for (const msg of messages) {
+    if (msg.kind === "broadcast" || msg.to_group) continue;
+    const fromAgent = Boolean(msg.from_id && msg.from_id !== "human");
+    const toAgent = Boolean(msg.to_id && msg.to_id !== "human");
+    if (fromAgent && toAgent && msg.from_id !== msg.to_id) {
+      pairByKey.set(keyForMsg(msg), canonicalPairIds(msg.from_id, msg.to_id!));
+      continue;
+    }
+    if (msg.from_id === "human" && toAgent) {
+      const otherId = matchChatWithTargetId(msg.body, peerLookup);
+      if (otherId && otherId !== msg.to_id) {
+        pairByKey.set(keyForMsg(msg), canonicalPairIds(msg.to_id!, otherId));
+      }
+    }
+  }
+
+  // Pass 2: Propagate pair attribution across reply chains (e.g. human replying to a pair message).
+  const resolveReplyPair = (msg: DisplayChatMessage): [string, string] | null => {
+    const direct = pairByKey.get(keyForMsg(msg));
+    if (direct) return direct;
+    if (msg.kind === "broadcast" || msg.to_group || msg.reply_to == null) return null;
+    const seen = new Set<number>();
+    let curSeq: number | null | undefined = msg.reply_to;
+    while (curSeq != null && !seen.has(curSeq)) {
+      seen.add(curSeq);
+      const cached = pairByKey.get(`seq:${curSeq}`);
+      if (cached) return cached;
+      const parent = bySeq.get(curSeq);
+      curSeq = parent?.reply_to;
+    }
+    return null;
+  };
+
+  for (const msg of messages) {
+    const key = keyForMsg(msg);
+    if (pairByKey.has(key)) continue;
+    const inherited = resolveReplyPair(msg);
+    if (inherited) {
+      pairByKey.set(key, inherited);
+    }
+  }
+
+  return pairByKey;
+}
+
+export function deriveDirectConversations(
+  messages: readonly ChatMessage[],
+  peers: readonly EnrichedPeer[],
+  unreadByChannel: Record<string, number>,
+  liveSessionIds?: ReadonlySet<string>,
+  directUnreadByPeer?: Record<string, number>,
+): {
+  pairs: PairConversationSummary[];
+  conversations: DirectConversationItem[];
+} {
+  const peersById = new Map<string, EnrichedPeer>();
+  for (const p of peers) peersById.set(p.id, p);
+  const msgMetaById = collectPeerMetadataFromMessages(messages);
+  const pairIndex = buildMessagePairIndex(messages, peers);
+
+  interface PairBucket {
+    idA: string;
+    idB: string;
+    latestMessage: ChatMessage;
+    messageCount: number;
+  }
+
+  const pairBuckets = new Map<string, PairBucket>();
+  const peersWithPairs = new Set<string>();
+
+  for (const msg of messages) {
+    if (msg.seq <= 0) continue;
+    const pairIds = pairIndex.get(`seq:${msg.seq}`);
+    if (!pairIds) continue;
+    const [idA, idB] = pairIds;
+    const key = pairKeyFor(idA, idB);
+    peersWithPairs.add(idA);
+    peersWithPairs.add(idB);
+    const prev = pairBuckets.get(key);
+    if (!prev) {
+      pairBuckets.set(key, { idA, idB, latestMessage: msg, messageCount: 1 });
+    } else {
+      prev.messageCount += 1;
+      if (msg.seq >= prev.latestMessage.seq) {
+        prev.latestMessage = msg;
+      }
+    }
+  }
+
+  const pairs: PairConversationSummary[] = [];
+  for (const [key, bucket] of pairBuckets.entries()) {
+    const partA = buildPairParticipant(bucket.idA, peersById, msgMetaById, liveSessionIds);
+    const partB = buildPairParticipant(bucket.idB, peersById, msgMetaById, liveSessionIds);
+    // Keep display order stable alphabetically by title so rows never flip on replies.
+    const [peerA, peerB] = partA.title.localeCompare(partB.title) <= 0 ? [partA, partB] : [partB, partA];
+    pairs.push({
+      key,
+      peerA,
+      peerB,
+      latestMessage: bucket.latestMessage,
+      latestSeq: bucket.latestMessage.seq,
+      latestTs: bucket.latestMessage.ts,
+      messageCount: bucket.messageCount,
+      unread: unreadByChannel[key] ?? 0,
+    });
+  }
+
+  // Sort pairs: unread first, then newest message descending.
+  pairs.sort((a, b) => {
+    const aHasUnread = a.unread > 0 ? 1 : 0;
+    const bHasUnread = b.unread > 0 ? 1 : 0;
+    if (aHasUnread !== bHasUnread) return bHasUnread - aHasUnread;
+    if (a.latestSeq !== b.latestSeq) return b.latestSeq - a.latestSeq;
+    return a.key.localeCompare(b.key);
+  });
+
+  // Direct `You ↔ agent` conversations:
+  // - Any agent-to-human message (`from_id !== human && to_id === human`) not part of a pair thread
+  // - Any human-to-agent message not attributed to a pair, for agents that don't have a pair chat
+  interface DmBucket {
+    peerId: string;
+    latestMessage: ChatMessage;
+    messageCount: number;
+    hasAgentToHuman: boolean;
+  }
+
+  const dmBuckets = new Map<string, DmBucket>();
+  for (const msg of messages) {
+    if (msg.seq <= 0 || msg.kind === "broadcast" || msg.to_group) continue;
+    if (pairIndex.has(`seq:${msg.seq}`)) continue;
+
+    const isAgentToHuman = msg.from_id && msg.from_id !== "human" && msg.to_id === "human";
+    const isHumanToAgent = msg.from_id === "human" && msg.to_id && msg.to_id !== "human";
+    if (!isAgentToHuman && !isHumanToAgent) continue;
+
+    const peerId = isAgentToHuman ? msg.from_id : msg.to_id!;
+    const prev = dmBuckets.get(peerId);
+    if (!prev) {
+      dmBuckets.set(peerId, {
+        peerId,
+        latestMessage: msg,
+        messageCount: 1,
+        hasAgentToHuman: Boolean(isAgentToHuman),
+      });
+    } else {
+      prev.messageCount += 1;
+      if (isAgentToHuman) prev.hasAgentToHuman = true;
+      if (msg.seq >= prev.latestMessage.seq) {
+        prev.latestMessage = msg;
+      }
+    }
+  }
+
+  const conversations: DirectConversationItem[] = pairs.map((pair) => ({
+    kind: "pair",
+    key: pair.key,
+    pair,
+    latestMessage: pair.latestMessage,
+    latestSeq: pair.latestSeq,
+    latestTs: pair.latestTs,
+    unread: pair.unread,
+  }));
+
+  for (const bucket of dmBuckets.values()) {
+    // Skip human-only notes for agents that already have pair conversations (avoid duplicate clutter),
+    // but always surface direct agent -> You messages so incoming questions are never missed.
+    if (!bucket.hasAgentToHuman && peersWithPairs.has(bucket.peerId)) continue;
+    const dmKey = `dm:${bucket.peerId}`;
+    const directUnread = directUnreadByPeer ? (directUnreadByPeer[bucket.peerId] ?? 0) : (unreadByChannel[dmKey] ?? 0);
+    conversations.push({
+      kind: "dm",
+      key: dmKey,
+      peer: buildPairParticipant(bucket.peerId, peersById, msgMetaById, liveSessionIds),
+      latestMessage: bucket.latestMessage,
+      latestSeq: bucket.latestMessage.seq,
+      latestTs: bucket.latestMessage.ts,
+      messageCount: bucket.messageCount,
+      unread: directUnread,
+    });
+  }
+
+  conversations.sort((a, b) => {
+    const aHasUnread = a.unread > 0 ? 1 : 0;
+    const bHasUnread = b.unread > 0 ? 1 : 0;
+    if (aHasUnread !== bHasUnread) return bHasUnread - aHasUnread;
+    if (a.latestSeq !== b.latestSeq) return b.latestSeq - a.latestSeq;
+    return a.key.localeCompare(b.key);
+  });
+
+  return { pairs, conversations };
+}
 
 export function messageMatchesPeerDm(
   msg: ChatMessage,
@@ -773,6 +1155,36 @@ export function filterMessagesForChannel(
   includeBroadcastsInDm: boolean,
 ): DisplayChatMessage[] {
   if (channel.kind === "all") return messages;
+
+  if (channel.kind === "pair") {
+    const targetKey = pairKeyFor(channel.peerA, channel.peerB);
+    const pairIndex = buildMessagePairIndex(messages, peers);
+    const includedSeqs = new Set<number>();
+
+    const matchesPair = (m: DisplayChatMessage): boolean => {
+      if (m.kind === "broadcast" || m.to_group) return false;
+      const msgKey = m.seq > 0 ? `seq:${m.seq}` : `opt:${m.clientId ?? m.seq}`;
+      const attributed = pairIndex.get(msgKey);
+      if (attributed) {
+        return pairKeyFor(attributed[0], attributed[1]) === targetKey;
+      }
+      // Include human messages directed to either peer in this pair (unless attributed to a different pair)
+      // so messages sent via the pair composer appear immediately in the timeline.
+      if (m.from_id === "human" && (m.to_id === channel.peerA || m.to_id === channel.peerB)) {
+        return true;
+      }
+      return false;
+    };
+
+    const result: DisplayChatMessage[] = [];
+    for (const m of messages) {
+      if (matchesPair(m) || (m.reply_to != null && includedSeqs.has(m.reply_to))) {
+        result.push(m);
+        if (m.seq > 0) includedSeqs.add(m.seq);
+      }
+    }
+    return result;
+  }
 
   if (channel.kind === "dm") {
     const peer = peers.find((p) => p.id === channel.peerId);
@@ -841,6 +1253,7 @@ export function computeChannelUnreads(
   readSeqByChannel: Record<string, number>,
 ): ChannelUnreadComputation {
   const unreadByChannel: Record<string, number> = { all: 0 };
+  const directUnreadByPeer: Record<string, number> = {};
   const maxSeqByChannel: Record<string, number> = { all: 0 };
   const latestSnippetByPeer = new Map<string, string>();
   const latestTsByPeer = new Map<string, string>();
@@ -857,7 +1270,12 @@ export function computeChannelUnreads(
   }
 
   const readAll = readSeqByChannel.all ?? 0;
+  const pairIndex = buildMessagePairIndex(allMessages, peers);
+
   const distinctUnreadSeqs = new Set<number>();
+  const chatsUnreadSeqs = new Set<number>();
+  const agentsUnreadSeqs = new Set<number>();
+  const channelsUnreadSeqs = new Set<number>();
 
   for (const msg of allMessages) {
     if (msg.seq <= 0) continue;
@@ -868,14 +1286,15 @@ export function computeChannelUnreads(
     }
 
     const fromHuman = isHumanMessage(msg);
-
     const involvedPeerIds = new Set<string>();
     if (msg.from_id && msg.from_id !== "human") involvedPeerIds.add(msg.from_id);
     if (msg.to_id && msg.to_id !== "human") involvedPeerIds.add(msg.to_id);
 
-    let readViaDirectChannel = false;
     for (const pid of involvedPeerIds) {
       const dmKey = `dm:${pid}`;
+      if (unreadByChannel[dmKey] === undefined) {
+        unreadByChannel[dmKey] = 0;
+      }
       if (msg.seq >= (maxSeqByChannel[dmKey] ?? 0)) {
         maxSeqByChannel[dmKey] = msg.seq;
         latestMessageByChannel.set(dmKey, msg);
@@ -888,45 +1307,87 @@ export function computeChannelUnreads(
           latestSnippetByPeer.set(pid, cleanSnippet.length > 64 ? `${cleanSnippet.slice(0, 61)}…` : cleanSnippet);
         }
       }
-      const dmRead = Math.max(readSeqByChannel[dmKey] ?? 0, readAll);
-      if (!fromHuman && msg.from_id === pid) {
-        if (msg.seq > dmRead) {
-          unreadByChannel[dmKey] = (unreadByChannel[dmKey] ?? 0) + 1;
-          distinctUnreadSeqs.add(msg.seq);
-        } else if (msg.kind !== "broadcast") {
-          readViaDirectChannel = true;
-        }
-      }
     }
 
-    let readViaGroupChannel = false;
+    const pairIds = pairIndex.get(`seq:${msg.seq}`);
+    if (pairIds) {
+      const [idA, idB] = pairIds;
+      const pKey = pairKeyFor(idA, idB);
+      if (unreadByChannel[pKey] === undefined) {
+        unreadByChannel[pKey] = 0;
+      }
+      if (msg.seq >= (maxSeqByChannel[pKey] ?? 0)) {
+        maxSeqByChannel[pKey] = msg.seq;
+        latestMessageByChannel.set(pKey, msg);
+      }
+      const pairRead = Math.max(
+        readSeqByChannel[pKey] ?? 0,
+        readSeqByChannel[`dm:${idA}`] ?? 0,
+        readSeqByChannel[`dm:${idB}`] ?? 0,
+        readAll,
+      );
+      if (!fromHuman && msg.seq > pairRead) {
+        unreadByChannel[pKey] = (unreadByChannel[pKey] ?? 0) + 1;
+        if (msg.from_id && msg.from_id !== "human") {
+          const senderDmKey = `dm:${msg.from_id}`;
+          unreadByChannel[senderDmKey] = (unreadByChannel[senderDmKey] ?? 0) + 1;
+          agentsUnreadSeqs.add(msg.seq);
+        }
+        chatsUnreadSeqs.add(msg.seq);
+        distinctUnreadSeqs.add(msg.seq);
+      }
+      continue;
+    }
+
     if (msg.to_group) {
       const gKey = `group:${msg.to_group}`;
+      if (unreadByChannel[gKey] === undefined) {
+        unreadByChannel[gKey] = 0;
+      }
       if (msg.seq >= (maxSeqByChannel[gKey] ?? 0)) {
         maxSeqByChannel[gKey] = msg.seq;
         latestMessageByChannel.set(gKey, msg);
       }
       const gRead = Math.max(readSeqByChannel[gKey] ?? 0, readAll);
-      if (!fromHuman) {
-        if (msg.seq > gRead) {
-          unreadByChannel[gKey] = (unreadByChannel[gKey] ?? 0) + 1;
-          distinctUnreadSeqs.add(msg.seq);
-        } else {
-          readViaGroupChannel = true;
-        }
+      if (!fromHuman && msg.seq > gRead) {
+        unreadByChannel[gKey] = (unreadByChannel[gKey] ?? 0) + 1;
+        channelsUnreadSeqs.add(msg.seq);
+        distinctUnreadSeqs.add(msg.seq);
       }
+      continue;
     }
 
-    if (!fromHuman && msg.seq > readAll && !readViaDirectChannel && !readViaGroupChannel) {
-      unreadByChannel.all = (unreadByChannel.all ?? 0) + 1;
-      distinctUnreadSeqs.add(msg.seq);
+    if (msg.kind === "broadcast" || msg.to_id == null) {
+      if (!fromHuman && msg.seq > readAll) {
+        unreadByChannel.all = (unreadByChannel.all ?? 0) + 1;
+        channelsUnreadSeqs.add(msg.seq);
+        distinctUnreadSeqs.add(msg.seq);
+      }
+      continue;
+    }
+
+    // Direct non-pair message (e.g. agent -> human)
+    if (!fromHuman && msg.from_id && msg.from_id !== "human") {
+      const dmKey = `dm:${msg.from_id}`;
+      const dmRead = Math.max(readSeqByChannel[dmKey] ?? 0, readAll);
+      if (msg.seq > dmRead) {
+        unreadByChannel[dmKey] = (unreadByChannel[dmKey] ?? 0) + 1;
+        directUnreadByPeer[msg.from_id] = (directUnreadByPeer[msg.from_id] ?? 0) + 1;
+        chatsUnreadSeqs.add(msg.seq);
+        agentsUnreadSeqs.add(msg.seq);
+        distinctUnreadSeqs.add(msg.seq);
+      }
     }
   }
 
   return {
     unreadByChannel,
+    directUnreadByPeer,
     maxSeqByChannel,
     totalUnread: distinctUnreadSeqs.size,
+    chatsUnread: chatsUnreadSeqs.size,
+    agentsUnread: agentsUnreadSeqs.size,
+    channelsUnread: channelsUnreadSeqs.size,
     latestSnippetByPeer,
     latestTsByPeer,
     latestSeqByPeer,

@@ -153,7 +153,7 @@ export const MobileActivityView = memo(function MobileActivityView({
             onClick={onMarkAllHubRead}
             className="mobile-tap min-h-[36px] rounded-lg px-2.5 text-xs font-medium text-brand-400 active:bg-surface-800 cursor-pointer"
           >
-            Mark hub read
+            Mark chats read
           </button>
         )}
       </header>
@@ -182,7 +182,7 @@ export const MobileActivityView = memo(function MobileActivityView({
             onClick={() => setFilter("unread")}
           />
           <ActivityPill
-            label="Hub"
+            label="Chats"
             count={hubUnreadCount || grouped.recentHub.length}
             active={filter === "hub"}
             onClick={() => setFilter("hub")}
@@ -212,7 +212,7 @@ export const MobileActivityView = memo(function MobileActivityView({
             </span>
             <p className="text-[15px] font-semibold text-text-primary">You&apos;re all caught up</p>
             <p className="mt-1 text-xs text-text-dim max-w-[240px]">
-              Waiting approvals, finished turns, and agent hub mentions will show up here.
+              Waiting approvals, finished turns, and agent chats will show up here.
             </p>
           </div>
         ) : (
@@ -266,12 +266,12 @@ export const MobileActivityView = memo(function MobileActivityView({
               </section>
             )}
 
-            {/* 4. Agent Hub mentions & messages */}
+            {/* 4. Agent Chats mentions & messages */}
             {showHub && grouped.recentHub.length > 0 && (
-              <section aria-label="Agent Hub messages" className="space-y-1.5">
+              <section aria-label="Agent Chats messages" className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <SectionTitle
-                    label="Agent Hub"
+                    label="Agent Chats"
                     count={hubUnreadCount > 0 ? hubUnreadCount : grouped.recentHub.length}
                     accent="text-brand-400"
                   />
@@ -280,7 +280,7 @@ export const MobileActivityView = memo(function MobileActivityView({
                     onClick={onOpenHub}
                     className="mobile-tap text-xs font-medium text-brand-400 px-2 py-1 rounded-lg active:bg-surface-800 cursor-pointer"
                   >
-                    Open Hub ›
+                    Open Chats ›
                   </button>
                 </div>
                 <div className="overflow-hidden rounded-2xl border border-surface-700/60 bg-surface-850/70 divide-y divide-surface-700/40">

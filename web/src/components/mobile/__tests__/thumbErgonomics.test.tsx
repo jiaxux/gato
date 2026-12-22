@@ -66,6 +66,7 @@ vi.mock("../../acp/Markdown", () => ({
 }));
 
 import { MobileSwipeRow } from "../MobileSwipeRow";
+import { MobileBottomNav } from "../MobileBottomNav";
 import { MobileHomeView } from "../MobileHomeView";
 import { MobileChannelHeader } from "../MobileChannelHeader";
 import { MobileActivityView } from "../MobileActivityView";
@@ -803,5 +804,257 @@ describe("MobileMainPane thumb back pill & edge-swipe navigation", () => {
 
     swipeWindow(12, 120);
     expect(onMobileAgentViewChange).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("Mobile Agent Chat discovery & 1-tap entry points", () => {
+  it("labels MobileBottomNav Hub tab as Chats with Agent Chats / unread aria-label while preserving mobile-tab-hub testid", () => {
+    const onSelectTab = vi.fn();
+    const { rerender } = render(
+      <MobileBottomNav
+        activeTab="home"
+        onSelectTab={onSelectTab}
+        onOpenSearch={vi.fn()}
+        hubUnreadCount={0}
+        activityBadgeCount={0}
+      />,
+    );
+
+    const chatsTab = screen.getByTestId("mobile-tab-hub");
+    expect(chatsTab.textContent).toBe("Chats");
+    expect(chatsTab.getAttribute("aria-label")).toBe("Agent Chats");
+    expect(screen.queryByText("Hub")).toBeNull();
+
+    fireEvent.click(chatsTab);
+    expect(onSelectTab).toHaveBeenCalledWith("hub");
+
+    rerender(
+      <MobileBottomNav
+        activeTab="hub"
+        onSelectTab={onSelectTab}
+        onOpenSearch={vi.fn()}
+        hubUnreadCount={3}
+        activityBadgeCount={0}
+      />,
+    );
+    expect(screen.getByTestId("mobile-tab-hub").getAttribute("aria-label")).toBe("Chats, 3 unread");
+    expect(screen.getByTestId("mobile-tab-hub-badge").textContent).toBe("3");
+  });
+
+  it("renames Hub copy to Chats / Agent Chats / Open Chats / Mark chats read in MobileActivityView", () => {
+    const onOpenHub = vi.fn();
+    const onMarkAllHubRead = vi.fn();
+    render(
+      <MobileActivityView
+        sessions={[]}
+        hubMessages={[
+          {
+            seq: 42,
+            ts: new Date().toISOString(),
+            from_id: "sess-a",
+            from_title: "vision-racing",
+            from_tool: "claude",
+            to_id: "sess-b",
+            to_group: null,
+            to_title: "vision-racing-paper",
+            reply_to: null,
+            kind: "ask",
+            body: "Can you verify the ablation table?",
+            delivered: true,
+          },
+        ]}
+        hubUnreadCount={2}
+        onSelectSession={vi.fn()}
+        onOpenHub={onOpenHub}
+        onStartSession={vi.fn()}
+        onMarkSessionRead={vi.fn()}
+        onMarkAllHubRead={onMarkAllHubRead}
+      />,
+    );
+
+    expect(screen.getByRole("tab", { name: /Chats/ })).toBeTruthy();
+    expect(screen.getByText("Agent Chats")).toBeTruthy();
+    expect(screen.queryByText("Agent Hub")).toBeNull();
+    expect(screen.queryByText("Open Hub ›")).toBeNull();
+    expect(screen.queryByText("Mark hub read")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Chats ›" }));
+    expect(onOpenHub).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark chats read" }));
+    expect(onMarkAllHubRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("makes the ✦ N pill on MobileHomeView rows directly tappable without opening the session", () => {
+    const onSelectSession = vi.fn();
+    const onOpenAgentChat = vi.fn();
+    const withChats = makeSession({ id: "vr-1", title: "vision-racing", status: "Running", chat_unread: 2 });
+    const withoutChats = makeSession({ id: "vr-2", title: "clean-agent", status: "Running", chat_unread: 0 });
+
+    render(
+      <MobileHomeView
+        sessions={[withChats, withoutChats]}
+        activeSessionId={null}
+        isOffline={false}
+        onSelectSession={onSelectSession}
+        onOpenSearch={vi.fn()}
+        onNewSession={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenSessionActions={vi.fn()}
+        onStartSession={vi.fn()}
+        onOpenAgentChat={onOpenAgentChat}
+      />,
+    );
+
+    const pills = screen.getAllByTestId("mobile-session-chat-pill");
+    expect(pills).toHaveLength(1);
+    expect(pills[0]!.textContent).toBe("2");
+
+    fireEvent.click(pills[0]!);
+    expect(onOpenAgentChat).toHaveBeenCalledWith("vr-1");
+    expect(onSelectSession).not.toHaveBeenCalled();
+
+    const vrRow = screen
+      .getAllByTestId("mobile-session-row")
+      .find((el) => el.getAttribute("data-session-id") === "vr-1")!;
+    fireEvent.click(within(vrRow).getByText("vision-racing"));
+    expect(onSelectSession).toHaveBeenCalledWith("vr-1");
+  });
+
+  it("exposes Agent Chat tile with amber unread badge in ChatComposer `+` tray and preserves PWA nesting", () => {
+    const onOpenAgentChat = vi.fn();
+    const { rerender } = render(
+      <ChatComposer
+        sessionId="vr-1"
+        placeholder="Message vision-racing"
+        status="Idle"
+        onSend={vi.fn()}
+        chatUnreadCount={4}
+        onOpenAgentChat={onOpenAgentChat}
+      />,
+    );
+
+    // Preserve iOS PWA composer nesting invariant.
+    const textarea = screen.getByTestId("chat-composer-input");
+    expect(textarea.parentElement!.parentElement!.style.paddingBottom).toBeTruthy();
+
+    // Unread dot shows on `+` while tray is closed.
+    expect(screen.getByTestId("chat-composer-plus-unread-dot")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("chat-composer-plus"));
+    expect(screen.queryByTestId("chat-composer-plus-unread-dot")).toBeNull();
+    const tile = screen.getByTestId("chat-tray-agent-chat");
+    expect(tile.textContent).toContain("Agent Chat");
+    expect(within(tile).getByTestId("chat-tray-agent-chat-badge").textContent).toBe("4");
+
+    fireEvent.click(tile);
+    expect(onOpenAgentChat).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("chat-composer-action-tray")).toBeNull();
+
+    // When chatUnreadCount is 0, Agent Chat tile stays reachable without badge/dot.
+    rerender(
+      <ChatComposer
+        sessionId="vr-1"
+        placeholder="Message vision-racing"
+        status="Idle"
+        onSend={vi.fn()}
+        chatUnreadCount={0}
+        onOpenAgentChat={onOpenAgentChat}
+      />,
+    );
+    expect(screen.queryByTestId("chat-composer-plus-unread-dot")).toBeNull();
+    fireEvent.click(screen.getByTestId("chat-composer-plus"));
+    expect(screen.getByTestId("chat-tray-agent-chat")).toBeTruthy();
+    expect(screen.queryByTestId("chat-tray-agent-chat-badge")).toBeNull();
+  });
+
+  it("renders compact tappable ✦ N pill in MobileChannelHeader when session has unread peer chats", () => {
+    const onOpenAgentChat = vi.fn();
+    const remoteWithChat = makeSession({
+      id: "remote::p16::vr-1",
+      title: "Very long vision-racing title that truncates inside 390px",
+      remote_machine_host: "p16",
+      remote_machine_label: "p16",
+      chat_unread: 3,
+    });
+
+    const { rerender } = render(
+      <MobileChannelHeader
+        session={remoteWithChat}
+        backBadgeCount={2}
+        rightPanelView="agent"
+        mobileAgentView="chat"
+        diffCount={5}
+        canUseDiff
+        onBack={vi.fn()}
+        onSelectPanel={vi.fn()}
+        onToggleAgentView={vi.fn()}
+        onOpenActions={vi.fn()}
+        onOpenAgentChat={onOpenAgentChat}
+      />,
+    );
+
+    const header = screen.getByTestId("mobile-channel-header");
+    const chatPill = within(header).getByTestId("mobile-header-agent-chat");
+    expect(chatPill.textContent).toBe("3");
+    // Outer button is a transparent 44px touch target; visible amber pill stays compact (26px) on inner span.
+    expect(chatPill.className).not.toContain("bg-status-waiting");
+    const innerPill = chatPill.firstElementChild as HTMLElement;
+    expect(innerPill.className).toContain("h-[26px]");
+    expect(innerPill.className).toContain("rounded-full");
+    expect(within(header).getByTestId("mobile-header-diff")).toBeTruthy();
+    expect(within(header).getByTestId("mobile-header-mode-toggle")).toBeTruthy();
+    expect(within(header).getByTestId("mobile-header-actions")).toBeTruthy();
+
+    fireEvent.click(chatPill);
+    expect(onOpenAgentChat).toHaveBeenCalledTimes(1);
+
+    // Hidden when chat_unread is 0.
+    rerender(
+      <MobileChannelHeader
+        session={makeSession({ id: "vr-2", title: "quiet-agent", chat_unread: 0 })}
+        backBadgeCount={0}
+        rightPanelView="agent"
+        mobileAgentView="chat"
+        diffCount={0}
+        canUseDiff
+        onBack={vi.fn()}
+        onSelectPanel={vi.fn()}
+        onToggleAgentView={vi.fn()}
+        onOpenActions={vi.fn()}
+        onOpenAgentChat={onOpenAgentChat}
+      />,
+    );
+    expect(screen.queryByTestId("mobile-header-agent-chat")).toBeNull();
+  });
+
+  it("renders Agent Chat row with unread badge in SessionActionsSheet and routes on click", () => {
+    const onClose = vi.fn();
+    const onOpenAgentChat = vi.fn();
+    const session = makeSession({ id: "vr-1", title: "vision-racing", chat_unread: 2 });
+
+    const { rerender } = render(
+      <SessionActionsSheet open onClose={onClose} session={session} onOpenAgentChat={onOpenAgentChat} />,
+    );
+
+    const row = screen.getByTestId("session-action-agent-chat");
+    expect(row.textContent).toContain("Agent Chat");
+    expect(within(row).getByTestId("session-action-agent-chat-badge").textContent).toBe("2");
+
+    fireEvent.click(row);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onOpenAgentChat).toHaveBeenCalledWith(session);
+
+    // Without unread peer chats, row remains visible without a badge.
+    rerender(
+      <SessionActionsSheet
+        open
+        onClose={onClose}
+        session={makeSession({ id: "vr-2", title: "quiet-agent", chat_unread: 0 })}
+        onOpenAgentChat={onOpenAgentChat}
+      />,
+    );
+    expect(screen.getByTestId("session-action-agent-chat")).toBeTruthy();
+    expect(screen.queryByTestId("session-action-agent-chat-badge")).toBeNull();
   });
 });

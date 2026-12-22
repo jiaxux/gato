@@ -64,6 +64,8 @@ export interface ChatFeedViewProps {
   onOpenPairedTerminal?: () => void;
   onOpenSessionActions?: () => void;
   onOpenChannels?: () => void;
+  chatUnreadCount?: number;
+  onOpenAgentChat?: () => void;
   nextAttentionSession?: NextAttentionTarget | null;
   onJumpToAttention?: () => void;
 }
@@ -125,6 +127,8 @@ export function ChatFeedView({
   onOpenPairedTerminal,
   onOpenSessionActions,
   onOpenChannels,
+  chatUnreadCount,
+  onOpenAgentChat,
   nextAttentionSession,
   onJumpToAttention,
 }: ChatFeedViewProps) {
@@ -551,6 +555,8 @@ export function ChatFeedView({
         onOpenPairedTerminal={onOpenPairedTerminal}
         onOpenSessionActions={onOpenSessionActions}
         onOpenChannels={onOpenChannels}
+        chatUnreadCount={chatUnreadCount ?? session.chat_unread ?? 0}
+        onOpenAgentChat={onOpenAgentChat}
         nextAttentionSession={nextAttentionSession}
         onJumpToAttention={onJumpToAttention}
       />

@@ -20,7 +20,7 @@ function formatBadge(count: number): string {
 
 /**
  * Slack-style iOS bottom tab bar for `< 768px` viewports.
- * Hidden while inside an active conversation, drilled into a Hub channel,
+ * Hidden while inside an active conversation, drilled into an Agent Chat,
  * or while the soft keyboard is raised.
  */
 export const MobileBottomNav = memo(function MobileBottomNav({
@@ -66,7 +66,7 @@ export const MobileBottomNav = memo(function MobileBottomNav({
           type="button"
           onClick={() => onSelectTab("hub")}
           aria-current={activeTab === "hub" ? "page" : undefined}
-          aria-label={hubUnreadCount > 0 ? `Hub, ${hubUnreadCount} unread` : "Hub"}
+          aria-label={hubUnreadCount > 0 ? `Chats, ${hubUnreadCount} unread` : "Agent Chats"}
           data-testid="mobile-tab-hub"
           className={`${itemBase} ${activeTab === "hub" ? "text-brand-400 font-semibold" : "text-text-dim hover:text-text-secondary"}`}
         >
@@ -89,7 +89,7 @@ export const MobileBottomNav = memo(function MobileBottomNav({
               </span>
             )}
           </span>
-          <span>Hub</span>
+          <span>Chats</span>
         </button>
       )}
 

@@ -166,7 +166,7 @@ export function MobileThreadSheet({
       ? replyTarget.from_id
       : rootMessage.from_id !== "human"
         ? rootMessage.from_id
-        : (replyTarget.to_id ?? rootMessage.to_id ?? peers[0]?.id ?? "");
+        : (replyTarget.to_id ?? rootMessage.to_id ?? (channel.kind === "pair" ? channel.peerA : (peers[0]?.id ?? "")));
 
   const route: ComposerRoute = {
     mode: "reply",

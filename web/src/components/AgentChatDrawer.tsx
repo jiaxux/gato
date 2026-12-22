@@ -19,6 +19,7 @@ import {
   type ChatPeerSummary,
 } from "../lib/api";
 import { useIsWideViewport } from "../hooks/useIsWideViewport";
+import type { UseAgentChatUnreadResult } from "../hooks/useAgentChatUnread";
 import { statusDotClass } from "../lib/statusDotClass";
 import type { SessionResponse } from "../lib/types";
 import { MobileAgentHub } from "./agent-chat/MobileAgentHub";
@@ -28,12 +29,15 @@ const MESSAGE_LIMIT = 50;
 const MAX_RETAINED_MESSAGES = 250;
 const BROADCAST_TARGET = "@all";
 
-interface Props {
+export interface AgentChatDrawerProps {
   onClose: () => void;
   activeSessionId?: string | null;
+  focusedSessionId?: string | null;
+  initialSessionId?: string | null;
   readOnly?: boolean;
   sessions?: SessionResponse[];
   onJumpToSession?: (sessionId: string) => void;
+  unreadState?: UseAgentChatUnreadResult;
 }
 
 interface ReplyContext {
@@ -476,23 +480,28 @@ const ChatMessageCard = memo(function ChatMessageCard({
 export function AgentChatDrawer({
   onClose,
   activeSessionId = null,
+  focusedSessionId = null,
+  initialSessionId = null,
   readOnly = false,
   sessions = [],
   onJumpToSession,
-}: Props) {
+  unreadState,
+}: AgentChatDrawerProps) {
   const isWide = useIsWideViewport();
   const isNarrow = typeof window !== "undefined" && typeof window.matchMedia === "function" && !isWide;
+  const resolvedFocusSessionId = focusedSessionId ?? initialSessionId ?? null;
 
   if (isNarrow) {
     return (
       <div
-        className="fixed inset-0 z-[90] flex flex-col bg-surface-900 pt-[env(safe-area-inset-top)]"
+        className="fixed inset-x-0 z-[90] flex flex-col bg-surface-900 pt-[env(safe-area-inset-top)]"
+        style={{ top: "var(--mobile-vv-top, 0px)", height: "var(--mobile-vv-height, 100%)" }}
         data-testid="agent-chat-backdrop"
       >
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Agent Hub"
+          aria-label="Agent Chat"
           tabIndex={-1}
           onKeyDown={(event) => {
             event.stopPropagation();
@@ -508,6 +517,8 @@ export function AgentChatDrawer({
           <MobileAgentHub
             sessions={sessions}
             selectedSessionId={activeSessionId}
+            focusSessionId={resolvedFocusSessionId}
+            unreadState={unreadState}
             readOnly={readOnly}
             onClose={onClose}
             onJumpToSession={
@@ -524,10 +535,22 @@ export function AgentChatDrawer({
     );
   }
 
-  return <DesktopAgentChatDrawer onClose={onClose} activeSessionId={activeSessionId} readOnly={readOnly} />;
+  return (
+    <DesktopAgentChatDrawer
+      onClose={onClose}
+      activeSessionId={activeSessionId}
+      focusedSessionId={resolvedFocusSessionId}
+      readOnly={readOnly}
+    />
+  );
 }
 
-function DesktopAgentChatDrawer({ onClose, activeSessionId = null, readOnly = false }: Props) {
+function DesktopAgentChatDrawer({
+  onClose,
+  activeSessionId = null,
+  focusedSessionId = null,
+  readOnly = false,
+}: AgentChatDrawerProps) {
   const [profile, setProfile] = useState<string | null>(null);
   const [peers, setPeers] = useState<ChatPeerSummary[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -535,10 +558,10 @@ function DesktopAgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
+  const [selectedPeerId, setSelectedPeerId] = useState<string | null>(focusedSessionId ?? null);
   const [refreshNonce, setRefreshNonce] = useState(0);
 
-  const [composerTarget, setComposerTarget] = useState<string>(activeSessionId ?? BROADCAST_TARGET);
+  const [composerTarget, setComposerTarget] = useState<string>(focusedSessionId ?? activeSessionId ?? BROADCAST_TARGET);
   const [composerKind, setComposerKind] = useState<"message" | "ask">("message");
   const [replyContext, setReplyContext] = useState<ReplyContext | null>(null);
   const [draft, setDraft] = useState("");
